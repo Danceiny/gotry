@@ -103,6 +103,8 @@ async function contentMainRelativeResponseUrlProof(source: string): Promise<Arra
 }
 
 let passed = 0
+// 日期槽位动态化:会话酒店检索的日期闸拒绝过去日期(硬编码日期跨日翻成 past date,同 smoke.ts futureDate)。
+const futureDate = (offsetDays: number): string => new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10)
 async function check(label: string, assertion: () => void | Promise<void>): Promise<void> {
   await assertion()
   passed += 1
@@ -716,7 +718,7 @@ async function main(): Promise<void> {
       assert.ok(hotelLane.ok, '酒店 search job 应放行(per-site 白名单)')
       assert.ok(hotelLane.ok ? hotelLane.body.includes('hotelList') : false)
       __resetRateLimiterForTest()
-      const hotelSession = await sessionHotelSearch({ to: '迪拜', cityId: 220, checkIn: '2026-12-01', checkOut: '2026-12-03', timeoutMs: 3_000 })
+      const hotelSession = await sessionHotelSearch({ to: '迪拜', cityId: 220, checkIn: futureDate(10), checkOut: futureDate(12), timeoutMs: 3_000 })
       assert.equal(hotelSession.verdict, 'hit', `酒店会话检索应 hit,实际 ${hotelSession.verdict}:${hotelSession.error ?? ''}`)
       assert.ok(hotelSession.evidence.includes('[会话:ctrip-hotel@'), '酒店证据链 [会话:ctrip-hotel@ts]')
       assert.equal(hotelSession.hotels?.[0]?.name, 'Hotel X')

@@ -126,12 +126,18 @@ export function bookingCopilotTrafficHandler(deps: BookingCopilotTrafficDeps): (
       sendJson(res, 404, { error: { code: 'not_found' } })
       return
     }
+    // The body is read at most once, lazily: an assertion authenticator asks for the exact raw bytes to
+    // verify the request-digest binding (ADR-27), and the turn handler parses the very same bytes. An
+    // authenticator that never asks (header-only forms, the shared bearer form) leaves the body unread
+    // until the turn handler asks, so a quota refusal still happens before the body is read.
+    let bodyBytes: Promise<Buffer> | undefined
+    const readBodyOnce = (): Promise<Buffer> => (bodyBytes ??= readBodyBytes(req, maxBodyBytes))
     // The one place a credential is read. The tenant form asks its authenticator, which names the caller; the shared
     // form compares the deployment key as before. Neither reads a tenant from the request.
     let caller: AuthenticatedCaller | null = null
     if (composition.tenancy) {
       try {
-        caller = await composition.tenancy.authenticate({ method: req.method ?? '', path: (req.url ?? '').split('?')[0] ?? '', headers: req.headers })
+        caller = await composition.tenancy.authenticate({ method: req.method ?? '', path: (req.url ?? '').split('?')[0] ?? '', headers: req.headers, readBody: () => readBodyOnce() })
       } catch {
         sendJson(res, 503, { error: { code: 'authentication_unavailable' } })
         return
@@ -195,7 +201,7 @@ export function bookingCopilotTrafficHandler(deps: BookingCopilotTrafficDeps): (
     const lifecycle = lifecycleFor(composition)
     lifecycle.acceptedRequests += 1
     try {
-      await handleBookingCopilotRequest(req, res, composition, maxBodyBytes, negotiatedBookingSurfaceFeatures(req), caller)
+      await handleBookingCopilotRequest(res, composition, negotiatedBookingSurfaceFeatures(req), caller, readBodyOnce)
     } finally {
       finishAcceptedRequest(lifecycle)
     }
@@ -354,7 +360,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
-function readBody(req: IncomingMessage, maxBodyBytes: number): Promise<string> {
+function readBodyBytes(req: IncomingMessage, maxBodyBytes: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
@@ -367,7 +373,7 @@ function readBody(req: IncomingMessage, maxBodyBytes: number): Promise<string> {
       }
       chunks.push(chunk)
     })
-    req.on('end', () => exceeded ? reject(new Error('payload_too_large')) : resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('end', () => exceeded ? reject(new Error('payload_too_large')) : resolve(Buffer.concat(chunks)))
     req.on('error', reject)
   })
 }
@@ -544,16 +550,17 @@ function sharedScope(composition: BookingSharedComposition): TurnScope {
 
 /** Handles one already-authenticated request inside the sole HTTP listener: places it in its scope, then serves it there. */
 async function handleBookingCopilotRequest(
-  req: IncomingMessage,
   res: ServerResponse,
   composition: BookingCopilotComposition,
-  maxBodyBytes: number,
   negotiatedFeatures: readonly BookingSurfaceFeature[],
   caller: AuthenticatedCaller | null,
+  readBody: () => Promise<Buffer>,
 ): Promise<void> {
   let scope: TurnScope
   if (composition.tenancy) {
-    // Derive the tenant, admit the turn against its quotas and open its guarded ledger, all before the body is read.
+    // Derive the tenant, admit the turn against its quotas and open its guarded ledger, all before the turn
+    // handler reads the body. (An assertion authenticator that binds the request digest has already pulled the raw
+    // bytes during authentication; `readBodyOnce` hands the same buffer to the turn handler unchanged.)
     try {
       scope = await composition.tenancy.beginTurn(caller!)
     } catch (error) {
@@ -566,26 +573,25 @@ async function handleBookingCopilotRequest(
     scope = sharedScope(composition)
   }
   try {
-    await serveBookingTurn(req, res, composition, scope, maxBodyBytes, negotiatedFeatures)
+    await serveBookingTurn(res, composition, scope, negotiatedFeatures, readBody)
   } finally {
     scope.release()
   }
 }
 
 async function serveBookingTurn(
-  req: IncomingMessage,
   res: ServerResponse,
   composition: BookingCopilotComposition,
   scope: TurnScope,
-  maxBodyBytes: number,
   negotiatedFeatures: readonly BookingSurfaceFeature[],
+  readBody: () => Promise<Buffer>,
 ): Promise<void> {
   let turn: Exclude<BookingCopilotTurn, IngressTurn>
   let browserRequestKey: string | undefined
   let requestBinding: BookingIngressRequestBindingInput | undefined
   let authorityFailureStatus = 403
   try {
-    const parsed = JSON.parse(await readBody(req, maxBodyBytes)) as unknown
+    const parsed = JSON.parse((await readBody()).toString('utf8')) as unknown
     const valid = validateBookingSurface(parsed)
     if (!valid.ok) { sendJson(res, 400, { error: { code: 'invalid_booking_surface_turn', details: valid.errors } }); return }
     if ((parsed as BookingCopilotTurn).kind === 'user.turn.ingress') {

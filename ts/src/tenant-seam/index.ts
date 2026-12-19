@@ -5,5 +5,6 @@
 
 export * from './quotas.ts'
 export * from './seam.ts'
+export * from './assertion-authenticator.ts'
 export * from './llm-broker.ts'
 export * from './process-governor.ts'

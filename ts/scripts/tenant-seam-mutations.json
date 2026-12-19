@@ -90,8 +90,8 @@
       "id": "S13",
       "file": "src/booking-surface/server.ts",
       "note": "the concurrency slot is never given back (F7)",
-      "find": "  try {\n    await serveBookingTurn(req, res, composition, scope, maxBodyBytes, negotiatedFeatures)\n  } finally {\n    scope.release()\n  }\n",
-      "replace": "  await serveBookingTurn(req, res, composition, scope, maxBodyBytes, negotiatedFeatures)\n"
+      "find": "  try {\n    await serveBookingTurn(res, composition, scope, negotiatedFeatures, readBody)\n  } finally {\n    scope.release()\n  }\n",
+      "replace": "  await serveBookingTurn(res, composition, scope, negotiatedFeatures, readBody)\n"
     },
     {
       "id": "S14",
