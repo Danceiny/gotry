@@ -179,7 +179,7 @@ Each work package: deliverables → dependencies → acceptance. The P/B/T numbe
 | P2 main-loop interaction detail | Seven-stage interaction script and copy tone (motivation-interview question bank v1) | None | Covers the entry paths of D1's three personas |
 | P3 metrics and tracking dictionary | Definitions, tracking, and guardrails for north-star and process metrics | P1 | Every metric computable with an owner |
 | P4 D1 architecture chapter revision | Rewrite per 3.8's revision points (the aspiration-material and B2B motivation-seam items already landed directly in D1 at v0.5) | Phase 0 PoC conclusions | Consistent with D2 |
-| P5 async deep-planning experience design | Trigger copy, progress presentation, revisit delivery (gate multiple-choice), the "not disappointing" acceptance basis (3.6) | None | The interaction script passes founder review |
+| P5 async deep-planning experience design | Trigger copy, progress presentation, revisit delivery (gate multiple-choice), the "not disappointing" acceptance basis (3.6) | None | The interaction script passes founder review (UX optimization brought forward; see [roadmap](roadmap.md) §3, founder 2026-12-19) |
 | P6 B2B scenario and motivation-contract walkthrough | Pick 1–2 B2B forms (e.g. agency embedding, destination tourism) and walk through the two-layer why wrapping and the 99% reuse boundary; red-line basis throughout | 3.7 | The B2B reuse walkthrough minutes pass founder review |
 | P7 shared-experience layer design | Experience-entry schema (assertion + corroboration + time decay), the reflux mechanism (linked with D1 5.6), confidence and anti-abuse, cold-start strategy | D1 §6.6 | Schema frozen + the first seed experiences ingested (including the founder's Dali/Lijiang experience) |
 
@@ -204,7 +204,7 @@ Each work package: deliverables → dependencies → acceptance. The P/B/T numbe
 
 - **Phase 0 (immediate, ~2–4 weeks)**: this outline + T1 PoC + P1 transparency spec + B1 market decision pack. Output: the technology baseline confirmed or falsified by the PoC, the market locked, the transparency schema frozen.
 - **Phase 1**: T2/D2 → D5 (MVP implementation plan) → start product M1 (per D1's roadmap: motivation interview + planning + structured itinerary + transparency cards + feasibility v1, no booking).
-- **Phase 2/3**: correspond to product M2/M3; business-line D3/D6 advance in parallel after G1.
+- **Phase 2/3**: correspond to product M2/M3; business-line D3/D6 advance in parallel after G1. UX optimization is brought forward and a real repeat-user cohort is no longer an entry gate (founder 2026-12-19; current stance in [roadmap](roadmap.md) §3).
 
 ### 5.2 Decision Gates
 
