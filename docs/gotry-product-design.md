@@ -522,13 +522,13 @@ Each stage is an **independently verifiable minimal closed loop**, evaluation fi
 
 Scope: motivation interview; planning dialogue; structured itinerary page (Day planner + map + budget); transparent recommendation cards (the full four parts of 6.1); feasibility engine v1 (time + geography + budget); the three-piece evaluation baseline. **No booking, lightweight accounts.**
 
-Acceptance: feasibility pass rate ≥ 80%; POI hallucination < 1%; seed users (invite-only, 50-200 people) itinerary finalization rate ≥ 40%; NPS ≥ 40; per-session model cost measurable and reportable.
+Acceptance (later evidence items and observation metrics, not an entry gate — founder 2026-12-19 brought UX optimization forward and no longer requires a real seed-user cohort as an entry gate): feasibility pass rate ≥ 80%; POI hallucination < 1%; seed users (invite-only, 50-200 people) itinerary finalization rate ≥ 40%; NPS ≥ 40; per-session model cost measurable and reportable.
 
 ### M2 (Months 3-6): Remember You + On the Road
 
 Scope: memory system (motivation profile/preferences); mid-trip companionship (live conditions, delay rescheduling, same-day tuning); price monitoring; memory settling v1 (memory page + expense reconciliation).
 
-Acceptance: returning users' planning time down ≥ 50% vs first visit (evidence that memory works); mid-trip share of weekly active users ≥ 60%; reconciliation open rate ≥ 30%.
+Acceptance (later evidence items and observation metrics, not an entry gate — founder 2026-12-19): returning users' planning time down ≥ 50% vs first visit (evidence that memory works); mid-trip share of weekly active users ≥ 60%; reconciliation open rate ≥ 30%.
 
 ### M3 (Months 6-12): Closing the Loop
 
