@@ -55,4 +55,11 @@ for (const v of ['{{current_date}}', '{{time_anchor_card}}', '{{motivation_brief
   assert.ok(patch.includes(v), `persona 应保留动态变量引用 ${v}`)
 }
 
-console.log('PERSONA SURFACE GUARD TESTS: 6/6 OK(表层规则句 / 13 条契约完整 / skill 失败行为指引 / 澄清卡示例过锚点卡 / 子任务等待纪律+预算话术 / 动态变量注入面)')
+// 7. 契约 (1) 中性旅行场景:不写死 workation/首轮必问工作窗口;工作窗口仅用户提到办公/时区时才问
+assert.ok(patch.includes('普通旅行与边玩边办公都适用'), '人设不应写死 workation 场景')
+assert.ok(patch.includes('首轮先了解'), '契约 (1) 应改为先问多数人都会答的基本信息')
+assert.ok(patch.includes('提到远程办公'), '契约 (1) 应说明工作窗口只在用户提到办公/时区时追问')
+assert.ok(patch.includes('说休假/年假/不用办公就按休假记'), '契约 (1) 应说明休假语义')
+assert.ok(!patch.includes('首轮必问工作窗口'), '契约 (1) 不得再写死首轮必问工作窗口')
+
+console.log('PERSONA SURFACE GUARD TESTS: 7/7 OK(表层规则句 / 13 条契约完整 / skill 失败行为指引 / 澄清卡示例过锚点卡 / 子任务等待纪律+预算话术 / 动态变量注入面 / 契约 (1) 中性旅行场景+工作窗口条件触发)')
