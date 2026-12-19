@@ -141,6 +141,10 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 
 前置 Node ≥ 22.15。LLM key 由 dsh 宿主 UI 配（OpenAI 兼容端点同），gotry 不问也不回显。任何 npm 兼容 registry 皆可；镜像 `latest` 滞后时钉精确版本。仓内请走源码入口 `./gotry web`（裸名 npx 在仓内会失败）。符合条件的启动可能提供一次可选能力检查；CI / 非 TTY 不询问、不安装。onboarding 细节与运维脚本：[`docs/tools.md`](docs/tools.zh-CN.md)。源码检出与 npm 包同一组钉死的 DSH `0.2.2-rc.3` closure。全栈验证：`./scripts/run-all-tests.sh`。
 
+- **LLM key**：首次打开 web 且无可用模型提供商时，会弹「添加一个 API Key 开始使用」。
+- **第三方 / OpenAI 兼容端点**：设置 →「模型」→「添加模型提供商」→「自定义模型 API」。
+- **或用环境变量**：`cp .env.example .env`，填 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`。
+
 ## 隐私与可信
 
 个人桌面账号会话通道用**你本人已登录的 Chrome** 读实时数据，四条规则：
