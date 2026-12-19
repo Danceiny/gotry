@@ -13,7 +13,7 @@
 - 五层职责保持分离：交互、编排、统一行程模型与求解、数据／效应、交付治理。
 - Local 与 Web 共用 tenant-scoped 账本语义、能力契约、来源证据和授权边界。
 - Booking Copilot 是既有预订工作台里的只读 planner；搜索事实、Checkout、`Book`、支付和 guest 数据都不归它所有。
-- 当前工程 proof 不代表真实用户 cohort、供应商库存、Booking 恢复、交易、benchmark uplift 或 B2B pilot 已通过闸门。
+- 当前工程 proof 不代表用户证据项、供应商库存、Booking 恢复、交易、benchmark uplift 或 B2B pilot 已通过闸门；真实用户 cohort 是后续证据项，不是前置门（founder 2026-12-19）。
 
 **目录**
 
@@ -85,8 +85,8 @@ Booking Copilot 是既有预订旅程里的助手，不是平行预订产品。
 
 | 领域 | 当前限制 |
 |---|---|
-| M3 | 工程与分发机制已存在；要求的真实种子用户 cohort 尚未进入证据面。 |
-| M4 | 采集与 scorer 契约已存在；回访用户价值仍需 observed-private cohort 与人工 source review。 |
+| M3 | 工程与分发机制已存在；用户体验优化提前（founder 2026-12-19），真实种子用户 cohort 是后续证据项，不是前置门。 |
+| M4 | 采集与 scorer 契约已存在；带 observed-private cohort 与人工 source review 的回访用户价值是后续证据项，不是前置门。 |
 | M5 | WriteGate 只是未激活的机制与提案面；当前 runtime 声明不准入供应商交易路径。 |
 | M6 | B2B 复用需要独立 Entry 决策、供应链证据与真实 pilot。 |
 | Booking | tenant、customer、storefront、payment-link 的真实库存、恢复、Checkout 与订单对账仍开放。 |
@@ -215,7 +215,7 @@ Option      = { id, move(services×transfers×缓冲×红眼×tz), stay?(晚数/
 |---|---|---|
 | M0–M2 | 确定性选择评估、Agent 对话闭环与带来源的实时检索，取代模型自算与无来源声明。 | §§2–7 与 ADR-10／19 |
 | M3 | dsh Web／runtime 形态、产物面、只读会话检索与产品证据机制成为当前交付形态。 | §§1–7；[工具契约](tools.zh-CN.md)；[数据源](data-sources.zh-CN.md) |
-| M4 准备 | 租户作用域记忆、愿望召回、生命周期 collector 与评测准入属于工程支持。真实回访用户证据仍是里程碑闸门。 | §10；[路线图](roadmap.zh-CN.md)；[评测基座](evaluation/evaluation-foundation.zh-CN.md) |
+| M4 准备 | 租户作用域记忆、愿望召回、生命周期 collector 与评测准入属于工程支持与观测面；真实回访用户证据是后续证据项，不是里程碑闸门（founder 2026-12-19）。 | §10；[路线图](roadmap.zh-CN.md)；[评测基座](evaluation/evaluation-foundation.zh-CN.md) |
 | M5／M6 准备 | WriteGate、预订 saga、对账、披露、内核复用与 sponsor 边界只以受闸契约或默认关闭机制存在。它们不会激活供应商写入，也不能证明真实试点。 | ADR-17／18；§10；[WriteGate 设计](design/write-gate-production-design.zh-CN.md) |
 
 ### 9.2 当前工程线
@@ -249,13 +249,13 @@ Option      = { id, move(services×transfers×缓冲×红眼×tz), stay?(晚数/
 | D-37 | CfT／Chromium 扩展 API 目前看不到 Dida 的 HttpOnly 票据 cookie，因此 quick login check 可能误报 `needs-login`；页面请求与被动响应嗅探仍可工作。 | 上游修复，或经验证的品牌 Chrome + 商店扩展路径能够观察所需登录态。[#272](https://github.com/Danceiny/gotry/issues/272)（已按「推迟」关闭） |
 | D-13 | 用户会话 adapter 仍会受真实站点与浏览器漂移影响；离线 parser 和 static comparator 不代表 connected 行为。 | 按[会话 RFC](rfc/user-session-data-rfc.zh-CN.md)为每个支持 adapter 采集真实 connected 与显式 degraded 证据，包括 challenge／guard stop 语义和 packaged entry 行为；清单见[适配器指南](design/adapter-authoring-guide.zh-CN.md) §4。[#272](https://github.com/Danceiny/gotry/issues/272)（已按「推迟」关闭） |
 | D-15 | 单文件 tenant 账本尚无已准入的多写者、云备份或多机复制路径。 | 触发已满足（2026-10-21）：founder 立项 AaaS（[#674](https://github.com/Danceiny/gotry/issues/674)；[#275](https://github.com/Danceiny/gotry/issues/275) 保持关闭，留作历史）。A1 已按 [AaaS RFC](rfc/aaas-rfc.zh-CN.md) §7 离线证明 claim fencing、备份与恢复语义（run-all §89–§92 与 §101），限度见该 RFC 与安全设计 S-12；多副本上线（A3）与生产多用户证据（A4）仍待完成，只有 A4 才能关闭 D-15。夹具演练不算数：[报告](evaluation/trigger-drill-report-core.zh-CN.md)。 |
-| D-18 | M3 缺少真实种子用户证据。 | 真实 50–200 人 cohort 同时达到完成率 ≥40%、NPS ≥40、POI 幻觉率 <1%，并具备窗口内可复跑 nightly 证据；synthetic fixture 与无凭证 waiting run 不计入。[#22](https://github.com/Danceiny/gotry/issues/22) |
-| D-19 | M4 缺少可观察的回访用户价值。 | `observed_private` cohort 达到 N≥5、规划时间 median reduction ≥0.5，输入采用 HMAC 假名键，具备人工 source review，且 review digest 绑定报告 summary；candidate 或 synthetic export 不计入。[#20](https://github.com/Danceiny/gotry/issues/20)（已按「推迟」关闭） |
+| D-18 | M3 真实种子用户证据是后续证据项，不是前置门（founder 2026-12-19）。 | 真实 50–200 人 cohort 达到完成率 ≥40%、NPS ≥40、POI 幻觉率 <1%，并具备窗口内可复跑 nightly 证据，保留为观测指标；synthetic fixture 与无凭证 waiting run 不计入。[#22](https://github.com/Danceiny/gotry/issues/22) |
+| D-19 | M4 可观察的回访用户价值是后续证据项，不是前置门（founder 2026-12-19）。 | `observed_private` cohort 达到 N≥5、规划时间 median reduction ≥0.5，输入采用 HMAC 假名键，具备人工 source review，且 review digest 绑定报告 summary；candidate 或 synthetic export 不计入。[#20](https://github.com/Danceiny/gotry/issues/20)（已按「推迟」关闭） |
 | D-22 | `pending_writes` 仍缺 booking saga 契约指定的物理非空 receipt CHECK；outbox 自身已有约束，但不能替代这一接缝。 | 在已准入的 M5 Entry 中加入 schema CHECK 并冻结接缝词汇，且不得提前激活供应商写路径。[#136](https://github.com/Danceiny/gotry/issues/136)（已按「推迟」关闭）、[#231](https://github.com/Danceiny/gotry/issues/231) |
 | D-26 | 事实闸对部分无锚文本仍依赖有界反向抽取，尚无已准入的 FX／多币种结算政策或完整 live-source 覆盖；已知或带锚断言当前仍 fail-closed。 | 将每项残余替换为具名 canonical fact path 和反例；只有真实供应商报价、预算或目的地需求出现时才准入非 CNY 处理。[#381](https://github.com/Danceiny/gotry/issues/381)、[#344](https://github.com/Danceiny/gotry/issues/344) |
 | D-28 | 外部 benchmark 尚未产出 matched、可归因证据集；diagnostic run 与部分 terminal 不能支持 uplift 声明。 | 冻结 cohort 必须得到有效非空 terminal 且 evaluator 已执行，再满足原 manifest 与 registry 控制后才允许 aggregate 或 uplift 陈述。[#203](https://github.com/Danceiny/gotry/issues/203)、[评测契约](evaluation/evaluation-foundation.zh-CN.md) |
 | D-29 | Booking Copilot 缺少真实库存产品验收；工程契约、fixture 与可复现产物不能替代该旅程。 | 冻结 GoTry、hotel-be、hotel-fe 精确 SHA；覆盖 tenant、customer、storefront、payment-link；至少让一条 unavailable／changed 报价经重新搜索、新 CheckAvail 与原 Checkout 恢复；`Book` 只在 Checkout；未知结果经 QueryOrders 对账并留存清理证据；在真实库存上观察 availability reducer 的 typed 子状态。产品跟踪：[#142](https://github.com/Danceiny/gotry/issues/142)（已按「推迟」关闭；其评论保留 UAT 证据轨迹）。 |
-| D-33 | M4→M6 program 仍缺把回访用户价值、供应链与 B2B 复用连接起来的真实证据和准入决定。 | 满足 D-18／D-19；取得 M5 protocol、buyer、routing、reconciliation、UAT signing 或内部授权证据；再取得独立 M6 Entry 决定与真实 pilot 合同。[#270](https://github.com/Danceiny/gotry/issues/270)、[#136](https://github.com/Danceiny/gotry/issues/136)、[#137](https://github.com/Danceiny/gotry/issues/137)（均已关闭；#136、#137 按「推迟」） |
+| D-33 | M4→M6 program 仍缺把回访用户价值、供应链与 B2B 复用连接起来的真实证据和准入决定。 | 将 D-18／D-19 作为后续证据项（非前置门）处理；取得 M5 protocol、buyer、routing、reconciliation、UAT signing 或内部授权证据；再取得独立 M6 Entry 决定与真实 pilot 合同。[#270](https://github.com/Danceiny/gotry/issues/270)、[#136](https://github.com/Danceiny/gotry/issues/136)、[#137](https://github.com/Danceiny/gotry/issues/137)（均已关闭；#136、#137 按「推迟」） |
 | D-39 | 地面接驳逻辑仅覆盖显式坐标驾车估算与静态价格证据；live traffic、transit／rail、fare、地址解析和更广组合未准入。 | 每条扩展路径都需要具名产品场景、数据源、新鲜度契约、访问边界与真实数据证明；只读路由不授权任何写路径。现已建立夹具层面的合规闸，任何未来的活体路线适配器都必须通过（未准入任何供应商）；已准入路径的供应商故障详情在进入工具结果前会被清洗；响应侧的两处契约缺口（供应商自述模式、方向绑定）已修复：与请求矛盾的供应商声明一律失败关闭、回落到静态估算——[报告](evaluation/trigger-drill-report-contracts.zh-CN.md)。跟踪 issue [#429](https://github.com/Danceiny/gotry/issues/429)（2026-10-05 以 deferred 关闭；触发条件出现时另开新 issue）。 |
 
 ## 11. 保鲜机制
