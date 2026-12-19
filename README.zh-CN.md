@@ -144,6 +144,7 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 - **LLM key**：首次打开 web 且无可用模型提供商时，会弹「添加一个 API Key 开始使用」。
 - **第三方 / OpenAI 兼容端点**：设置 →「模型」→「添加模型提供商」→「自定义模型 API」。
 - **或用环境变量**：`cp .env.example .env`，填 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`。
+- **没 key？** 先看离线 demo：`cd ts && npx tsx scripts/gotry-try-demo.ts`。
 
 ## 隐私与可信
 
