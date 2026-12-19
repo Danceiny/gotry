@@ -142,6 +142,7 @@ Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints in
 - **LLM key**: the first web open with no usable model provider shows "Add an API key to get started".
 - **Third-party / OpenAI-compatible endpoints**: Settings → Models → "Add model provider" → "Custom model API".
 - **Or via environment**: `cp .env.example .env` and fill `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`.
+- **No key yet?** Try the offline demo first: `cd ts && npx tsx scripts/gotry-try-demo.ts`.
 
 ## Privacy and Trust
 
