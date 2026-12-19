@@ -139,6 +139,10 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 
 Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.2.2-rc.3` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
 
+- **LLM key**: the first web open with no usable model provider shows "Add an API key to get started".
+- **Third-party / OpenAI-compatible endpoints**: Settings → Models → "Add model provider" → "Custom model API".
+- **Or via environment**: `cp .env.example .env` and fill `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`.
+
 ## Privacy and Trust
 
 The personal desktop account-session channel reads realtime data from **your own logged-in Chrome**, under four hard rules:
