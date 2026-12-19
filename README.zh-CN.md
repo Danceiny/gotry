@@ -124,13 +124,22 @@ GoTry: 收到。先把约束记下来——
 
 ## 快速开始
 
+**npm 用户**：
+
 ```bash
 npx @danceiny/gotry web        # → 浏览器打开 http://127.0.0.1:3080
 npx @danceiny/gotry doctor     # 可选渠道体检(--fix 补装)
 npx @danceiny/gotry "我想从深圳休整两天,预算 3000"   # headless 一问一答
 ```
 
-前置 Node ≥ 22.15。LLM key 由 dsh 宿主 UI 配（OpenAI 兼容端点同），gotry 不问也不回显。任何 npm 兼容 registry 皆可；镜像 `latest` 滞后时钉精确版本。仓内请走源码入口 `./gotry web`（裸名 npx 在仓内会失败）。符合条件的启动可能提供一次可选能力检查；CI / 非 TTY 不询问、不安装。onboarding 细节与运维脚本：[`docs/tools.md`](docs/tools.zh-CN.md)。源码安装：`npm ci && npm --prefix ts ci && node scripts/build-dist.mjs`——与 npm 包同一组钉死的 DSH `0.2.0-rc.2` closure。全栈验证：`./scripts/run-all-tests.sh`。
+**源码检出**：
+
+```bash
+npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
+./gotry web
+```
+
+前置 Node ≥ 22.15。LLM key 由 dsh 宿主 UI 配（OpenAI 兼容端点同），gotry 不问也不回显。任何 npm 兼容 registry 皆可；镜像 `latest` 滞后时钉精确版本。仓内请走源码入口 `./gotry web`（裸名 npx 在仓内会失败）。符合条件的启动可能提供一次可选能力检查；CI / 非 TTY 不询问、不安装。onboarding 细节与运维脚本：[`docs/tools.md`](docs/tools.zh-CN.md)。源码检出与 npm 包同一组钉死的 DSH `0.2.0-rc.2` closure。全栈验证：`./scripts/run-all-tests.sh`。
 
 ## 隐私与可信
 

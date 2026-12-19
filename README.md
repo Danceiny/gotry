@@ -122,13 +122,22 @@ Single best finding: two unrelated products derived their weekdays from the 2025
 
 ## Quick Start
 
+**npm users**:
+
 ```bash
 npx @danceiny/gotry web        # → http://127.0.0.1:3080
 npx @danceiny/gotry doctor     # optional-channel health check (--fix to repair)
 npx @danceiny/gotry "Two recovery days from Shenzhen, budget 3000"   # headless one-shot
 ```
 
-Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). Source install: `npm ci && npm --prefix ts ci && node scripts/build-dist.mjs` — the same pinned DSH `0.2.0-rc.2` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
+**Source checkout**:
+
+```bash
+npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
+./gotry web
+```
+
+Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.2.0-rc.2` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
 
 ## Privacy and Trust
 
