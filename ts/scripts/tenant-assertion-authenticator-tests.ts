@@ -496,7 +496,7 @@ try {
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: `xxxxxxx${token}` }, readBody: async () => BODY }), null)
     // Missing header, non-string header value, no headers at all.
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: {}, readBody: async () => BODY }), null)
-    assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: [`Bearer ${token}`] }, readBody: async () => BODY }), null)
+    assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: [`Bearer ${token}`] as unknown as string }, readBody: async () => BODY }), null)
     // An oversized token is refused before the format is consulted.
     const permissive = new SignedAssertionAuthenticator({ format: staticClaimsFormat(baseClaims()), keys: permissiveKeyring, now: () => NOW })
     assert.equal(await permissive.authenticate({ method: 'POST', path: POST, headers: { authorization: `Bearer ${'a'.repeat(20_000)}` }, readBody: async () => BODY }), null)
