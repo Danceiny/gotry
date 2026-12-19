@@ -171,6 +171,12 @@ if (!existsSync(staticPatch)) {
   console.error(`[gotry] 找不到 patch 配置: ${staticPatch}`)
   process.exit(1)
 }
+// 源码检出缺少 dist 且未启用 tsx loader 时，回退到 ts/src/index.ts 会被 Node
+// strip-only 拒绝(ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX，用户只看到内部术语)。
+if (!installedPackageMode && !tsxLoaderActive && !existsSync(distEntry)) {
+  console.error('[gotry] 尚未构建 dist：请先运行 `npm ci && npm --prefix ts ci && node scripts/build-dist.mjs`，或安装 tsx 后重试（NODE_OPTIONS="--import tsx"）。')
+  process.exit(1)
+}
 if (!existsSync(pluginEntry)) {
   console.error(`[gotry] 找不到插件入口: ${pluginEntry}(包不完整?)`)
   process.exit(1)
