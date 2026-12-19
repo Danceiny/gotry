@@ -151,7 +151,7 @@ Trust is structural, not promised:
 6. **Your data is yours** — state under `gotry-state/`; tests run on isolated roots.
 
 ## Project Status and Roadmap
-Current boundary: deterministic planning and evidence-bound read capabilities are available; booking and real-user acceptance remain outside the shipped claim. See the [architecture](docs/architecture.md) and [roadmap](docs/roadmap.md).
+Current boundary: deterministic planning and evidence-bound read capabilities are available; the booking write path stays sealed. Per the founder decision of 2026-12-19, UX optimization is brought forward — no longer waiting for real repeat users, first making the product attractive to users. See the [architecture](docs/architecture.md) and [roadmap](docs/roadmap.md).
 
 **v0.2.0-rc.33** on npm (`latest`). Pre-1.0: the core loop works end to end; evaluation is still at deterministic contracts and validators, with no external scores or uplift claims. External W2A events are contract-only and inert; no real sensor bridge or consumer is active yet.
 
@@ -165,7 +165,7 @@ Current boundary: deterministic planning and evidence-bound read capabilities ar
 **Not yet**
 
 - No supplier booking or payment path is active; any future write remains behind WriteGate and trusted user confirmation.
-- Live-availability evidence is partial, and the real-user cohort has not reached its exit bar.
+- Live-availability evidence is partial; a real-user cohort is no longer an entry gate (founder 2026-12-19), and finalization rate, NPS and similar metrics remain later evidence items and observation metrics.
 - English coverage remains limited to the solver output layer.
 
 ```mermaid
@@ -174,8 +174,8 @@ timeline
   M0 ✅ : Deterministic pipeline — dual engines reconciled
   M1 ✅ : Agent form — chat as interface
   M2 ✅ : Realtime data — evidence tags go live
-  M3 ◀ current : MVP — web face + 50–200 seed users, evidence open
-  M4 : Memory &amp; next departure — wish pool · cohort evidence
+  M3 ◀ current : MVP — web face; UX optimization brought forward (2026-12-19), seed cohort not a gate
+  M4 : Memory &amp; next departure — wish pool · repeat cohort as an observation metric
   M5 : Transaction loop — WriteGate-gated booking
   M6 : B2B embedding — zero-kernel-diff sponsor plugin
 ```
