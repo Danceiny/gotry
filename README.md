@@ -31,7 +31,7 @@ The model owns the language ends; deterministic code owns the numbers:
 flowchart LR
   U(["Traveler: 'I want three relaxing days in Dali'"]) --> A
   subgraph LANG["LLM owns — language"]
-    A["Motivation interview<br/>working window · bookings · departure city"] --> B["Fact extraction<br/>working-hours &amp; leave semantics"]
+    A["Motivation interview<br/>departure city · dates · budget · bookings"] --> B["Fact extraction<br/>working-hours &amp; leave semantics"]
   end
   subgraph NUM["Deterministic TypeScript kernel — ordinary choice path"]
     C["Candidate enumeration<br/>solveChoiceSegment"] --> D["Evaluate each choice<br/>evaluateChoice · true-cost checks"] --> V["Choice verdict<br/>feasible / infeasible · recommendation"]

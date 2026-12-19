@@ -31,7 +31,7 @@
 flowchart LR
   U(["旅行者:「我想去大理躺三天」"]) --> A
   subgraph LANG["LLM 负责——语言"]
-    A["动机访谈<br/>工作窗口 · 已订资源 · 出发城市"] --> B["事实抽取<br/>工时与休假语义"]
+    A["动机访谈<br/>出发城市 · 日期 · 预算 · 已订资源"] --> B["事实抽取<br/>工时与休假语义"]
   end
   subgraph NUM["确定性 TypeScript 内核——普通候选路径"]
     C["候选枚举<br/>solveChoiceSegment"] --> D["逐个评估选择<br/>evaluateChoice · 真成本检查"] --> V["选择判决<br/>可行 / 不可行 · 推荐"]

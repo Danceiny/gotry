@@ -29,8 +29,10 @@ Open **http://127.0.0.1:3080** in your browser (the dsh UI; first cold start tak
 ## How to Use It: The Conversation Is the Interface
 
 No forms, no navigation — just type as if talking to a person. GoTry first asks about
-missing key information (work windows / already-booked resources); every open question
-is a **multiple-choice question with trade-offs**; write operations always ask you first.
+missing key information most travellers can answer (departure city, dates, budget,
+already-booked flights or hotels); it only asks about working hours if you mention
+remote work or a time zone. Every open question is a **multiple-choice question with
+trade-offs**; write operations always ask you first.
 
 ### Try It: An Infeasible Dream Gets Caught
 
@@ -52,13 +54,13 @@ door-to-door all-in cost, and the evidence chain.
 
 Expected: the engine judges each leg's schedule (work windows take effect; conflicting
 flights are excluded with reasons); for red-eye legs it computes "arrival energy"
-instead of only looking at ticket price; resources you booked before are treated as
-hard anchors — nothing gets replanned from scratch.
+instead of only looking at ticket price; flights or hotels you already booked are kept
+as they are — nothing gets replanned from scratch.
 
 ### Try It: A Return Visit (Cross-Session Memory)
 
 Open GoTry a second time and say "想出去走走": it **does not re-ask** the fields you
-already answered, like work windows or budget (the profile is already in the system
+already answered, like dates, budget or working hours (the profile is already in the system
 prompt); if a "next departure" wish you made earlier has its conditions hit, it
 mentions at most 1 — and does not disturb you when nothing hits.
 
