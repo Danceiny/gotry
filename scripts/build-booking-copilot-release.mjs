@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, renameSync } from 'node:fs'
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isForbiddenReleasePath } from './release-lib.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCHEMA_VERSION = 'booking.surface'
@@ -173,9 +174,7 @@ try {
   }, null, 2)}\n`)
   const entries = walk(release).filter((path) => path !== 'MANIFEST.sha256')
   for (const path of entries) {
-    if (path === '.git' || path.startsWith('.git/') || path.split('/').some((part) => part === '.env' || part.startsWith('.env.') || /^(?:secret|secrets)(?:[._-]|$)/i.test(part))) {
-      fail(`forbidden release path: ${path}`)
-    }
+    if (isForbiddenReleasePath(path)) fail(`forbidden release path: ${path}`)
   }
   writeFileSync(join(release, 'MANIFEST.sha256'), entries.map((path) => `${sha256(join(release, path))}  ${path}`).join('\n') + '\n')
   renameSync(release, destination)

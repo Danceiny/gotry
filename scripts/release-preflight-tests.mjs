@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { RELEASE_CHECK_PREFIX, compareSemver, looksLikeSecret, parseSemver, redact } from './release-lib.mjs'
+import { RELEASE_CHECK_PREFIX, compareSemver, isForbiddenReleasePath, looksLikeSecret, parseSemver, redact } from './release-lib.mjs'
 import { findCiProof, judgeCheckRuns, parseArgs, parseRepo, runPreflight, writeExpected } from './release-preflight.mjs'
 
 let checks = 0
@@ -38,6 +38,14 @@ ok(looksLikeSecret(`npm notice token ${'npm_'}${'a1B2'.repeat(9)}`), 'an npm tok
 ok(looksLikeSecret(`Bearer ${'eyJhbGciOiJSUzI1NiJ9'}.${'eyJzdWIiOiJyZXBvIn0'}.${'c2lnbmF0dXJlLWJ5dGVz'}`), 'a JWT shape is a secret')
 ok(!looksLikeSecret('npm verbose oidc Successfully retrieved and set token\nhttp fetch PUT 200 https://registry.npmjs.org/@danceiny%2fgotry 812ms'), 'ordinary verbose npm output is not')
 ok(!looksLikeSecret('npm_config_registry=https://registry.npmjs.org/ and eyJ is a prefix'), 'a short npm_ word or a bare eyJ is not')
+
+// ---- release-lib: forbidden release paths (secret/env/git guard) ----
+for (const path of ['.git', '.git/config', 'nested/.git/HEAD', '.env', 'sub/.env', '.env.local', 'sub/.env.production', '.worktree.env', 'secrets', 'secrets/api-key.txt', 'secret.json', 'secret-key.pem', 'src/secret/x.ts', 'node_modules/pkg/.env', 'node_modules/pkg/.git/config']) {
+  ok(isForbiddenReleasePath(path), `forbidden release path: ${path}`)
+}
+for (const path of ['dist/src/index.js', 'package.json', 'node_modules/@deepseek-ai/dsh-client-ui-secret-mask/lib/types/client/secret-rule.d.ts', 'node_modules/@deepseek-ai/dsh-client-ui-secret-mask/src/client/secret-rule.ts', 'node_modules/foo/secret.js']) {
+  ok(!isForbiddenReleasePath(path), `allowed release path: ${path}`)
+}
 
 // ---- argument parsing ----
 eq(parseArgs(['--tag', 'latest']).tag, 'latest')
