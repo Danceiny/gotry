@@ -137,7 +137,7 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 ./gotry web
 ```
 
-Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.2.0-rc.2` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
+Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.2.2-rc.3` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
 
 ## Privacy and Trust
 
@@ -216,7 +216,7 @@ Documents ship as bilingual pairs (`x.md` English + `x.zh-CN.md` 中文); diverg
 
 **MIT** — same as upstream dsh. See [LICENSE](LICENSE).
 
-**Built with**: DeepSeek Harness 0.2.0-rc.2 (root-pinned) · Cordis · Z3 (WASM) · loopx (pipx) · hotelbyte-cli · Agent-Reach v1.5.0 · OpenFlights · TypeScript
+**Built with**: DeepSeek Harness 0.2.2-rc.3 (root-pinned) · Cordis · Z3 (WASM) · loopx (pipx) · hotelbyte-cli · Agent-Reach v1.5.0 · OpenFlights · TypeScript
 
 **Version baseline: `v0.2.0-rc.33` (npm `latest`).** Verification gates: `scripts/run-all-tests.sh`; release flow: `scripts/publish-npm.sh`.
 
