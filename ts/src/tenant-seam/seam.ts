@@ -31,11 +31,20 @@ export interface AuthenticatedCaller {
   readonly scope: string
 }
 
-/** The request as an authenticator sees it: read-only, without the body. */
+/**
+ * The request as an authenticator sees it: read-only. The body is not part of the value; an authenticator
+ * that binds the request digest (ADR-27) asks for the exact raw bytes through `readBody`, which the server
+ * buffers once and hands to the turn handler unchanged.
+ */
 export interface CallerRequest {
   readonly method: string
   readonly path: string
   readonly headers: IncomingHttpHeaders
+  /**
+   * The exact raw body bytes of the request. Optional: header-only authenticators (and the shared bearer
+   * form) never cause the body to be read before the quotas are admitted.
+   */
+  readonly readBody?: () => Promise<Uint8Array>
 }
 
 export interface CallerAuthenticator {
