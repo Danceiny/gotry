@@ -4,8 +4,9 @@
  * One tenant must not be able to move another tenant's latency budget, and one organization must not be able to
  * move another organization's. The meter therefore counts at two scopes (the ledger tenant and its organization) and
  * a global concurrency cap, and refuses with a typed `QuotaExceededError` (HTTP 429) before the expensive work: a
- * refused turn is turned away after authentication and before the request body is read, the lease is acquired or a
- * planner is started.
+ * refused turn is turned away after authentication and before the turn handler reads the request body (a header-only
+ * authenticator never reads the body; an assertion authenticator bound to the request digest has already read the raw
+ * bytes to verify the digest), before the lease is acquired or a planner is started.
  *
  * Dimensions: concurrent turns, turn rate, LLM tokens and cost (priced by the frozen ADR-20 table, in the same code
  * the nightly evidence uses), bridge job rate, and ledger size. Windows are rolling, driven by an injected
