@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { REQUIRED_BENCHMARK_DSH_VERSION } from '../../bin/gotry-runtime-resolution.js'
 import {
+  dshManifestDependencies,
   parsePnpmDshLock,
   REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
   validateDshRuntimeClosure,
@@ -14,10 +15,10 @@ assert.ok(consumerRoot, 'usage: pnpm-dsh-closure-proof.ts <clean-consumer-root>'
 const installedPackage = JSON.parse(readFileSync(
   resolve(consumerRoot, 'node_modules/@danceiny/gotry/package.json'),
   'utf8',
-)) as { dependencies?: Record<string, string> }
+)) as { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string> }
 const lockPackages = parsePnpmDshLock(readFileSync(resolve(consumerRoot, 'pnpm-lock.yaml'), 'utf8'))
 const closure = validateDshRuntimeClosure({
-  dependencies: installedPackage.dependencies ?? {},
+  dependencies: dshManifestDependencies(installedPackage),
   lockPackages,
   runtimeVersion: REQUIRED_BENCHMARK_DSH_VERSION,
   expectedPackageCount: REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,

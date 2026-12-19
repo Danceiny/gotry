@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { REQUIRED_BENCHMARK_DSH_VERSION } from '../../bin/gotry-runtime-resolution.js'
 import {
+  dshManifestDependencies,
   parsePnpmDshLock,
   parsePnpmRootDshImporter,
   REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
@@ -53,8 +54,9 @@ try {
   const rootLock = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf-8')) as {
     packages?: Record<string, { version?: string }>
   }
+  const installedDshDependencies = dshManifestDependencies(installedPkg)
   const dshClosure = validateDshRuntimeClosure({
-    dependencies: installedPkg.dependencies ?? {},
+    dependencies: installedDshDependencies,
     lockPackages: rootLock.packages ?? {},
     runtimeVersion: REQUIRED_BENCHMARK_DSH_VERSION,
     expectedPackageCount: REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
@@ -62,13 +64,13 @@ try {
   console.log(`dsh closure: ${dshClosure.names.length} packages pinned at ${dshClosure.version}`)
   const pnpmLock = readFileSync(join(repoRoot, 'pnpm-lock.yaml'), 'utf-8')
   const pnpmClosure = validateDshRuntimeClosure({
-    dependencies: installedPkg.dependencies ?? {},
+    dependencies: installedDshDependencies,
     lockPackages: parsePnpmDshLock(pnpmLock),
     runtimeVersion: REQUIRED_BENCHMARK_DSH_VERSION,
     expectedPackageCount: REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
   })
   const pnpmImporter = validatePnpmRootDshImporter({
-    dependencies: installedPkg.dependencies ?? {},
+    dependencies: installedDshDependencies,
     importerEntries: parsePnpmRootDshImporter(pnpmLock),
     runtimeVersion: REQUIRED_BENCHMARK_DSH_VERSION,
     expectedPackageCount: REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,

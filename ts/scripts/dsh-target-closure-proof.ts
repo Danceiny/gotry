@@ -28,6 +28,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { REQUIRED_BENCHMARK_DSH_VERSION } from '../../bin/gotry-runtime-resolution.js'
 import {
+  dshManifestDependencies,
   parsePnpmDshLock,
   parsePnpmRootDshImporter,
   REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
@@ -66,7 +67,11 @@ const REMOVED_SENTINELS = [
 
 const repoRoot = join(import.meta.dirname, '..', '..')
 
-type Pkg = { dependencies?: Record<string, string>; overrides?: Record<string, string> }
+type Pkg = {
+  dependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+  overrides?: Record<string, string>
+}
 function readJson(filePath: string): Pkg {
   return JSON.parse(readFileSync(filePath, 'utf8')) as Pkg
 }
@@ -90,8 +95,11 @@ assert.equal(
 )
 
 // 2. 根 manifest:全部 dsh* 依赖精确锁定目标版本,包数 = 目标。
+//    Platform-only packages (e.g. dsh-experimental-cua-macos, os=darwin) live in
+//    optionalDependencies so npm ci skips them on other platforms instead of
+//    failing with EBADPLATFORM; the closure still counts both sections.
 const rootPkg = readJson(join(repoRoot, 'package.json'))
-const rootDeps = rootPkg.dependencies ?? {}
+const rootDeps = dshManifestDependencies(rootPkg)
 assert.equal(rootDeps['@deepseek-ai/dsh'], TARGET_VERSION, '根 manifest @deepseek-ai/dsh 未锁定目标版本')
 const rootDshNames = dshDependencyNames(rootDeps)
 for (const name of rootDshNames) {
@@ -106,8 +114,15 @@ for (const name of REMOVED_SENTINELS) {
 assert.equal(rootDshNames.length, TARGET_PACKAGE_COUNT, `根 manifest dsh 包数不符:${rootDshNames.length}(expected ${TARGET_PACKAGE_COUNT})`)
 
 // 3. 根 npm lock 闭包与 manifest 集合/版本/包数一致。
+type LockPackageEntry = {
+  version?: string
+  optional?: boolean
+  os?: string[]
+  cpu?: string[]
+  libc?: string[]
+}
 const npmLock = JSON.parse(readFileSync(join(repoRoot, 'package-lock.json'), 'utf8')) as {
-  packages?: Record<string, { version?: string }>
+  packages?: Record<string, LockPackageEntry>
 }
 const npmClosure = validateDshRuntimeClosure({
   dependencies: rootDeps,
@@ -230,11 +245,49 @@ for (const name of rootDshNameSet) {
 // 9. ts/ 实际安装树:用 ts 包的 createRequire 上下文解析每个 dsh 包的 package.json,
 //    读取版本,断言全精确目标版本;解析路径必须直接位于 ts/node_modules/@deepseek-ai/
 //    下(非嵌套),拒绝混合版本。
+//    Platform-only optional packages (e.g. dsh-experimental-cua-macos, os=darwin) are
+//    skipped by npm on other platforms, so their absence is accepted only when the
+//    root manifest declares them in optionalDependencies and both locks mark them
+//    optional with an os/cpu mismatch against the current platform.
+function matchesPlatformRule(allowed: string[] | undefined, actual: string): boolean {
+  if (!allowed || allowed.length === 0) return true
+  let allowListed = false
+  for (const rule of allowed) {
+    if (rule.startsWith('!')) {
+      if (rule.slice(1) === actual) return false
+    } else {
+      allowListed = true
+      if (rule === actual) return true
+    }
+  }
+  return !allowListed
+}
+
+function isPlatformExcludedOptional(entries: Array<LockPackageEntry | undefined>): boolean {
+  return entries.every((entry) => entry !== undefined
+    && entry.optional === true
+    && (!matchesPlatformRule(entry.os, process.platform) || !matchesPlatformRule(entry.cpu, process.arch)))
+}
+
+const rootOptionalDeps = rootPkg.optionalDependencies ?? {}
 const tsRequire = createRequire(join(tsDir, 'package.json'))
 const tsNodeModulesDshDir = join(tsDir, 'node_modules', '@deepseek-ai')
 const tsInstalledNames = new Set<string>()
+const tsPlatformExcludedNames = new Set<string>()
 for (const name of rootDshNames) {
-  const pkgJsonPath = tsRequire.resolve(join(name, 'package.json'))
+  let pkgJsonPath: string
+  try {
+    pkgJsonPath = tsRequire.resolve(join(name, 'package.json'))
+  } catch (error) {
+    if (Object.hasOwn(rootOptionalDeps, name) && isPlatformExcludedOptional([
+      tsLockPackages[`node_modules/${name}`] as LockPackageEntry | undefined,
+      npmLock.packages?.[`node_modules/${name}`],
+    ])) {
+      tsPlatformExcludedNames.add(name)
+      continue
+    }
+    throw error
+  }
   const entry = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { version?: string }
   assert.equal(
     entry.version,
@@ -254,12 +307,13 @@ for (const name of rootDshNames) {
   tsInstalledNames.add(name)
 }
 assert.equal(
-  tsInstalledNames.size,
+  tsInstalledNames.size + tsPlatformExcludedNames.size,
   TARGET_PACKAGE_COUNT,
-  `ts 安装树 dsh 包数不符:${tsInstalledNames.size}(expected ${TARGET_PACKAGE_COUNT})`,
+  `ts 安装树 dsh 包数不符:${tsInstalledNames.size}(+${tsPlatformExcludedNames.size} platform-excluded;expected ${TARGET_PACKAGE_COUNT})`,
 )
 
 console.log(
   `DSH TARGET CLOSURE PROOF: root ${npmClosure.names.length} npm / ${pnpmClosure.names.length} pnpm / ${pnpmImporter.names.length} importer, ` +
-    `ts ${tsExplicitDsh.length} explicit / ${tsOverrideDshNames.length} overrides / ${tsLockDshNames.size} lock / ${tsInstalledNames.size} installed at ${TARGET_VERSION}`,
+    `ts ${tsExplicitDsh.length} explicit / ${tsOverrideDshNames.length} overrides / ${tsLockDshNames.size} lock / ${tsInstalledNames.size} installed` +
+    `${tsPlatformExcludedNames.size > 0 ? ` (+${tsPlatformExcludedNames.size} platform-excluded: ${[...tsPlatformExcludedNames].join(',')})` : ''} at ${TARGET_VERSION}`,
 )

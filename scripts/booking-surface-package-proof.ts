@@ -18,6 +18,7 @@ import { createDshEmbeddedBookingPlanner } from '@danceiny/gotry/booking-surface
 import { startBookingCopilotFromEnvironment } from '@danceiny/gotry/booking-surface/startup'
 import { REQUIRED_BENCHMARK_DSH_VERSION } from '../bin/gotry-runtime-resolution.js'
 import {
+  dshManifestDependencies,
   REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
   validateDshRuntimeClosure,
 } from '../ts/scripts/dsh-runtime-closure.ts'
@@ -366,12 +367,13 @@ if (failures.length === 0) console.log('PACKED CONSUMER DSH CORE BOOT: OK')
   if (!injection) {
     const installedPackage = JSON.parse(readFileSync(join(packedConsumer, 'node_modules/@danceiny/gotry/package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
     }
     const consumerLock = JSON.parse(readFileSync(join(packedConsumer, 'package-lock.json'), 'utf8')) as {
       packages?: Record<string, { version?: string }>
     }
     const npmClosure = validateDshRuntimeClosure({
-      dependencies: installedPackage.dependencies ?? {},
+      dependencies: dshManifestDependencies(installedPackage),
       lockPackages: consumerLock.packages ?? {},
       runtimeVersion: REQUIRED_BENCHMARK_DSH_VERSION,
       expectedPackageCount: REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
