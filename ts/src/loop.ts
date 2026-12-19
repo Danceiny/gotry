@@ -3,10 +3,10 @@
  *
  * 自顶向下:循环只依赖两个端口——LlmPort(mock/真)与确定性工具(interview_next)。
  * 求解/渲染接线是 S2 后续段;本段验收:重放用户开场白,系统一轮内完成
- * 日历断言 + 访谈补全启动(问出工作窗口与已订资源——Kimi 第 6 轮才问的事)。
+ * 日历断言 + 访谈补全启动(已订资源照问;工作窗口仅在用户提到工作/远程/时区时追问)。
  */
 
-import type { InterviewQuestion, TripState, TravelerProfile, Turn, CalendarState, SolveResult } from './contracts.ts'
+import type { GateOption, InterviewQuestion, TripState, TravelerProfile, Turn, CalendarState, SolveResult } from './contracts.ts'
 import type { JourneySpecTS } from './unified.ts'
 import { buildTimeAnchor, isRealIsoDate, planningWindowBounds, parsePlanningWindow, type PlanningWindow, type TimeAnchor } from './time-anchor.ts'
 import type { TravelSlotExtraction } from './travel-slots.ts'
@@ -43,35 +43,47 @@ export function newState(year = 2026): TripState {
   }
 }
 
-/** ADR-9:访谈由缺失字段驱动(确定性,无 LLM 即兴) */
-export function interviewNext(state: TripState): { questions: InterviewQuestion[]; missing: string[] } {
+/** 只有用户自己提到边玩边办公/工作时段/时区/上班安排时,才追问工作窗口;普通休假用户不问。 */
+const WORK_CONTEXT_RE = /远程|居家办公|边玩边(?:工作|办公)|带电脑|保持在线|工作(?:时间|时段|窗口)|时区|开会|workation|remote\s*work|working\s*hours|time\s*zone|timezone|\bwfh\b/i
+
+export function mentionsWorkContext(turns: Turn[] | string): boolean {
+  const text = typeof turns === 'string'
+    ? turns
+    : turns.filter(t => t.role === 'user').map(t => t.text).join('\n')
+  return WORK_CONTEXT_RE.test(text)
+}
+
+const BUDGET_TIER_OPTIONS: GateOption[] = [
+  { label: '能省则省', tradeOff: '花得少,接驳/中转多走一点' },
+  { label: '平衡', tradeOff: '价格和舒适兼顾' },
+  { label: '时间优先', tradeOff: '少折腾,时间最省' },
+]
+
+/** ADR-9:访谈由缺失字段驱动(确定性,无 LLM 即兴)。
+ *  workContext=false(默认)表示对话里没有工作信号:普通休假用户不追问工作窗口。 */
+export function interviewNext(state: TripState, workContext = false): { questions: InterviewQuestion[]; missing: string[] } {
   const p = state.profile
   const questions: InterviewQuestion[] = []
-  const ww = p.workWindow as unknown as { vacation?: boolean } | undefined
-  if (!p.workWindow && !ww?.vacation) {
+  if (!p.workWindow && workContext) {
     questions.push({
       key: 'workWindow',
-      text: '你这两周要远程办公——工作时间是几点到几点、按哪个时区?这决定每天的可玩时段。',
-      why: '工作窗口直接决定每日节奏(普吉 13:00-22:00 与 9:00-18:00 是两种人生)',
+      text: '你的工作时间大概是几点到几点、按哪个时区?这决定每天哪些时段不能安排赶路。',
+      why: '工作时段决定每天哪些时间不能赶路',
     })
   }
   if (!p.bookedResources) {
     questions.push({
       key: 'bookedResources',
-      text: '已经有订好的航班或酒店吗?(哪怕只是意向)——已订资源是硬锚点,先告诉我再规划。',
-      why: '已订资源决定哪些段不可动,Kimi 式规划会绕开它们重排',
+      text: '已经有订好的航班或酒店吗?(哪怕只是意向)——先告诉我,规划时会绕开它们安排,不会推倒重来。',
+      why: '已经订好的航班或酒店不能改,规划会绕开它们安排',
     })
   }
   if (!p.budgetTier) {
     questions.push({
       key: 'budgetTier',
-      text: '预算档位:经济(¥12.6k 级)/ 舒适(¥16.3k 级)/ 便利优先?',
-      why: '分层预算决定班次与住宿的选型口径',
-      options: [
-        { label: '经济', tradeOff: '省钱,接驳多走路' },
-        { label: '舒适', tradeOff: 'workation 办公质量优先' },
-        { label: '便利优先', tradeOff: '时间最省' },
-      ],
+      text: '预算上你更偏向哪种?能省则省 / 平衡 / 时间优先',
+      why: '预算偏好决定推荐更省钱还是更省时间的方案',
+      options: BUDGET_TIER_OPTIONS.map(o => ({ ...o })),
     })
   }
   return { questions, missing: questions.map(q => q.key) }
@@ -267,9 +279,9 @@ export async function requestDeepPlanning(state: TripState): Promise<{ reply: st
     etaLabel: '约 1 小时(mock 期:秒级)',
   }
   state.gates.push({ id: `async-${ticket.id}`, question: `深度规划已启动(${ticket.etaLabel})`, options: [] })
-  const reply = '这趟行程跨度大(两周 workation + 三城 + 红眼返程),我切到**深度规划模式**:后台做多轮校验'
-    + '(锚点/工作窗口/全成本/负例排查),做好后通知你。**先留一道选择题给你**,回来直接定:'
-    + '\n1. 预算档位?(经济/舒适/便利优先)'
+  const reply = '这趟行程跨度大(多段 + 多城市 + 红眼返程),我切到**深度规划模式**:后台帮你把已订的航班酒店、'
+    + '每天可玩时间、全部花费都核对一遍,做好后通知你。**先留一道选择题给你**,回来直接定:'
+    + '\n1. 预算偏好?(能省则省 / 平衡 / 时间优先)'
   return { reply, ticket }
 }
 
@@ -362,15 +374,16 @@ export async function runTurn(
   }
   Object.assign(state.profile, facts.profile ?? {})
 
-  // 访谈:workWindow/bookedResources 是求解前置;budgetTier 转为 gate(不阻塞规划)
-  const { questions } = interviewNext(state)
+  // 访谈:bookedResources 是求解前置;workWindow 仅在用户提到工作/远程/时区时追问;budgetTier 转为 gate(不阻塞规划)
+  const workContext = mentionsWorkContext([...history, { role: 'user', text: userMsg }])
+  const { questions } = interviewNext(state, workContext)
   const blocking = questions.filter(q => q.key !== 'budgetTier')
   const budgetQ = questions.find(q => q.key === 'budgetTier')
   if (budgetQ && !state.gates.some(g => g.id === 'budget')) {
     state.gates.push({
       id: 'budget',
       question: budgetQ.text,
-      options: budgetQ.options ?? [{ label: '经济' }, { label: '舒适' }, { label: '便利优先' }],
+      options: budgetQ.options ?? BUDGET_TIER_OPTIONS,
     })
   }
 
