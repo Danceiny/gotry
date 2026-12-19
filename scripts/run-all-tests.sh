@@ -805,6 +805,10 @@ echo
 echo "=== 103. AaaS 状态层可观测性骨架(#674 A3,docs/rfc/aaas-rfc.md §4.5;位于内核之外,纯新增,零第三方依赖:进程内 hub 的订阅面携带全部九种 RouterEvent·typed 的写门围栏拒绝·配额 429 拒绝(scope·dimension·limit·重试提示,不落明文主体)·open-slot gauge·持久副本发布的 lag 钩子(DurableStore 不带时间元数据,由调用侧在 publishSnapshot 前后测量,失败以 seq null 结清),快照按事件类型·围栏原因·配额维度分桶计数;键一律是 HMAC 租户 id 与组织 id,无 PII;单回调的 onEvent/onFence/onRefusal 槽位由组合器合并 hub 与部署自己的观察者而不改任何签名,抛错的观察者或订阅者绝不改变层的结论;配额拒绝点与路由器 onFence 通向租约的接线在不改既有行为与签名的前提下最小完成;全离线,手摇时钟,隔离 mkdtemp,不碰任何共享状态) ==="
 (cd ts && npx tsx scripts/aaas-observability-tests.ts) || FAIL=1
 
+echo
+echo "=== 104. AaaS 签名断言鉴权器骨架(#674 A3.1,docs/adr-expansions.md §8.27,docs/design/aaas-security-design.md S-7·S-8·S-14;位于内核之外,零第三方依赖,只新增断言鉴权器与最小接线:CallerAuthenticator 的签名断言形态——按组织取验签密钥(注入的 AssertionVerificationKeyring,与派生租户的 OrganizationKeyring 分离,不是同一份密钥材料),格式参数化(注入 AssertionFormat 的 parse+verify,线上格式未定,测试里的 ref1 参考格式明确标注未决·仅供测试),时效(注入时钟,默认零时钟偏差,可选偏差有 MAX_CLOCK_SKEW_MS 上界,最长寿命默认 5 分钟并强制),请求摘要绑定(方法·路径·原始请求体字节的 SHA-256;server 以惰性 readBodyOnce 至多读一次请求体,把同一缓冲交给 turn handler 解析;header-only 鉴权器与共享 bearer 形态不读体,配额拒绝仍先于读体),常量时间比较;解析失败·缺字段·未知组织·验签失败·过期·摘要不符·读体失败一律返回 null 不抛出;S-8 用组织 A 的密钥签发声称组织 B 的断言被拒(正对照用 B 自己的密钥被接受);S-14 过期断言与换方法·换路径·换请求体被拒;篡改断言任一字符被拒;换一种格式实现骨架仍成立;原共享 bearer 形态与 A2 对抗套件不变;全离线,手摇时钟,真实 HTTP 跑在隔离 mkdtemp,不碰任何共享状态;mutation 清单 tenant-assertion-authenticator-mutations.json 的 21 处变异各自使其变红) ==="
+(cd ts && npx tsx scripts/tenant-assertion-authenticator-tests.ts) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
