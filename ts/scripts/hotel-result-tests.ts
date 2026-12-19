@@ -25,7 +25,9 @@ function fixture(name: string, text: string): string {
   writeFileSync(path, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(text)});\n`, { mode: 0o700 })
   return path
 }
-const query = { destination: '长春', checkIn: '2026-12-05', checkOut: '2026-12-08', adults: 2 }
+// 日期槽位动态化:会话酒店检索的日期闸拒绝过去日期(硬编码日期跨日翻成 past date,同 smoke.ts futureDate)。
+const futureDate = (offsetDays: number): string => new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10)
+const query = { destination: '长春', checkIn: futureDate(10), checkOut: futureDate(12), adults: 2 }
 const unavailable = fixture('no-suppliers', '{"code":300010002,"msg":"no available suppliers configured, please contact API seller manager"}')
 try {
   await check('Harbin hotel entry preserves the exact dates and occupancy', async () => {
