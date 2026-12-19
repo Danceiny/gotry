@@ -491,6 +491,9 @@ try {
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: `Token ${token}` }, readBody: async () => BODY }), null)
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: `Bearer${token}` }, readBody: async () => BODY }), null)
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: 'Bearer ' }, readBody: async () => BODY }), null)
+    // Seven arbitrary characters in front of a valid token: if the scheme check were skipped (the slice still
+    // takes the 7 characters after it) this would verify as if it had said "Bearer ".
+    assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: `xxxxxxx${token}` }, readBody: async () => BODY }), null)
     // Missing header, non-string header value, no headers at all.
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: {}, readBody: async () => BODY }), null)
     assert.equal(await auth.authenticate({ method: 'POST', path: POST, headers: { authorization: [`Bearer ${token}`] }, readBody: async () => BODY }), null)

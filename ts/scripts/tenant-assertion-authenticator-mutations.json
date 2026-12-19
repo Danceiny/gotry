@@ -1,0 +1,153 @@
+{
+  "suite": "scripts/tenant-assertion-authenticator-tests.ts",
+  "timeoutMs": 60000,
+  "mutations": [
+    {
+      "id": "R1",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the signature is never verified: an assertion for B signed with A's key is accepted (V2, S-8)",
+      "find": "      if (this.format.verify(token, key) !== true) return null",
+      "replace": "      if (this.format.verify(token, key) === false) return null"
+    },
+    {
+      "id": "R2",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the verification key is looked up by a fixed organization instead of the one the claims name (V2, S-8)",
+      "find": "      const key = this.keys.verificationKeyFor(organization)",
+      "replace": "      const key = this.keys.verificationKeyFor('acme')"
+    },
+    {
+      "id": "R3",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the organization claim is not validated before the key lookup (M4)",
+      "find": "        organization = assertOrganizationId(claims.organization)",
+      "replace": "        organization = claims.organization"
+    },
+    {
+      "id": "R4",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "an expired assertion is accepted (T1, S-14)",
+      "find": "      if (now >= claims.expiresAtMs + this.clockSkewMs) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R5",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "an assertion is accepted before its issue time (T2)",
+      "find": "      if (now < claims.issuedAtMs - this.clockSkewMs) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R6",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the maximum lifetime is not enforced (T4)",
+      "find": "      if (claims.expiresAtMs - claims.issuedAtMs > this.maxLifetimeMs) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R7",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a reversed or empty validity window is accepted under clock skew (T5)",
+      "find": "      if (claims.expiresAtMs <= claims.issuedAtMs) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R8",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the request digest is not compared: the same assertion fits any request (D2, H3, S-14)",
+      "find": "      if (!constantTimeEqual(Buffer.from(claims.requestDigest, 'utf8'), Buffer.from(expectedDigest, 'utf8'))) return null",
+      "replace": "      void constantTimeEqual"
+    },
+    {
+      "id": "R9",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the path is left out of the request digest (D1, D2)",
+      "find": "  const canonical = `${REQUEST_DIGEST_CONTEXT}\\n${JSON.stringify([method, path, bodyDigest])}`",
+      "replace": "  const canonical = `${REQUEST_DIGEST_CONTEXT}\\n${JSON.stringify([method, bodyDigest])}`"
+    },
+    {
+      "id": "R10",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the body bytes are left out of the request digest (D1, D2)",
+      "find": "  const bodyDigest = createHash('sha256').update(body).digest('hex')",
+      "replace": "  const bodyDigest = createHash('sha256').update(new Uint8Array()).digest('hex')"
+    },
+    {
+      "id": "R11",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a mismatch still compares equal (C1)",
+      "find": "  return timingSafeEqual(left, right)",
+      "replace": "  return left.byteLength === right.byteLength"
+    },
+    {
+      "id": "R12",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a missing path is digested instead of refused (D3)",
+      "find": "  if (typeof request.path !== 'string' || request.path.length === 0) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R13",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a non-bytes body is digested instead of refused (D3)",
+      "find": "  if (!(body instanceof Uint8Array)) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R14",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a non-integer expiry is treated as well-formed (M2)",
+      "find": "    && typeof value.issuedAtMs === 'number' && Number.isSafeInteger(value.issuedAtMs)\n    && typeof value.expiresAtMs === 'number' && Number.isSafeInteger(value.expiresAtMs)",
+      "replace": "    && typeof value.issuedAtMs === 'number'\n    && typeof value.expiresAtMs === 'number'"
+    },
+    {
+      "id": "R15",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "clock skew is on by default (T3)",
+      "find": "    const clockSkewMs = options.clockSkewMs ?? 0",
+      "replace": "    const clockSkewMs = options.clockSkewMs ?? 5_000"
+    },
+    {
+      "id": "R16",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "clock skew has no upper bound (T3)",
+      "find": "    if (!Number.isSafeInteger(clockSkewMs) || clockSkewMs < 0 || clockSkewMs > MAX_CLOCK_SKEW_MS) {",
+      "replace": "    if (!Number.isSafeInteger(clockSkewMs) || clockSkewMs < 0) {"
+    },
+    {
+      "id": "R17",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a bare token without the scheme is accepted (M3)",
+      "find": "    if (value.length <= prefix.length || value.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null\n",
+      "replace": ""
+    },
+    {
+      "id": "R18",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "an oversized token is not bounded (M3)",
+      "find": "    if (token.length === 0 || token.length > MAX_ASSERTION_CHARS) return null\n",
+      "replace": "    if (token.length === 0) return null\n"
+    },
+    {
+      "id": "R19",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "the verification keyring keeps the caller's buffer instead of a copy (V5)",
+      "find": "      this.keys.set(organization, Uint8Array.from(key))",
+      "replace": "      this.keys.set(organization, key)"
+    },
+    {
+      "id": "R20",
+      "file": "src/tenant-seam/assertion-authenticator.ts",
+      "note": "a short verification key is accepted (V5)",
+      "find": "      if (!(key instanceof Uint8Array) || key.byteLength < MIN_VERIFICATION_KEY_BYTES) {",
+      "replace": "      if (!(key instanceof Uint8Array)) {"
+    },
+    {
+      "id": "R21",
+      "file": "src/booking-surface/server.ts",
+      "note": "the server no longer hands the lazy body read to the authenticator: every assertion request is refused (H1)",
+      "find": "headers: req.headers, readBody: () => readBodyOnce() })",
+      "replace": "headers: req.headers })"
+    }
+  ]
+}
