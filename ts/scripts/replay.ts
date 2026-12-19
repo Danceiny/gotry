@@ -1,7 +1,7 @@
 /**
  * S2 重放:真实对话的用户侧(压缩版)喂给循环,mock-LLM 扮演智能侧。
  * 运行(在 ts/ 下):npx tsx scripts/replay.ts
- * 验收:① 日历一次断言零反复 ② 系统先问工作窗口与已订资源(Kimi 第 6 轮才问)
+ * 验收:① 日历一次断言零反复 ② 已订资源先问;工作窗口仅在用户提到办公/时区时追问
  *       ③ 用户提供后 profile 填充,访谈收敛
  */
 
@@ -43,7 +43,24 @@ console.log('bookedResources:', state.profile.bookedResources?.map(b => b.ref).j
 const { missing } = interviewNext(state)
 console.log('剩余待问:', missing.length === 0 ? '无(除预算档未答,见下)' : missing.join(','))
 
-// 终态断言——进 CI 的硬门槛:日历零反复、首轮问出工作窗口与已订资源、访谈收敛到只剩预算档
+// 访谈触发条件:普通用户不追问工作窗口;提到远程办公/工作时间/时区才问;休假/已答不重复问
+const noWork = interviewNext(newState()).missing
+if (noWork.includes('workWindow')) throw new Error(`FAIL: 未提办公时不应追问 workWindow,实为 [${noWork.join(',')}]`)
+if (!interviewNext(newState(), true).missing.includes('workWindow')) throw new Error('FAIL: 提到办公/时区时应追问 workWindow')
+if (interviewNext({ ...newState(), profile: { workWindow: { vacation: true, evidence: '用户原话:年假了不用办公' } } }, true).missing.includes('workWindow')) {
+  throw new Error('FAIL: 已明确休假(vacation)时不应再问 workWindow')
+}
+// 文案回归锚:不再硬编码金额/内部术语;预算选项为相对档位、无 workation 字样
+const freshQ = interviewNext(newState())
+const budgetQ = freshQ.questions.find(q => q.key === 'budgetTier')
+const allCopy = freshQ.questions.flatMap(q => [q.text, q.why, ...(q.options ?? []).flatMap(o => [o.label, o.tradeOff ?? ''])]).join('\n')
+if (/¥|12\.6k|16\.3k|硬锚点|workation/.test(allCopy)) throw new Error(`FAIL: 访谈文案含硬编码金额/内部术语/workation: ${allCopy}`)
+if (!budgetQ?.options || budgetQ.options.length !== 3 || budgetQ.options.map(o => o.label).join('/') !== '能省则省/平衡/时间优先') {
+  throw new Error(`FAIL: 预算选项应为 3 个相对档位,实为 ${JSON.stringify(budgetQ?.options)}`)
+}
+console.log('INTERVIEW TRIGGER + COPY OK(普通用户不问工作窗口;提到办公/时区才问;休假不重复问;预算为相对档位无硬编码金额)')
+
+// 终态断言——进 CI 的硬门槛:日历零反复、工作窗口与已订资源入画像、访谈收敛到只剩预算档
 const weekday = state.calendar.assertedWeekdays['2026-07-17']
 if (weekday !== 'fri') throw new Error(`FAIL: 2026-07-17 应为 fri,实为 ${weekday}`)
 if (!state.profile.workWindow?.evidence) throw new Error('FAIL: workWindow 缺失或无证据')
