@@ -40,9 +40,11 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { apply as applyLlmRetry } from '@deepseek-ai/dsh-llm-retry'
-import { apply as applyNativeToolExecutor, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
+import { apply as applyNativeToolRegistry, inject as nativeToolRegistryInject, name as nativeToolRegistryName } from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjection from '@deepseek-ai/dsh-session-projection'
-import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 
@@ -167,13 +169,16 @@ async function startWorld(sequence: readonly ResponseSpec[], policy: ResolvedNor
   fixture.setSequence(sequence)
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionStore)
+  // dsh 0.3.0: ToolsService injects systemPrompt -> sessionProjections ->
+  // sessionData; mount the chain in dependency order.
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjection)
+  await ctx.plugin(SessionStore)
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime, {})
   // dsh 0.2.2: an agent turn describes its tools through the selected executor
   // before the first provider request; the bare composition must load one.
-  await ctx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+  await ctx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
   await ctx.plugin(AgentRegistry)
   const adapter = new FixtureLlmAdapter(fixture.url, timeoutMs, policy)
   ctx.llm.registerAdapter(['fixture'], adapter)
@@ -182,7 +187,9 @@ async function startWorld(sequence: readonly ResponseSpec[], policy: ResolvedNor
   // retry action. No GoTry retry layer is added here.
   applyLlmRetry(ctx, {}, { random: () => 0.5 })
   await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 1 })
-  const handle = await ctx.agentLoop.createAgent(ctx, {
+  // dsh 0.3.0: AgentLoop.createAgent is private; the public creation surface
+  // is ctx.agents.create (AgentRegistry), which delegates to the loop factory.
+  const handle = await ctx.agents.create({
     sessionId: SessionId(`issue-289-loopback-${Date.now()}-${Math.random().toString(36).slice(2)}`),
     agentOptions: { provider: 'fixture', model: 'fixture-model' },
   })

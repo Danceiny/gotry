@@ -33,8 +33,10 @@ import { join } from 'node:path'
 
 import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { apply as applyNativeToolExecutor, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
+import { apply as applyNativeToolRegistry, inject as nativeToolRegistryInject, name as nativeToolRegistryName } from '@deepseek-ai/dsh-tool-registry-native'
 import { renderPrompt, SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { parse as parseYaml } from 'yaml'
 import { apply } from '../src/index.ts'
 import { resolveDefaultOrigin, type MergedProfile } from '../src/memory-capture.ts'
@@ -102,10 +104,13 @@ interface PluginWorld {
 
 async function bootPlugin(stateRoot: string, personaPrefix = ''): Promise<PluginWorld> {
   const ctx = new Context()
+  // dsh 0.3.0: ToolsService injects systemPrompt -> sessionProjections -> sessionData.
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { personaPrefix })
   await ctx.plugin(ToolRuntime, {})
   // dsh 0.2.2: bare composition needs the native executor for tools.execute.
-  await ctx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+  await ctx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
   apply(ctx, {
     stateRoot,
     timeoutMs: 30_000,

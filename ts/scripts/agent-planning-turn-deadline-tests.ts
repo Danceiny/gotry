@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools'
-import { apply as applyNativeToolExecutor, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
+import { apply as applyNativeToolRegistry, inject as nativeToolRegistryInject, name as nativeToolRegistryName } from '@deepseek-ai/dsh-tool-registry-native'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { approvalFromContext, createConsentGate } from '../capabilities/session-consent.ts'
 import {
@@ -307,7 +308,7 @@ for (const [registration, writeFailure] of [['global', false], ['scoped', false]
   runtimeCtx.provide('systemPrompt', { tools() {} })
   const tools = new ToolRuntime(runtimeCtx)
   // dsh 0.2.2: bare composition needs the native executor for tools.execute.
-  await runtimeCtx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+  await runtimeCtx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
   let time = 0
   const mutableAgent = { id: registration, ctx: runtimeCtx, session: { id: registration, header: { cwd: root }, snapshotEvents: () => [] } }
   const agent = mutableAgent as unknown as Agent
@@ -483,10 +484,11 @@ async function withApprovalPipeline(
   runtimeCtx.provide('systemPrompt', { tools() {}, context() {}, getContextOrder: () => 0 })
   const tools = new ToolRuntime(runtimeCtx)
   // dsh 0.2.2: bare composition needs the native executor for tools.execute.
-  await runtimeCtx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+  await runtimeCtx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
   // dsh 0.2.2: ApprovalService.init registers its turn-enclosed approval
   // projection, and cordis 4.1 schedules Service.init through the plugin
   // lifecycle, so both services load via plugin() in this bare composition.
+  await runtimeCtx.plugin(PersistedSessionDataService)
   await runtimeCtx.plugin(SessionProjectionRegistry)
   await runtimeCtx.plugin(ApprovalService, { policy: 'ask' })
   let time = 0
@@ -495,9 +497,13 @@ async function withApprovalPipeline(
   const events: Array<{ type: string; seq: number; time: number; data: unknown }> = []
   const session = {
     id: 'approval-wait', header: { cwd: root },
+    inheritedEventCount: 0,
     get seq() { return events.length },
     eventAt: (seq: number) => events[seq],
-    snapshotEvents: () => [...events],
+    snapshotEvents: (from = 0, to = events.length) => events.slice(from, to),
+    readonlyView() { return session },
+    getState(key: string) { return (runtimeCtx as unknown as { sessionData: { getState(data: unknown, key: string): unknown } }).sessionData.getState(session, key) },
+    getStates(keys: unknown) { return (runtimeCtx as unknown as { sessionData: { getStates(data: unknown, keys: unknown): unknown } }).sessionData.getStates(session, keys) },
     append(type: string, data: unknown) {
       const event = { type, seq: events.length, time, data }
       events.push(event)
