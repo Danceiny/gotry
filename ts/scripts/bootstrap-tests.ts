@@ -155,7 +155,22 @@ const reportPath = join(repoRoot, 'gotry-state', 'doctor-report.md')
 const report = readFileSync(reportPath, 'utf-8')
 assert.ok(report.includes('# GoTry 依赖体检报告'), '报告 markdown 应落盘可预览')
 assert.ok(report.includes('npx @danceiny/gotry doctor --fix'), '报告应带补装指引')
-console.log('8. doctor 子命令(体检清单 + LLM key 让渡 + 报告落盘)OK')
+// doctor 报告目录按运行形态分流(与用户指南「数据目录由运行形态决定」同口径):
+// 源码检出(repoRoot 含 .git)= 仓库根 gotry-state/;npm 安装形态 = 调用目录 gotry-state/。
+{
+  const { doctorReportDir } = await import(bootstrap)
+  const fakeCwd = join(tmpdir(), 'gotry-doctor-cwd-fake')
+  assert.equal(doctorReportDir({ repoRoot: '/pkg', invocationCwd: fakeCwd, sourceCheckoutMode: true }), join('/pkg', 'gotry-state'), '源码检出写仓库根')
+  assert.equal(doctorReportDir({ repoRoot: '/pkg', invocationCwd: fakeCwd, sourceCheckoutMode: false }), join(fakeCwd, 'gotry-state'), 'npm 安装形态写调用目录')
+  assert.equal(doctorReportDir({ repoRoot, invocationCwd: fakeCwd }), join(repoRoot, 'gotry-state'), '默认判据(.git 存在)= 源码检出')
+  const noGitPkg = mkdtempSync(join(tmpdir(), 'gotry-doctor-pkg-'))
+  try {
+    assert.equal(doctorReportDir({ repoRoot: noGitPkg, invocationCwd: fakeCwd }), join(fakeCwd, 'gotry-state'), '无 .git 的包目录 = npm 安装形态')
+  } finally {
+    rmSync(noGitPkg, { recursive: true, force: true })
+  }
+}
+console.log('8. doctor 子命令(体检清单 + LLM key 让渡 + 报告落盘 + 形态分流)OK')
 
 // 9. calendar 子命令(issue #106/D-9:setup 状态面,禁止 env 控制产品行为)。
 //    HOME 隔离到 tmp(os.homedir() 尊重 $HOME):状态文件 ~/.gotry/calendar.json
