@@ -34,6 +34,8 @@ node scripts/build-dist.mjs                      # 构建源码 runtime
 （出发城市、日期、预算、已订的航班酒店）；只有你提到远程办公或时区时，才会问工作时间。
 每道待决问题都是**带 trade-off 的选择题**；写操作永远先问你。
 
+web 形态说明：对话由 dsh 宿主 LLM 驱动，受 GoTry persona 契约（`cordis.gotry-patch.yml`）与 `gotry_*` 工具约束。`ts/src/loop.ts` 的 `runTurn`/`interviewNext` 确定性访谈链是脚本／测试内核（`replay`、`persona-sim` 等），不在 web 请求路径上——因此访谈几轮、何时给出方案取决于模型是否遵守 persona 契约，而非固定轮数。
+
 ### 试一试：不可行的憧憬被接住
 
 ```

@@ -29,7 +29,8 @@
  *   node bin/gotry-bootstrap.js doctor      # 可选依赖体检(2026-09-02 迪拜 session 复盘):
  *                                           #   扩展/agent-reach/.venv/hbcli/flyai key/sidebar/calendar
  *                                           #   逐项只读检查 + 精确补装指引;
- *                                           #   报告落 gotry-state/doctor-report.md(侧栏工作台可预览)。
+ *                                           #   报告落 <stateDir>/doctor-report.md:源码检出 = 仓库根 gotry-state/,
+ *                                           #   npm 安装形态 = 调用目录 gotry-state/(与用户指南同口径;侧栏工作台可预览)。
  *   node bin/gotry-bootstrap.js doctor --fix # 体检后按缺失项补装(复用下方三个安装器;LLM key 永不管)。
  *   node bin/gotry-bootstrap.js wizard       # 会话扩展 onboarding 闭环(issue #21 onboarding UX,§3.3):
  *                                           #   5 步编排 + 后台 health-watch 等扩展心跳,
@@ -1065,7 +1066,7 @@ async function runDoctor() {
   }
   // 报告落盘(侧栏工作台预览面;写失败不挡体检结论)
   try {
-    const stateDir = join(repoRoot, 'gotry-state')
+    const stateDir = doctorReportDir({ repoRoot, invocationCwd: process.cwd() })
     mkdirSync(stateDir, { recursive: true })
     writeFileSync(join(stateDir, 'doctor-report.md'), renderDoctorReportMd(items), 'utf8')
     say(`[gotry-doctor] 报告已写: ${join(stateDir, 'doctor-report.md')}(dsh 侧栏工作台可直接预览)`)
@@ -1075,6 +1076,14 @@ async function runDoctor() {
   // 降级类(凭证未配/flyai 试用)不挡 exit 0——降级有自动回退路径,缺失类才挡
   const stillMissing = items.filter((i) => i.level === 'missing').length
   return stillMissing === 0 ? 0 : 1
+}
+
+/** doctor 报告落盘目录(与用户指南「数据目录由运行形态决定」同口径):源码检出写仓库根
+ *  gotry-state/(benchmark 隔离靠显式 stateRoot,不受影响);npm 安装形态写调用目录(process.cwd())
+ *  的 gotry-state/,与运行期账本/产物同处一地,不污染 node_modules 里的包目录。
+ *  判据与 bin/gotry-inner.js 的 sourceCheckoutMode 一致:包根存在 .git 即源码检出。纯函数,可注入。 */
+function doctorReportDir({ repoRoot, invocationCwd, sourceCheckoutMode = existsSync(join(repoRoot, '.git')) }) {
+  return join(sourceCheckoutMode ? repoRoot : invocationCwd, 'gotry-state')
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,5 +1776,5 @@ export {
   classifyDoctorGap, buildOnboardingPlan, onboardingSkipReason,
   runOnboardingFix, promptOnboarding, renderClassifiedPlan, runOnboarding, orchestrateWebLaunch,
   doctorFixAutoSupported, platformAutoUnavailableReason, installerEnabled,
-  classifyHbcliWhoami,
+  classifyHbcliWhoami, doctorReportDir,
 }

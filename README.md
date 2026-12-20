@@ -59,6 +59,8 @@ flowchart LR
   class E,F,G,H,I gate;
 ```
 
+In the `gotry web` product form, the conversation is driven by the dsh host LLM under the persona contract (`cordis.gotry-patch.yml`) and the `gotry_*` tools; the deterministic `runTurn`/`interviewNext` interview chain in `ts/src/loop.ts` is a script/test kernel (`replay`, `persona-sim`, …), not on the web request path.
+
 Architecture — the sync path from chat through the kernel to the fact gate, plus the state/async control plane and the read-only data layer:
 
 <a href="docs/assets/gotry-system-architecture.en.html">
@@ -81,7 +83,7 @@ Capability groups:
 
 https://github.com/user-attachments/assets/6628c254-eba1-4017-a883-c70d22616939
 
-*Illustrative animation-harness capture of a condensed transcript — not a real `gotry web` product UI E2E (sources: [SVG](docs/assets/demo.en.svg) · [webm](docs/assets/demo.en.webm)):*
+*Illustrative animation-harness capture of a condensed transcript — **not** the `gotry web` product UI. The real interface is the dsh chat shell plus GoTry's artifact and plugin pages; this example demonstrates the behavior contract (sources: [SVG](docs/assets/demo.en.svg) · [webm](docs/assets/demo.en.webm)):*
 
 ```
 > Two or three days staring at Erhai Lake, leaving from Shanghai, budget 3000, annual leave — no work.

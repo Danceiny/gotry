@@ -98,6 +98,11 @@ try {
   const installed = extensionLine(installedRun.output)
   assert.match(installed, /⚠️.*已安装/, 'a Chrome Store installation must be detected without the unpacked staging directory: ' + installedRun.output)
   assert.doesNotMatch(installed, /未安装|账号会话通道\)不可用/, 'an offline check cannot assert that an installed account channel is unavailable')
+  // npm-install form (a package dir without .git, cwd = invoking dir): the doctor report
+  // lands in the invoking directory's gotry-state/, never inside the package directory.
+  const npmReport = join(root, 'gotry-state', 'doctor-report.md')
+  assert.ok(existsSync(npmReport), 'npm-install form writes doctor-report.md under the invoking directory: ' + installedRun.output)
+  assert.ok(!existsSync(join(pkg, 'gotry-state', 'doctor-report.md')), 'npm-install form must not write the doctor report into the package directory')
   console.log('store profile install detected without local staging: OK')
 
   const disabledHome = home('store-disabled')
@@ -199,7 +204,7 @@ setInterval(() => {}, 1000)
       const interruptedHome = home('interrupted-' + signal)
       mkdirSync(join(interruptedHome, '.flyai'), { mode: 0o700 })
       writeFileSync(join(interruptedHome, '.flyai', 'config.json'), prior, { mode: 0o600 })
-      const report = join(pkg, 'gotry-state', 'doctor-report.md')
+      const report = join(root, 'gotry-state', 'doctor-report.md')
       const beforeReport = existsSync(report) ? readFileSync(report, 'utf8') : undefined
       let verifierPid
       try {
