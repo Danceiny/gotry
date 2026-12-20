@@ -96,7 +96,7 @@ FlyAI 在 Web 中打开**插件 → GoTry → FlyAI**：点击控制台链接，
 
 首次 `npx @danceiny/gotry web` 在交互式 TTY 启动时，如果 startup doctor 发现 gotry 能自动安装的可选能力（`hbcli` 二进制 / Agent-Reach `.venv` / dsh-better-sidebar），会**只问一次**："现在配置可选能力吗？(y/N)"。`y` 复用现有幂等的 `doctor --fix` 安装器（不建第二套）；`n` 立即继续启动 web。每项缺漏以三态之一回报，附具体原因——`installed`（本机已自动安装）/ `needs-user-action`（Chrome Web Store 扩展、`hbcli` 登录、FlyAI key、`dsh-calendar` profile 配置——永不冒充自动完成）/ `unavailable`（如随包 vendor 缺失需重装 gotry）。部分失败不挡 web；再跑不重装已健康项。重试命令：`npx @danceiny/gotry doctor --fix`。
 
-**零 prompt、零安装、web 仍照常启动** 的场景：CI、benchmark、非 TTY、全健康环境、`GOTRY_SETUP_SKIP=1`、onboarding 专用 opt-out `GOTRY_ONBOARDING_SKIP=1`（或 `--no-onboarding`）。gotry 永不在 `postinstall` 或 detached 后台任务里安装。这是带确定性隔离测试的 M4 UX 证明；不满足 #20 真实 repeat-cohort Exit 证据。条件与三态结果完整说明：[`docs/tools.md`](tools.zh-CN.md#web-启动-onboarding-258267)。
+**零 prompt、零安装、web 仍照常启动** 的场景：CI、benchmark、非 TTY、全健康环境、`GOTRY_SETUP_SKIP=1`、onboarding 专用 opt-out `GOTRY_ONBOARDING_SKIP=1`（或 `--no-onboarding`）。gotry 永不在 `postinstall` 或 detached 后台任务里安装。这是带确定性隔离测试的 M4 UX 证明；按 founder 2026-12-19 决策，用户体验优化提前，#20 真实 repeat-cohort 不再是前置门，保留为后续证据项与观测指标。条件与三态结果完整说明：[`docs/tools.md`](tools.zh-CN.md#web-启动-onboarding-258267)。
 
 ## 进阶：headless 一问一答
 
