@@ -45,7 +45,7 @@ export interface SnapshotManifest extends SnapshotRef {
   readonly bytes: number
   readonly events: number
   readonly maxEventSeq: number
-  /** Diagnostic only: no decision reads it. */
+  /** Diagnostic for automatic restore; read only by the explicit rollback guard (restore-policy.ts) against the declared retention window. */
   readonly createdAtMs: number
 }
 
@@ -75,7 +75,7 @@ export function epochPrefixOf(leaseKey: string, epoch: number): string {
   return `${leaseKey}/e${String(epoch).padStart(8, '0')}/`
 }
 
-function snapshotKeyOf(leaseKey: string, epoch: number, seq: number, extension: 'db' | 'json'): string {
+export function snapshotKeyOf(leaseKey: string, epoch: number, seq: number, extension: 'db' | 'json'): string {
   return `${epochPrefixOf(leaseKey, epoch)}snap-${String(seq).padStart(6, '0')}.${extension}`
 }
 
@@ -113,7 +113,7 @@ function parseJson(bytes: Uint8Array): Record<string, unknown> | null {
   }
 }
 
-function parseManifest(bytes: Uint8Array, tenant: string, epoch: number, seq: number): SnapshotManifest | null {
+export function parseManifest(bytes: Uint8Array, tenant: string, epoch: number, seq: number): SnapshotManifest | null {
   const value = parseJson(bytes)
   if (!value || value.v !== 1 || value.tenant !== tenant || value.epoch !== epoch || value.seq !== seq) return null
   if (typeof value.sha256 !== 'string' || !HEX64.test(value.sha256)) return null
@@ -195,7 +195,7 @@ function assertFoldReproducesProjections(scratchRoot: string, ledgerTenant: stri
   }
 }
 
-function verifyCandidate(bytes: Uint8Array, manifest: SnapshotManifest, ledgerTenant: string): void {
+export function verifyCandidate(bytes: Uint8Array, manifest: SnapshotManifest, ledgerTenant: string): void {
   if (bytes.byteLength !== manifest.bytes) throw new RestoreVerificationError('size differs from its manifest')
   if (sha256Of(bytes) !== manifest.sha256) throw new RestoreVerificationError('checksum differs from its manifest')
   const scratch = mkdtempSync(join(tmpdir(), 'gotry-candidate-'))
@@ -214,7 +214,7 @@ function verifyCandidate(bytes: Uint8Array, manifest: SnapshotManifest, ledgerTe
 // ---- publishing ----------------------------------------------------------------
 
 /** The lease key of the context and the tenant root that was checked: every file operation below uses that root, not the string the caller passed. */
-function checkedContext(context: EpochCopyContext): { readonly key: string; readonly root: string } {
+export function checkedContext(context: EpochCopyContext): { readonly key: string; readonly root: string } {
   const key = leaseKeyFor(context.organization, context.ledgerTenant)
   if (context.lease.key !== key) throw new RangeError(`the lease ${context.lease.key} does not belong to tenant ${key}`)
   return { key, root: ownTenantRoot(context) }
@@ -425,7 +425,21 @@ export async function restoreTenantLedger(context: EpochCopyContext): Promise<Re
     (bytes, manifest) => verifyCandidate(bytes, manifest, ledgerTenant),
   )
   lease.assertHeld()
+  return installResolution(context, key, tenantRoot, resolution)
+}
 
+/**
+ * Installs an already verified resolution (from `resolveRestorePoint` or the rollback guard of restore-policy.ts):
+ * replaces the local ledger files, pins the snapshot in this epoch's `base.json` and opens the ledger. The caller
+ * has checked the context and holds the lease.
+ */
+async function installResolution(
+  context: EpochCopyContext,
+  key: string,
+  tenantRoot: string,
+  resolution: RestoreResolution,
+): Promise<RestoreResult> {
+  const { ledgerTenant } = context
   evictCachedLedger(tenantRoot, ledgerTenant)
   const dbPath = ledgerDbPath(tenantRoot)
   mkdirSync(dirname(dbPath), { recursive: true })
@@ -443,6 +457,17 @@ export async function restoreTenantLedger(context: EpochCopyContext): Promise<Re
     skipped: resolution.skipped,
     facts: point ? { events: point.manifest.events, maxEventSeq: point.manifest.maxEventSeq } : null,
   }
+}
+
+/**
+ * The same install path as `restoreTenantLedger`, for a resolution chosen elsewhere (the explicit rollback guard):
+ * checks the context and the lease, replaces the local ledger files, pins the snapshot in this epoch's `base.json`
+ * and opens the ledger. No verification happens here; the resolution must carry bytes that already passed `verifyCandidate`.
+ */
+export async function applyRestoreResolution(context: EpochCopyContext, resolution: RestoreResolution): Promise<RestoreResult> {
+  const { key, root: tenantRoot } = checkedContext(context)
+  context.lease.assertHeld()
+  return installResolution(context, key, tenantRoot, resolution)
 }
 
 // ---- forgetting --------------------------------------------------------------------
