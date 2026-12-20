@@ -1,0 +1,90 @@
+{
+  "suite": "scripts/tenant-restore-guard-tests.ts",
+  "timeoutMs": 120000,
+  "mutations": [
+    {
+      "id": "G1",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "retentionMs of zero is accepted as a declared window",
+      "find": "  if (typeof retentionMs !== 'number' || !Number.isInteger(retentionMs) || retentionMs <= 0) {\n    throw new RangeError(`retentionMs must be a positive integer number of milliseconds, got ${String(retentionMs)}`)\n  }\n  return Object.freeze({ retentionMs })",
+      "replace": "  if (typeof retentionMs !== 'number' || !Number.isInteger(retentionMs)) {\n    throw new RangeError(`retentionMs must be a positive integer number of milliseconds, got ${String(retentionMs)}`)\n  }\n  return Object.freeze({ retentionMs })"
+    },
+    {
+      "id": "G2",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "no declared window no longer refuses an explicit rollback (W2)",
+      "find": "  if (window === null || window === undefined) {\n    throw new RestoreWindowUndeclaredError(`no retention window is declared: explicit rollback to e${target.epoch}/snap-${target.seq} is refused`)\n  }\n",
+      "replace": "  if (window === null || window === undefined) return { point: null, skipped: [] }\n"
+    },
+    {
+      "id": "G3",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the forget floor is not checked: a rollback across a forget is accepted (F1, F2, S-12)",
+      "find": "  if (target.epoch <= forgottenAtEpoch) {\n    throw new RestoreCrossesForgetError(target.epoch, forgottenAtEpoch)\n  }\n",
+      "replace": ""
+    },
+    {
+      "id": "G4",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the forget floor is off by one: the floor epoch itself is allowed (F1)",
+      "find": "  if (target.epoch <= forgottenAtEpoch) {",
+      "replace": "  if (target.epoch < forgottenAtEpoch) {"
+    },
+    {
+      "id": "G5",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "a target epoch at or above ownEpoch is not refused (X2)",
+      "find": "  if (target.epoch >= ownEpoch) {\n    throw new RestoreTargetInvalidError(`rollback target epoch ${target.epoch} is not below this holder's epoch ${ownEpoch}`)\n  }\n",
+      "replace": ""
+    },
+    {
+      "id": "G6",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "a non-positive or fractional target reference is not refused (X2)",
+      "find": "  if (!isPositiveInt(target.epoch) || !isPositiveInt(target.seq)) {\n    throw new RestoreTargetInvalidError(`rollback target must name a positive epoch and sequence, got e${String(target.epoch)}/snap-${String(target.seq)}`)\n  }\n",
+      "replace": ""
+    },
+    {
+      "id": "G7",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the target image is never verified: a corrupt snapshot is accepted (X4, X6)",
+      "find": "  verifyCandidate(bytes, manifest, ledgerTenant)\n",
+      "replace": ""
+    },
+    {
+      "id": "G8",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the retention window is not enforced: an out-of-window target is accepted (T1, T2)",
+      "find": "  if (ageMs > window.retentionMs) throw new RestoreOutsideRetentionError(label, ageMs, window.retentionMs)\n",
+      "replace": ""
+    },
+    {
+      "id": "G9",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the retention boundary is exclusive: age exactly retentionMs is refused (T2)",
+      "find": "  if (ageMs > window.retentionMs) throw new RestoreOutsideRetentionError(label, ageMs, window.retentionMs)",
+      "replace": "  if (ageMs >= window.retentionMs) throw new RestoreOutsideRetentionError(label, ageMs, window.retentionMs)"
+    },
+    {
+      "id": "G10",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the age is computed backwards: a future-dated target is refused and an old one accepted (T2)",
+      "find": "  const ageMs = nowMs - manifest.createdAtMs",
+      "replace": "  const ageMs = manifest.createdAtMs - nowMs"
+    },
+    {
+      "id": "G11",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "naming the newest verified snapshot is accepted as a rollback (X1)",
+      "find": "    if (!strictlyEarlier) throw new RestoreTargetNotEarlierError(target.epoch, target.seq)\n",
+      "replace": ""
+    },
+    {
+      "id": "G12",
+      "file": "src/tenant-state/restore-policy.ts",
+      "note": "the holder's lease is not checked before the rollback (X5)",
+      "find": "  context.lease.assertHeld()\n  const resolution = await resolveRollbackPoint({",
+      "replace": "  const resolution = await resolveRollbackPoint({"
+    }
+  ]
+}

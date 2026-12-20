@@ -812,6 +812,10 @@ echo
 echo "=== 104. AaaS 签名断言鉴权器骨架(#674 A3.1,docs/adr-expansions.md §8.27,docs/design/aaas-security-design.md S-7·S-8·S-14;位于内核之外,零第三方依赖,只新增断言鉴权器与最小接线:CallerAuthenticator 的签名断言形态——按组织取验签密钥(注入的 AssertionVerificationKeyring,与派生租户的 OrganizationKeyring 分离,不是同一份密钥材料),格式参数化(注入 AssertionFormat 的 parse+verify,线上格式未定,测试里的 ref1 参考格式明确标注未决·仅供测试),时效(注入时钟,默认零时钟偏差,可选偏差有 MAX_CLOCK_SKEW_MS 上界,最长寿命默认 5 分钟并强制),请求摘要绑定(方法·路径·原始请求体字节的 SHA-256;server 以惰性 readBodyOnce 至多读一次请求体,把同一缓冲交给 turn handler 解析;header-only 鉴权器与共享 bearer 形态不读体,配额拒绝仍先于读体),常量时间比较;解析失败·缺字段·未知组织·验签失败·过期·摘要不符·读体失败一律返回 null 不抛出;S-8 用组织 A 的密钥签发声称组织 B 的断言被拒(正对照用 B 自己的密钥被接受);S-14 过期断言与换方法·换路径·换请求体被拒;篡改断言任一字符被拒;换一种格式实现骨架仍成立;原共享 bearer 形态与 A2 对抗套件不变;全离线,手摇时钟,真实 HTTP 跑在隔离 mkdtemp,不碰任何共享状态;mutation 清单 tenant-assertion-authenticator-mutations.json 的 21 处变异各自使其变红) ==="
 (cd ts && npx tsx scripts/tenant-assertion-authenticator-tests.ts) || FAIL=1
 
+echo
+echo "=== 105. AaaS 恢复守卫与保留窗口(#674 A3.2,docs/rfc/aaas-rfc.md §4.3,docs/adr-expansions.md §8.27,威胁 S-12;位于内核之外,零第三方依赖,默认恢复路径逐字不变:保留窗口配置面 declareRetentionWindow({ retentionMs }) 只接受正整数毫秒并冻结,零·负·小数·NaN·Infinity·非对象一律 RangeError,且没有全局/环境变量形态的窗口;显式回退守卫 resolveRollbackPoint——未声明窗口一律拒绝(GOTRY_TENANT_RESTORE_WINDOW_UNDECLARED),目标 epoch <= forgottenAtEpoch 一律拒绝(GOTRY_TENANT_RESTORE_CROSSES_FORGET,即使仍在窗口内、即使被暂停的旧 owner 晚传的副本还物理存在于持久存储里——S-12 的守卫点),目标 epoch >= ownEpoch 或非正整数引用拒绝(GOTRY_TENANT_RESTORE_TARGET_INVALID),目标清单/镜像缺失或畸形拒绝,镜像经既有 parseManifest + verifyCandidate 校验(翻转字节即 GOTRY_TENANT_RESTORE_INVALID,不另写校验路径),目标是当前最新已验证快照拒绝(GOTRY_TENANT_RESTORE_TARGET_NOT_EARLIER),nowMs - createdAtMs > retentionMs 拒绝(GOTRY_TENANT_RESTORE_OUTSIDE_RETENTION,边界恰等于窗口放行、多 1ms 拒绝,未来时间戳为负龄放行);restoreTenantLedgerTo 经既有 applyRestoreResolution 落盘并钉 base.json(与 restoreTenantLedger 共用替换/打开路径),回退后账本等于目标快照、base.json 钉目标、epoch 递增,下一任沿钉住的基线走;被围栏的持有者在任何持久读取之前被拒;另对守卫逐点变异 12 处均使套件变红(tenant-restore-guard-mutations.json,由 mutation-check.ts 在临时克隆里执行);默认 restoreTenantLedger 与 §90 的 27 个断言逐字不变;全离线,手摇时钟,隔离 mkdtemp,不碰任何共享状态) ==="
+(cd ts && npx tsx scripts/tenant-restore-guard-tests.ts) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
