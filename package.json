@@ -535,13 +535,13 @@
     "@deepseek-ai/dsh-workspace": "0.3.0-rc.4",
     "@deepseek-ai/dsh-workspace-changes": "0.3.0-rc.4",
     "@deepseek-ai/schemastery": "~3.20.1",
-    "@toon-format/toon": "2.3.1",
-    "ajv": "^8.17.1",
-    "better-sqlite3": "^13.0.3",
-    "dsh-calendar": "^0.3.2",
-    "puppeteer-core": "^25.9.0",
+    "@toon-format/toon": "4.4.0",
+    "ajv": "^8.20.0",
+    "better-sqlite3": "^13.2.0",
+    "dsh-calendar": "^0.22.0",
+    "puppeteer-core": "^26.3.0",
     "qrcode": "^1.5.4",
-    "z3-solver": "^5.2.0"
+    "z3-solver": "^5.5.0"
   },
   "optionalDependencies": {
     "@deepseek-ai/dsh-cua-macos": "0.3.0-rc.4",
