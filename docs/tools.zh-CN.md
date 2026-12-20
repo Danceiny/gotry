@@ -13,6 +13,7 @@
 - 检索全部**只读**：账号会话通道物理只读（ReadGuard 网络层闸），写操作不在这条面内。
 - 降级**如实换标签**：估算绝不冒充实时；供应商不可用即显式降级。
 - 工具数量以代码注册表（`ts/src/index.ts`）为准；本表与代码同步演进。
+- **CLI 子命令**（工具面之外）：`gotry web`（dsh Web 界面）· `gotry demo`（离线示例 deck：免 key、免 dsh、免网络；在临时目录写一份 HTML 并打印其路径）· `gotry setup …` · `gotry doctor [--fix]` · `gotry "一段完整任务"`（headless 一问一答）· `gotry help`。
 
 ## 工具分组
 

@@ -26,6 +26,8 @@ node scripts/build-dist.mjs                      # build the source runtime
 
 Open **http://127.0.0.1:3080** in your browser (the dsh UI; first cold start takes 6-15 seconds).
 
+**No key yet?** Run `npx @danceiny/gotry demo` (source checkout: `./gotry demo`; fallback `cd ts && npx tsx scripts/gotry-try-demo.ts`): it renders a sample itinerary deck to a temp folder — no LLM key, no dsh, no network. The deck is an explicit offline sample (0 facts, marked unverified); the evidence-boundary statements stay in the page.
+
 ## How to Use It: The Conversation Is the Interface
 
 No forms, no navigation — just type as if talking to a person. GoTry first asks about
