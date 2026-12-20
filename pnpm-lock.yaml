@@ -425,9 +425,6 @@ importers:
       '@deepseek-ai/dsh-experimental-cot-translation-bundle':
         specifier: 0.2.2-rc.3
         version: 0.2.2-rc.3(5a66608bb1947120dc7fc9425e5833e1)
-      '@deepseek-ai/dsh-experimental-cua-macos':
-        specifier: 0.2.2-rc.3
-        version: 0.2.2-rc.3(ad913fa1b0736a7051e12f8e22837490)
       '@deepseek-ai/dsh-experimental-forge':
         specifier: 0.2.2-rc.3
         version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
@@ -1053,6 +1050,10 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+    optionalDependencies:
+      '@deepseek-ai/dsh-experimental-cua-macos':
+        specifier: 0.2.2-rc.3
+        version: 0.2.2-rc.3(ad913fa1b0736a7051e12f8e22837490)
 
 packages:
 
@@ -6989,6 +6990,7 @@ snapshots:
       - '@deepseek-ai/dsh-ptc-runtime-node'
       - '@deepseek-ai/dsh-scope'
       - '@deepseek-ai/dsh-storage'
+    optional: true
 
   '@deepseek-ai/dsh-experimental-forge-bundle@0.2.2-rc.3(e5dc0fa32889cdff744cb8fab45bd025)':
     dependencies:

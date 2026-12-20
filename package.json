@@ -293,7 +293,6 @@
     "@deepseek-ai/dsh-experimental-client-ui-stats": "0.2.2-rc.3",
     "@deepseek-ai/dsh-experimental-client-ui-voice-input": "0.2.2-rc.3",
     "@deepseek-ai/dsh-experimental-cot-translation-bundle": "0.2.2-rc.3",
-    "@deepseek-ai/dsh-experimental-cua-macos": "0.2.2-rc.3",
     "@deepseek-ai/dsh-experimental-forge": "0.2.2-rc.3",
     "@deepseek-ai/dsh-experimental-forge-bundle": "0.2.2-rc.3",
     "@deepseek-ai/dsh-experimental-forge-github": "0.2.2-rc.3",
@@ -501,6 +500,9 @@
     "puppeteer-core": "^25.9.0",
     "qrcode": "^1.5.4",
     "z3-solver": "^5.2.0"
+  },
+  "optionalDependencies": {
+    "@deepseek-ai/dsh-experimental-cua-macos": "0.2.2-rc.3"
   },
   "repository": {
     "type": "git",

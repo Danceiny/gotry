@@ -1,6 +1,7 @@
 /**
  * scripts/release-lib.mjs — the few helpers the release scripts share
- * (release-preflight.mjs, verify-published.mjs, post-release-docs.mjs, release-notes.mjs, release-oidc.mjs).
+ * (release-preflight.mjs, verify-published.mjs, post-release-docs.mjs, release-notes.mjs, release-oidc.mjs,
+ * build-booking-copilot-release.mjs, build-gotry-backend-release.mjs).
  * One copy, because two copies of a release rule drift apart (the #623 lesson).
  */
 
@@ -59,6 +60,21 @@ export function redact(text) {
 const SECRET_SHAPES = [/\bnpm_[A-Za-z0-9]{30,}/, /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/]
 export function looksLikeSecret(text) {
   return SECRET_SHAPES.some((re) => re.test(String(text)))
+}
+
+/**
+ * Release manifest path guard. `.git` and `.env`-shaped files (`.env`, `.env.*`, `.worktree.env`)
+ * are refused anywhere. Name-shaped secret files (secret.json, secrets/, secret-key.pem) are
+ * refused for repo-authored content; third-party packages under node_modules/ are integrity-pinned
+ * by package-lock.json and may legitimately ship modules such as
+ * dsh-client-ui-secret-mask/lib/types/client/secret-rule.d.ts.
+ */
+const SECRET_FILE_NAME = /^(?:secret|secrets)(?:[._-]|$)/i
+export function isForbiddenReleasePath(path) {
+  const segments = String(path).split('/')
+  if (segments.some((part) => part === '.git' || part === '.env' || part.startsWith('.env.') || part.endsWith('.env'))) return true
+  if (path.startsWith('node_modules/')) return false
+  return segments.some((part) => SECRET_FILE_NAME.test(part))
 }
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/

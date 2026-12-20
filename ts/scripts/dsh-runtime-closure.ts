@@ -16,6 +16,22 @@ export type DshRuntimeClosure = {
   version: string
 }
 
+export type DshManifestDependencies = {
+  dependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+}
+
+export function dshManifestDependencies(manifest: DshManifestDependencies): Record<string, string> {
+  const merged: Record<string, string> = {}
+  for (const section of [manifest.dependencies, manifest.optionalDependencies]) {
+    for (const [name, version] of Object.entries(section ?? {})) {
+      if (Object.hasOwn(merged, name)) throw new Error(`DSH manifest 依赖重复声明:${name}`)
+      merged[name] = version
+    }
+  }
+  return merged
+}
+
 export type PnpmRootDshImporterEntry = {
   specifier: string
   resolvedVersion: string
@@ -64,40 +80,53 @@ export function parsePnpmRootDshImporter(text: string): Record<string, PnpmRootD
     ? (importersEnd < 0 ? lines.length : importersEnd)
     : rootStart + 1 + rootEndRelative
   const dependencyBlocks = lines
-    .map((line, index) => index > rootStart && index < rootEnd && /^ {4}dependencies:\s*$/.test(line) ? index : -1)
-    .filter((index) => index >= 0)
-  if (dependencyBlocks.length !== 1) throw new Error('pnpm root importer dependencies 区块不可用')
-
-  const dependenciesStart = dependencyBlocks[0]!
-  const dependenciesEndRelative = lines.slice(dependenciesStart + 1, rootEnd)
-    .findIndex((line) => line.trim() !== '' && indentation(line) <= 4)
-  const dependenciesEnd = dependenciesEndRelative < 0 ? rootEnd : dependenciesStart + 1 + dependenciesEndRelative
-  const entries = lines
-    .map((line, index) => {
-      if (index <= dependenciesStart || index >= dependenciesEnd) return null
-      const match = line.match(/^ {6}(['"]?)([^'":\s]+)\1:\s*$/)
-      return match ? { index, name: match[2]! } : null
-    })
-    .filter((entry): entry is { index: number; name: string } => entry !== null)
+    .map((line, index) => index > rootStart && index < rootEnd
+      ? (() => {
+          const match = line.match(/^ {4}(dependencies|optionalDependencies):\s*$/)
+          return match ? { index, section: match[1]! } : null
+        })()
+      : null)
+    .filter((entry): entry is { index: number; section: string } => entry !== null)
+  const requiredBlocks = dependencyBlocks.filter((entry) => entry.section === 'dependencies')
+  const optionalBlocks = dependencyBlocks.filter((entry) => entry.section === 'optionalDependencies')
+  if (requiredBlocks.length !== 1 || optionalBlocks.length > 1) {
+    throw new Error('pnpm root importer dependencies 区块不可用')
+  }
+  const dependencyBlockStarts = [...requiredBlocks, ...optionalBlocks]
+    .map((entry) => entry.index)
+    .sort((left, right) => left - right)
 
   const importerEntries: Record<string, PnpmRootDshImporterEntry> = {}
-  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
-    const entry = entries[entryIndex]!
-    if (entry.name !== '@deepseek-ai/dsh' && !entry.name.startsWith('@deepseek-ai/dsh-')) continue
-    if (Object.hasOwn(importerEntries, entry.name)) throw new Error(`pnpm root importer DSH 依赖重复:${entry.name}`)
-    const end = entries[entryIndex + 1]?.index ?? dependenciesEnd
-    const block = lines.slice(entry.index + 1, end)
-    const specifiers = block
-      .map((line) => line.match(/^ {8}specifier:\s*(.+)$/)?.[1])
-      .filter((value): value is string => value !== undefined)
-    if (specifiers.length !== 1) throw new Error(`pnpm root importer specifier 不可用:${entry.name}`)
-    const versions = block
-      .map((line) => line.match(/^ {8}version:\s*(.+)$/)?.[1])
-      .filter((value): value is string => value !== undefined)
-    if (versions.length !== 1) throw new Error(`pnpm root importer version 不可用:${entry.name}`)
-    importerEntries[entry.name] = {
-      specifier: yamlScalar(specifiers[0]!),
-      resolvedVersion: resolvedPnpmVersion(versions[0]!),
+  for (const dependenciesStart of dependencyBlockStarts) {
+    const dependenciesEndRelative = lines.slice(dependenciesStart + 1, rootEnd)
+      .findIndex((line) => line.trim() !== '' && indentation(line) <= 4)
+    const dependenciesEnd = dependenciesEndRelative < 0 ? rootEnd : dependenciesStart + 1 + dependenciesEndRelative
+    const entries = lines
+      .map((line, index) => {
+        if (index <= dependenciesStart || index >= dependenciesEnd) return null
+        const match = line.match(/^ {6}(['"]?)([^'":\s]+)\1:\s*$/)
+        return match ? { index, name: match[2]! } : null
+      })
+      .filter((entry): entry is { index: number; name: string } => entry !== null)
+
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+      const entry = entries[entryIndex]!
+      if (entry.name !== '@deepseek-ai/dsh' && !entry.name.startsWith('@deepseek-ai/dsh-')) continue
+      if (Object.hasOwn(importerEntries, entry.name)) throw new Error(`pnpm root importer DSH 依赖重复:${entry.name}`)
+      const end = entries[entryIndex + 1]?.index ?? dependenciesEnd
+      const block = lines.slice(entry.index + 1, end)
+      const specifiers = block
+        .map((line) => line.match(/^ {8}specifier:\s*(.+)$/)?.[1])
+        .filter((value): value is string => value !== undefined)
+      if (specifiers.length !== 1) throw new Error(`pnpm root importer specifier 不可用:${entry.name}`)
+      const versions = block
+        .map((line) => line.match(/^ {8}version:\s*(.+)$/)?.[1])
+        .filter((value): value is string => value !== undefined)
+      if (versions.length !== 1) throw new Error(`pnpm root importer version 不可用:${entry.name}`)
+      importerEntries[entry.name] = {
+        specifier: yamlScalar(specifiers[0]!),
+        resolvedVersion: resolvedPnpmVersion(versions[0]!),
+      }
     }
   }
   return importerEntries

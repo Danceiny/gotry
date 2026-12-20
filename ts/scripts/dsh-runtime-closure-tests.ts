@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { DshRuntimeClosureInput } from './dsh-runtime-closure.ts'
 import {
+  dshManifestDependencies,
   parsePnpmDshLock,
   parsePnpmRootDshImporter,
   REQUIRED_DSH_RUNTIME_PACKAGE_COUNT,
@@ -202,6 +203,80 @@ importers:
       '@deepseek-ai/dsh':
         specifier: 0.2.0-rc.2
         version: 0.2.0-rc.2
+`
+  assert.throws(() => parsePnpmRootDshImporter(lock), /pnpm root importer DSH 依赖重复/)
+})
+
+test('merges dependencies and optionalDependencies for the DSH closure', () => {
+  const merged = dshManifestDependencies({
+    dependencies: { '@deepseek-ai/dsh': VERSION },
+    optionalDependencies: { '@deepseek-ai/dsh-experimental-cua-macos': VERSION },
+  })
+  assert.deepEqual(merged, {
+    '@deepseek-ai/dsh': VERSION,
+    '@deepseek-ai/dsh-experimental-cua-macos': VERSION,
+  })
+})
+
+test('rejects a DSH package declared in both dependencies and optionalDependencies', () => {
+  assert.throws(() => dshManifestDependencies({
+    dependencies: { '@deepseek-ai/dsh': VERSION },
+    optionalDependencies: { '@deepseek-ai/dsh': VERSION },
+  }), /DSH manifest 依赖重复声明/)
+})
+
+test('parses root importer optionalDependencies alongside dependencies', () => {
+  const lock = `
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '@deepseek-ai/dsh':
+        specifier: 0.2.0-rc.2
+        version: 0.2.0-rc.2(peer@1.0.0)
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+    optionalDependencies:
+      '@deepseek-ai/dsh-experimental-cua-macos':
+        specifier: 0.2.0-rc.2
+        version: 0.2.0-rc.2
+packages: {}
+`
+  assert.deepEqual(parsePnpmRootDshImporter(lock), {
+    '@deepseek-ai/dsh': { specifier: VERSION, resolvedVersion: VERSION },
+    '@deepseek-ai/dsh-experimental-cua-macos': { specifier: VERSION, resolvedVersion: VERSION },
+  })
+})
+
+test('rejects a pnpm root importer without a dependencies block', () => {
+  const lock = `
+importers:
+  .:
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+packages: {}
+`
+  assert.throws(() => parsePnpmRootDshImporter(lock), /pnpm root importer dependencies 区块不可用/)
+})
+
+test('rejects a DSH package duplicated across root importer dependency sections', () => {
+  const lock = `
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '@deepseek-ai/dsh':
+        specifier: 0.2.0-rc.2
+        version: 0.2.0-rc.2
+    optionalDependencies:
+      '@deepseek-ai/dsh':
+        specifier: 0.2.0-rc.2
+        version: 0.2.0-rc.2
+packages: {}
 `
   assert.throws(() => parsePnpmRootDshImporter(lock), /pnpm root importer DSH 依赖重复/)
 })

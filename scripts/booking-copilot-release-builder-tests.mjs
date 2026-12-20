@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isForbiddenReleasePath } from './release-lib.mjs'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const releaseFlavor = process.env.GOTRY_RELEASE_FLAVOR || 'booking-copilot'
@@ -129,7 +130,16 @@ try {
     INTENT_SCHEMA_SHA256,
   )
   const manifestText = readFileSync(join(output, 'MANIFEST.sha256'), 'utf8')
-  assert.doesNotMatch(manifestText, /\.worktree\.env|\.env(?:\.|$)|(?:^|\/)secrets?(?:[._/-]|$)/i)
+  // Manifest guard: every listed path goes through the same predicate the builder enforces.
+  // Repo-authored secret/env/git paths stay forbidden; node_modules is integrity-pinned by the
+  // lockfile, so a third-party module named secret-rule.d.ts (dsh-client-ui-secret-mask) is allowed.
+  for (const line of manifestText.trim().split('\n')) {
+    const path = line.slice(66)
+    assert.equal(isForbiddenReleasePath(path), false, `manifest must not list a forbidden path: ${path}`)
+  }
+  assert.ok(isForbiddenReleasePath('.env') && isForbiddenReleasePath('secrets/api-key.txt') && isForbiddenReleasePath('.git/config'), 'manifest guard must reject repo secret/env/git paths')
+  assert.ok(isForbiddenReleasePath('node_modules/.env') && isForbiddenReleasePath('node_modules/pkg/.git/config'), 'env/git guard applies under node_modules too')
+  assert.equal(isForbiddenReleasePath('node_modules/@deepseek-ai/dsh-client-ui-secret-mask/lib/types/client/secret-rule.d.ts'), false, 'third-party node_modules secret-named modules are allowed')
   const runtimePackage = JSON.parse(readFileSync(join(output, 'package.json'), 'utf8'))
   assert.equal(runtimePackage.bin?.[isBackendRelease ? 'gotry-backend' : 'gotry-booking-copilot'], releaseBin)
   assert.equal(runtimePackage.devDependencies, undefined, 'release package must not carry build-only dependencies')

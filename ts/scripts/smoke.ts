@@ -476,7 +476,7 @@ async function main() {
     }
     console.log('  hotel kind 路由:未收录城市 → error + cityId 指引(transport 前短路)')
     // 会话火车路由(2026-09-03 实装):未收录电报码在 transport 前短路 → error + 电报码发现指引(offline 零桥零浏览器)
-    const st = await byName('gotry_session_search').execute({ kind: 'train', from: '不在码表', to: '也不在', date: '2026-12-01' }, null) as { ok?: boolean; verdict?: string; summary?: string }
+    const st = await byName('gotry_session_search').execute({ kind: 'train', from: '不在码表', to: '也不在', date: futureDate(30) }, null) as { ok?: boolean; verdict?: string; summary?: string }
     if (!(st.ok === false && /fromStationTelecode/.test(String(st.summary ?? '')))) {
       throw new Error(`FAIL: 会话火车未收录电报码应带发现指引,实际:${JSON.stringify(st).slice(0, 200)}`)
     }
