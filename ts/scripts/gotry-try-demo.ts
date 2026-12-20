@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 /**
- * gotry try 离线 deck demo(issue #571,Phase A):免安装、免 LLM key、免 dsh 主机,
- * 直接 `npx tsx scripts/gotry-try-demo.ts` 就能渲染一个 deck HTML 到 tmpdir 并打印路径。
+ * gotry demo 离线 deck 示例(issue #571,Phase A;UX 速效改后成为正式入口 `gotry demo`):
+ * 免 LLM key、免 dsh 主机,渲染一份示例行程 deck HTML 到 tmpdir 并打印路径。
  *
  * 设计目标(研究文档 §3 决策点 P5):给 M3 种子用户漏斗一个「零配置即可看 deck」的入口。
  * 不动内核、不注册 dsh 工具、不激活运行时——纯 renderer 调用 + 一次落盘。
  *
- * 夹具内联、合成数据、无供应商证据;产物是「用户排期意图 + 0 条事实」的明确未核验计划样例。
+ * 示例数据内联、合成、无供应商证据;产物是「用户排期意图 + 0 条事实」的明确未核验计划样例。
  *
- * 运行(在 ts/ 下):
- *   npx tsx scripts/gotry-try-demo.ts
+ * 运行:
+ *   gotry demo                         # 正式入口(优先 dist,源码检出回退到本 TS 源)
+ *   在 ts/ 下:npx tsx scripts/gotry-try-demo.ts
  * 退出码 0 + stdout 一行:deck 路径 + 字节数 + 幻灯页数。
  */
 
@@ -20,7 +21,7 @@ import { join } from 'node:path'
 import { renderItineraryDeck } from '../src/itinerary-deck.ts'
 
 const FIXTURE = {
-  title: '合成示例:深圳 → 普吉(Phase A gotry try fixture)',
+  title: '示例行程：深圳 → 普吉（离线示例，非实时数据）',
   itinerary: {
     trip_start: '2027-07-16',
     trip_end: '2027-07-21',
@@ -37,7 +38,7 @@ const FIXTURE = {
 function main(): void {
   const result = renderItineraryDeck(FIXTURE)
   if (!result.ok) {
-    console.error('FAIL: 渲染器拒绝 fixture(这是合成数据,不应该失败):')
+    console.error('FAIL: 渲染器拒绝示例数据(这是内置示例,不应该失败):')
     for (const e of result.errors) console.error('  - ' + e)
     process.exit(1)
   }

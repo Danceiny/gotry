@@ -98,7 +98,7 @@ echo "=== 6e. 行程 deck 产物生成入口(#566,Phase B 切片 2:与 gotry_iti
 echo "=== 6f. 行程 deck 静态导出 bundle(#568 切片 3a + #569 切片 3b QR 真矩阵:在 host 给出的 target_dir 写三件 <basename>.html+<basename>.manifest.json+<basename>.qr.svg(qrcode 库渲染,target_url 或本地占位串);manifest 携带 sha256+bytes+facts 计数+source_tags+evidence_chain+target_url+share_intent.qr=generated;O_CREAT|O_EXCL bundle 三件任一存在即拒;拒绝符号链接跟随;进程 cwd 零新增) ==="
 (cd ts && npx tsx scripts/itinerary-deck-export-tests.ts) || FAIL=1
 
-echo "=== 6g. gotry try 离线 deck demo(#571,Phase A:免安装/免 LLM key/免 dsh 主机;子进程跑 scripts/gotry-try-demo.ts→stdout 落盘路径/字节/幻灯数;产物含 scroll-snap 与共享双面文案;全离线合成 fixture) ==="
+echo "=== 6g. gotry demo 离线 deck 示例(#571,Phase A;UX 速效改后为 gotry demo 正式入口:免 LLM key/免 dsh 主机;子进程跑 scripts/gotry-try-demo.ts→stdout 落盘路径/字节/幻灯数;产物含 scroll-snap 与共享双面文案;全离线合成示例数据) ==="
 (cd ts && npx tsx scripts/gotry-try-demo-tests.ts) || FAIL=1
 
 echo "=== 6h. Share 契约层(#573,Phase C:adapters 4 个 stub + HMAC share token sign/verify + consent state machine + shareDeck 主流程;不接真实 SDK、不挂 dsh 工具面;7 类 ShareFailureReason 全部真实触发;全离线合成) ==="
@@ -109,6 +109,9 @@ echo "=== 6i. Recall 触发契约层(#577,Phase D:tick source(InMemory + Periodi
 
 echo "=== 6j. Session-link 契约层(#580,Phase E:HMAC 签名 token(schema 闭集未知键拒绝/plan_it⇔wish_id 成对/session_ref 路径护栏/action 词位无写动词)+ format/parse 互逆(query/hash 拒绝)+ plan-it 行动卡(wish_id 与 payload 同源);无 scheme handler 注册(消费端 M4 激活);不碰写路径 WriteGate 保持 sealed;全离线合成) ==="
 (cd ts && npx tsx scripts/session-link-tests.ts) || FAIL=1
+
+echo "=== 6k. gotry demo 正式入口(UX 速效改:bin/gotry-inner.js demo 子命令,隔离 fixture 无 dsh/无 key/无 .git;包形态 dist 优先、源码形态 TS 源 strip-types 与 tsx loader 回退、缺脚本人话指引 exit 1、help 列出 demo、零 HOME/状态写入) ==="
+(cd ts && npx tsx scripts/gotry-demo-cli-tests.ts) || FAIL=1
 
 echo
 echo "=== 7. hbcli 能力层(hotelbyte-cli 调用 + 降级封装 + ENOENT 人话化 + 候选路径,7 断言) ==="

@@ -26,6 +26,8 @@ node scripts/build-dist.mjs                      # 构建源码 runtime
 
 浏览器开 **http://127.0.0.1:3080**（dsh 界面，首次冷启动 6-15 秒）。
 
+**没 key？** 运行 `npx @danceiny/gotry demo`（源码检出：`./gotry demo`；备选 `cd ts && npx tsx scripts/gotry-try-demo.ts`）：把一份示例行程 deck 渲染到临时目录——免 LLM key、免 dsh、免网络。产物是明确的离线示例（0 条事实、标明未核验），证据边界声明保留在页面内。
+
 ## 怎么用：对话即界面
 
 没有表单、没有导航——直接像跟人说话一样输入。GoTry 会先问清多数人都会答的缺失信息

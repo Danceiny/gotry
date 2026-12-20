@@ -2,6 +2,7 @@
 /**
  * gotry CLI 入口(v0.0.1-rc.2 起;rc.6 起支持 npm 安装运行):
  *   gotry web                          # dsh Web 浏览器界面(:3080)
+ *   gotry demo                         # 免 key 离线示例:渲染示例行程 deck 到临时目录
  *   gotry "I want 2 days in Phuket"    # headless one-shot
  *   gotry help                         # help
  *
@@ -91,6 +92,7 @@ Usage:
   gotry setup flyai                  # FlyAI 配置向导:控制台取 key → 隐藏粘贴 → 验证后保存;--status 查看;--clear 清除
   gotry doctor                       # 可选依赖体检:扩展/agent-reach/hbcli/flyai/sidebar 状态 + 补装指引
   gotry doctor --fix                 # 补装可选依赖;交互终端可选择接着配置 FlyAI
+  gotry demo                         # 免 key 离线示例:渲染一份示例行程 deck 到临时目录并打印路径
   gotry "一段完整任务..."            # headless 一问一答
   gotry help                         # this help
   gotry --version                    # 版本号(bug 报告必填项)
@@ -106,8 +108,8 @@ if (args[0] === '-v' || args[0] === '--version') {
   process.exit(0)
 }
 
-// mode 决定路径: 'web'/'setup'/'doctor'/'help' 是字面命令;否则第一段 args[0] 是任务本身的一部分
-const literal = new Set(['web', 'setup', 'doctor', 'help', '-h', '--help'])
+// mode 决定路径: 'web'/'setup'/'doctor'/'demo'/'help' 是字面命令;否则第一段 args[0] 是任务本身的一部分
+const literal = new Set(['web', 'setup', 'doctor', 'demo', 'help', '-h', '--help'])
 const isLiteral = literal.has(args[0])
 const mode = isLiteral ? args[0] : 'headless'
 const rest = isLiteral ? args.slice(1) : args
@@ -116,6 +118,51 @@ const rest = isLiteral ? args.slice(1) : args
 if (mode === 'setup' || mode === 'doctor') {
   const r = spawnSync(process.execPath, [join(here, 'gotry-bootstrap.js'), mode, ...rest], { stdio: 'inherit' })
   process.exit(r.status ?? (r.error ? 1 : 0))
+}
+
+// demo:免 key 离线示例——不启动 dsh、不进 onboarding、不读写用户状态目录。
+// 优先 dist 纯 JS(npm 形态与已构建的源码检出都有);源码检出无 dist 时走 TS 源:
+// Node 原生 strip-types 可直接跑 demo 的无参数属性 TS,或已装 tsx loader 时经 loader 跑。
+// 子进程输出按原样透传(机器可读那一行保持末行),并在前面补一句人话说明产物。
+if (mode === 'demo') {
+  const distDemo = join(repoRoot, 'dist/scripts/gotry-try-demo.js')
+  const tsDemo = join(repoRoot, 'ts/scripts/gotry-try-demo.ts')
+  let argsForDemo
+  let sourceTypeScript = false
+  if (existsSync(distDemo)) {
+    argsForDemo = [distDemo]
+  } else if (existsSync(tsDemo)) {
+    argsForDemo = [tsDemo]
+    sourceTypeScript = true
+  } else {
+    console.error('[gotry] 找不到离线示例脚本(包不完整?):dist 与 ts 源均缺失')
+    process.exit(1)
+  }
+  if (sourceTypeScript && !process.features.typescript) {
+    const tsxLoader = join(repoRoot, 'ts/node_modules/tsx/dist/loader.mjs')
+    if (existsSync(tsxLoader)) argsForDemo = ['--import', pathToFileURL(tsxLoader).href, ...argsForDemo]
+    else {
+      console.error('[gotry] 尚未构建 dist 且当前 Node 不支持直接运行 TypeScript:请先运行 `node scripts/build-dist.mjs` 构建,或升级 Node 22.18+。')
+      process.exit(1)
+    }
+  }
+  const r = spawnSync(process.execPath, [...argsForDemo, ...rest], {
+    stdio: ['inherit', 'pipe', 'inherit'],
+    encoding: 'utf8',
+  })
+  if (r.error) {
+    console.error(`[gotry] 离线示例启动失败: ${r.error.message}`)
+    process.exit(1)
+  }
+  const childOut = r.stdout ?? ''
+  const lastLine = childOut.trim().split('\n').pop() ?? ''
+  const [demoPath] = lastLine.split('\t')
+  const humanLine = r.status === 0 && demoPath && demoPath.endsWith('.html')
+    ? `示例行程已生成（离线合成，非实时数据）：${demoPath}\n`
+    : ''
+  // 写入回调后再退出,避免管道 stdout 尚未 flush 就被 process.exit 截断
+  process.stdout.write(humanLine + childOut, () => process.exit(r.status ?? 1))
+  await new Promise(() => {})
 }
 
 const benchmarkEnvironmentConfig = process.env.GOTRY_BENCHMARK_ENV_CONFIG

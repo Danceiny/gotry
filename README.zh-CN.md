@@ -129,6 +129,7 @@ GoTry: 收到。先把约束记下来——
 ```bash
 npx @danceiny/gotry web        # → 浏览器打开 http://127.0.0.1:3080
 npx @danceiny/gotry doctor     # 可选渠道体检(--fix 补装)
+npx @danceiny/gotry demo       # 离线示例 deck(免 key、免 dsh)→ 打印文件路径
 npx @danceiny/gotry "我想从深圳休整两天,预算 3000"   # headless 一问一答
 ```
 
@@ -144,7 +145,7 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 - **LLM key**：首次打开 web 且无可用模型提供商时，会弹「添加一个 API Key 开始使用」。
 - **第三方 / OpenAI 兼容端点**：设置 →「模型」→「添加模型提供商」→「自定义模型 API」。
 - **或用环境变量**：`cp .env.example .env`，填 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`。
-- **没 key？** 先看离线 demo：`cd ts && npx tsx scripts/gotry-try-demo.ts`。
+- **没 key？** 先看离线 demo：`npx @danceiny/gotry demo`（源码检出：`./gotry demo`；备选 `cd ts && npx tsx scripts/gotry-try-demo.ts`）。它会把一份示例行程 deck 渲染到临时目录——免 LLM key、免 dsh、免网络。
 
 ## 隐私与可信
 

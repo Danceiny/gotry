@@ -127,6 +127,7 @@ Single best finding: two unrelated products derived their weekdays from the 2025
 ```bash
 npx @danceiny/gotry web        # → http://127.0.0.1:3080
 npx @danceiny/gotry doctor     # optional-channel health check (--fix to repair)
+npx @danceiny/gotry demo       # offline sample deck (no key, no dsh) → prints a file path
 npx @danceiny/gotry "Two recovery days from Shenzhen, budget 3000"   # headless one-shot
 ```
 
@@ -142,7 +143,7 @@ Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints in
 - **LLM key**: the first web open with no usable model provider shows "Add an API key to get started".
 - **Third-party / OpenAI-compatible endpoints**: Settings → Models → "Add model provider" → "Custom model API".
 - **Or via environment**: `cp .env.example .env` and fill `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`.
-- **No key yet?** Try the offline demo first: `cd ts && npx tsx scripts/gotry-try-demo.ts`.
+- **No key yet?** Try the offline demo first: `npx @danceiny/gotry demo` (source checkout: `./gotry demo`; fallback `cd ts && npx tsx scripts/gotry-try-demo.ts`). It renders a sample itinerary deck to a temp folder — no LLM key, no dsh, no network.
 
 ## Privacy and Trust
 

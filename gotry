@@ -33,6 +33,7 @@ GoTry —— dsh 运行时驱动
   ./gotry "一句完整任务..."            # headless 一问一答
   ./gotry doctor                       # 可选依赖体检(扩展/agent-reach/hbcli/flyai/sidebar)
   ./gotry doctor --fix                 # 体检 + 补装
+  ./gotry demo                         # 免 key 离线示例:渲染示例行程 deck 到临时目录并打印路径
   ./gotry help                         # 此帮助
 
 环境前置:

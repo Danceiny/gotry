@@ -13,6 +13,7 @@
 - All retrieval is **read-only**: the account-session channel is physically read-only (the ReadGuard network-layer gate); write operations are not on this surface.
 - Degradation **honestly relabels**: estimates never pose as real-time; when a supplier is unavailable, degradation is explicit.
 - The tool count is authoritative in the code registry (`ts/src/index.ts`); this table evolves in sync with the code.
+- **CLI subcommands** (outside the tool surface): `gotry web` (dsh Web UI) · `gotry demo` (offline sample deck: no key, no dsh, no network; writes one HTML to a temp folder and prints its path) · `gotry setup …` · `gotry doctor [--fix]` · `gotry "task"` (headless one-shot) · `gotry help`.
 
 ## Tool Groups
 
