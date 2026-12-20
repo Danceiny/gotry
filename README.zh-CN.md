@@ -59,6 +59,8 @@ flowchart LR
   class E,F,G,H,I gate;
 ```
 
+`gotry web` 产品形态下，对话由 dsh 宿主 LLM 在 persona 契约（`cordis.gotry-patch.yml`）与 `gotry_*` 工具约束下驱动；`ts/src/loop.ts` 的 `runTurn`/`interviewNext` 确定性访谈链是脚本／测试内核（`replay`、`persona-sim` 等），不在 web 请求路径上。
+
 架构——同步主链从对话经内核到事实闸，外加状态与异步控制面、只读数据层：
 
 <a href="docs/assets/gotry-system-architecture.html">
@@ -83,7 +85,7 @@ flowchart LR
 
 https://github.com/user-attachments/assets/6d537bb7-7992-4cc7-8e89-6f111ef6793b
 
-*说明性 animation-harness 对精简对话的录制——不是 `gotry web` 产品 UI 的真实 E2E（源文件：[SVG](docs/assets/demo.zh-CN.svg) · [webm](docs/assets/demo.zh-CN.webm)）：*
+*说明性 animation-harness 对精简对话的录制——**不是** `gotry web` 产品 UI 的真实 E2E。实际界面是 dsh 通用聊天壳 + GoTry 的产物页/插件设置页；本示例是行为契约演示（源文件：[SVG](docs/assets/demo.zh-CN.svg) · [webm](docs/assets/demo.zh-CN.webm)）：*
 
 ```
 > 我想去洱海边发呆两三天，上海出发，预算 3000，年假别让我办公。

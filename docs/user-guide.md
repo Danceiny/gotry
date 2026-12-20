@@ -36,6 +36,8 @@ already-booked flights or hotels); it only asks about working hours if you menti
 remote work or a time zone. Every open question is a **multiple-choice question with
 trade-offs**; write operations always ask you first.
 
+How the web form works: the conversation is driven by the dsh host LLM, steered by the GoTry persona contract (`cordis.gotry-patch.yml`) and the `gotry_*` tools. The deterministic `runTurn`/`interviewNext` interview chain in `ts/src/loop.ts` is a script/test kernel (`replay`, `persona-sim`, …) and is not on the web request path — so how many turns an interview takes, and when a plan appears, depends on the model following the persona contract rather than a fixed turn count.
+
 ### Try It: An Infeasible Dream Gets Caught
 
 ```
