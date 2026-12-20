@@ -65,8 +65,9 @@ if (pathPart) {
   const actualSlides = (disk.match(/<section class="slide/g) ?? []).length
   ok(actualSlides === slides, `§14 stdout 报告 ${slides} 张 = 磁盘实际 ${actualSlides} 张`)
 
-  // 固定 fixture 的内容指纹(确定性)
-  ok(disk.includes('合成示例:深圳 → 普吉(Phase A gotry try fixture)'), '§15 含 fixture title')
+  // 固定示例数据的内容指纹(确定性);用户可读标题,无内部术语
+  ok(disk.includes('示例行程：深圳 → 普吉（离线示例，非实时数据）'), '§15 含示例标题(用户可读,带离线示例说明)')
+  ok(!disk.includes('Phase A gotry try fixture') && !disk.includes('合成示例'), '§15b 产物不含内部术语(fixture/Phase A/合成示例)')
   ok(disk.includes('SZX') && disk.includes('HKT') && disk.includes('PVG'), '§16 三个机场代码出现在计划段')
 
   // 空事实列表 = 明确未核验
