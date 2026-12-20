@@ -159,7 +159,7 @@ lease record: { key: "<org_id>/<tenant_id>", owner: <replica_id>, epoch: <int>, 
 ### 4.4 身份、授权与配额（A2）
 
 - **认证仍绑定 BFF**（ADR-23）。只有可信 BFF 调用 GoTry；浏览器永远触达不到它（C16）。
-- **principal 断言。** 现在每个服务面一把共享 bearer key 携带 principal 字段。服务离开回环后，改用按组织的凭证加 mTLS，或绑定 request 摘要的短时签名断言。具体选哪种由 A3 边界 ADR 决定。
+- **principal 断言。** 现在每个服务面一把共享 bearer key 携带 principal 字段。服务离开回环后，改用按组织的凭证加 mTLS，或绑定 request 摘要的短时签名断言。具体选哪种由 A3 边界 ADR 决定。**A3.1 骨架（run-all §104）：** ADR-27 选定签名断言；`SignedAssertionAuthenticator` 通过注入的 `parse` + `verify` 格式验证按组织签发、绑定请求摘要的断言（BFF 的线上格式仍是待定事实，安全设计 §6），带过期、有界时钟偏差、常量时间比较与惰性读体；共享 bearer 形态不变。证据：run-all §104。
 - **在单一接缝处授权。** 每个 handler 只在接缝处解析一次 `(organization, tenant)`。账本句柄是绑定租户的对象。没有任何 API 接受裸 tenant id。
 - **配额与计量**按租户、按组织计：并发轮次、轮次速率、按冻结价目表（ADR-20）计价的 LLM token 与成本预算、桥 job 速率、按组织的分站点节律，以及账本大小。
 - **A2 退出套件。** 伪造的租户字段、他人的 `taskHandle` 或 `requestKey`、形如路径的 id，以及跨组织的桥回包，全部被拒。
