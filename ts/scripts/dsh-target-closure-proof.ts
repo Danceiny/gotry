@@ -1,7 +1,8 @@
 /**
  * DSH 目标闭包契约(issue #268):读取仓库当前状态,断言已精确迁移到
- * @deepseek-ai/dsh 0.2.0-rc.2 的 232 包闭包。这是 issue #268 的 failing-before
- * 契约——在起始 0.1.2-alpha.3/216 闭包上必须失败,迁移完成后必须通过。
+ * @deepseek-ai/dsh 0.3.0-rc.4 的 380 包闭包(含 GoTry 直赖的 dsh-sdk-client;
+ * 379 = meta 闭包 + dsh-sdk-client 显式根依赖)。这是 issue #268 的 failing-before
+ * 契约——在起始旧闭包上必须失败,迁移完成后必须通过。
  *
  * 断言面(任一不符即 FAIL):
  *  - 运行时 spawn guard 版本 = 目标;
@@ -36,33 +37,42 @@ import {
   validatePnpmRootDshImporter,
 } from './dsh-runtime-closure.ts'
 
-const TARGET_VERSION = '0.2.2-rc.3'
-const TARGET_PACKAGE_COUNT = 337
+const TARGET_VERSION = '0.3.0-rc.4'
+const TARGET_PACKAGE_COUNT = 380
 
 const ADDED_SENTINELS = [
-  '@deepseek-ai/dsh-tool-executor-native',
-  '@deepseek-ai/dsh-tool-executor-ptc',
-  '@deepseek-ai/dsh-action-cards',
-  '@deepseek-ai/dsh-computer-use',
-  '@deepseek-ai/dsh-cua',
-  '@deepseek-ai/dsh-error',
-  '@deepseek-ai/dsh-harness-dev-context',
-  '@deepseek-ai/dsh-office-kit',
-  '@deepseek-ai/dsh-plugin-market',
-  '@deepseek-ai/dsh-working-directory',
+  '@deepseek-ai/dsh-tool-registry-native',
+  '@deepseek-ai/dsh-tool-registry-ptc',
+  '@deepseek-ai/dsh-cua-macos',
+  '@deepseek-ai/dsh-cua-windows',
+  '@deepseek-ai/dsh-sdk-preset',
+  '@deepseek-ai/dsh-session-store',
+  '@deepseek-ai/dsh-session-data',
+  '@deepseek-ai/dsh-session-data-persisted',
+  '@deepseek-ai/dsh-session-persistence-sqlite',
+  '@deepseek-ai/dsh-working-directory-context',
+  '@deepseek-ai/dsh-tool-document',
+  '@deepseek-ai/dsh-exec-host',
+  '@deepseek-ai/dsh-client-ui-react',
+  '@deepseek-ai/dsh-read-aloud',
 ] as const
 
 const REMOVED_SENTINELS = [
-  '@deepseek-ai/dsh-api-account-controller',
-  '@deepseek-ai/dsh-deepseek-account-platform',
-  '@deepseek-ai/dsh-experimental-agent-team',
-  '@deepseek-ai/dsh-experimental-agent-team-profile',
-  '@deepseek-ai/dsh-experimental-client-ui-agent-team',
-  '@deepseek-ai/dsh-experimental-schedule-bundle',
-  '@deepseek-ai/dsh-experimental-tool-agent-team',
-  '@deepseek-ai/dsh-invariants',
-  '@deepseek-ai/dsh-office-to-pdf',
-  '@deepseek-ai/dsh-subagent-in-process-driver',
+  '@deepseek-ai/dsh-client-store',
+  '@deepseek-ai/dsh-client-ui-settings-plugin-inventory',
+  '@deepseek-ai/dsh-client-ui-settings-plugins',
+  '@deepseek-ai/dsh-cua-bundle',
+  '@deepseek-ai/dsh-experimental-cua-macos',
+  '@deepseek-ai/dsh-hook-protocol',
+  '@deepseek-ai/dsh-hooks-claude-code',
+  '@deepseek-ai/dsh-hooks-codex',
+  '@deepseek-ai/dsh-personalized-recommendations',
+  '@deepseek-ai/dsh-tool-executor-native',
+  '@deepseek-ai/dsh-tool-executor-ptc',
+  '@deepseek-ai/dsh-tool-office',
+  '@deepseek-ai/dsh-tool-working-directory',
+  '@deepseek-ai/dsh-webhook',
+  '@deepseek-ai/dsh-webhook-github',
 ] as const
 
 const repoRoot = join(import.meta.dirname, '..', '..')
@@ -95,7 +105,7 @@ assert.equal(
 )
 
 // 2. 根 manifest:全部 dsh* 依赖精确锁定目标版本,包数 = 目标。
-//    Platform-only packages (e.g. dsh-experimental-cua-macos, os=darwin) live in
+//    Platform-only packages (e.g. dsh-cua-macos os=darwin, dsh-cua-windows os=win32/linux) live in
 //    optionalDependencies so npm ci skips them on other platforms instead of
 //    failing with EBADPLATFORM; the closure still counts both sections.
 const rootPkg = readJson(join(repoRoot, 'package.json'))
@@ -223,11 +233,10 @@ for (const [key, entry] of Object.entries(tsLockPackages)) {
   assert.ok(!tsLockDshNames.has(pkgName), `ts lock 出现重复 dsh 条目:${pkgName}`)
   tsLockDshNames.add(pkgName)
 }
-// dsh 0.2.2: the ts dev graph reaches 329 of the 337 root closure members
-// (client-store/ui-primitives/ui-slots/hook-protocol/hooks-*/webhook* are
-// only reachable from the published root closure). The ts lock must stay an
-// exact-version subset of the root closure and keep every package ts itself
-// declares; count equality with the root is no longer the invariant.
+// dsh 0.3.0: the ts lock still must stay an exact-version subset of the root
+// closure (380 members, including the explicit dsh-sdk-client root dependency)
+// and keep every package ts itself declares; count equality with the root is
+// checked below via set equality (every root name must appear in the ts lock).
 for (const name of tsLockDshNames) {
   assert.ok(rootDshNames.includes(name), `ts lock 出现根闭包之外的 dsh 包:${name}`)
 }
@@ -245,7 +254,7 @@ for (const name of rootDshNameSet) {
 // 9. ts/ 实际安装树:用 ts 包的 createRequire 上下文解析每个 dsh 包的 package.json,
 //    读取版本,断言全精确目标版本;解析路径必须直接位于 ts/node_modules/@deepseek-ai/
 //    下(非嵌套),拒绝混合版本。
-//    Platform-only optional packages (e.g. dsh-experimental-cua-macos, os=darwin) are
+//    Platform-only optional packages (e.g. dsh-cua-macos os=darwin, dsh-cua-windows os=win32/linux) are
 //    skipped by npm on other platforms, so their absence is accepted only when the
 //    root manifest declares them in optionalDependencies and both locks mark them
 //    optional with an os/cpu mismatch against the current platform.
