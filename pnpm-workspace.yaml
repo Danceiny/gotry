@@ -9,6 +9,12 @@ allowBuilds:
   koffi: set this to true or false
   node-pty: set this to true or false
   protobufjs: set this to true or false
+overrides:
+  # @deepseek-ai/dsh-otel@0.3.0-rc.4 depends on @opentelemetry/api ^1.9.1, while
+  # @opentelemetry/core@2.11.0 (same family) declares peer >=1.0.0 <1.10.0.
+  # npm backtracked to 1.9.1; pnpm picks 1.10.0 and fails strict-peer, so pin it.
+  '@opentelemetry/api': 1.9.1
+
 minimumReleaseAgeExclude:
   - '@deepseek-ai/dsh-acp-app@0.2.0-rc.2'
   - '@deepseek-ai/dsh-acp@0.2.0-rc.2'
