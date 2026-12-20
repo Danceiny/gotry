@@ -79,6 +79,59 @@ export class RestoreVerificationError extends TenantStateError {
   }
 }
 
+/** Base of every refusal of the explicit-rollback guard (restore-policy.ts). `code` stays the stable surface. */
+export class RestoreGuardError extends TenantStateError {}
+
+/** An explicit rollback was requested, but no retention window has been declared (ADR-27 §8.27: retention first). */
+export class RestoreWindowUndeclaredError extends RestoreGuardError {
+  constructor(message: string) {
+    super('GOTRY_TENANT_RESTORE_WINDOW_UNDECLARED', message)
+  }
+}
+
+/** The target snapshot is older than the declared retention window allows. */
+export class RestoreOutsideRetentionError extends RestoreGuardError {
+  readonly ageMs: number
+  readonly retentionMs: number
+
+  constructor(label: string, ageMs: number, retentionMs: number) {
+    super('GOTRY_TENANT_RESTORE_OUTSIDE_RETENTION', `snapshot ${label} is ${ageMs} ms old, outside the declared ${retentionMs} ms retention window`)
+    this.ageMs = ageMs
+    this.retentionMs = retentionMs
+  }
+}
+
+/** The target epoch is at or below the forgotten floor: rolling back would resurrect a forgotten tenure (S-12). */
+export class RestoreCrossesForgetError extends RestoreGuardError {
+  readonly epoch: number
+  readonly forgottenAtEpoch: number
+
+  constructor(epoch: number, forgottenAtEpoch: number) {
+    super('GOTRY_TENANT_RESTORE_CROSSES_FORGET', `rollback target epoch ${epoch} is at or below the forgotten floor ${forgottenAtEpoch}`)
+    this.epoch = epoch
+    this.forgottenAtEpoch = forgottenAtEpoch
+  }
+}
+
+/** The target reference is malformed, not below this holder's epoch, or names no snapshot that exists in the durable store. */
+export class RestoreTargetInvalidError extends RestoreGuardError {
+  constructor(message: string) {
+    super('GOTRY_TENANT_RESTORE_TARGET_INVALID', message)
+  }
+}
+
+/** The target is the newest verified snapshot of the newest lineage: a rollback must name an earlier one. */
+export class RestoreTargetNotEarlierError extends RestoreGuardError {
+  readonly epoch: number
+  readonly seq: number
+
+  constructor(epoch: number, seq: number) {
+    super('GOTRY_TENANT_RESTORE_TARGET_NOT_EARLIER', `snapshot e${epoch}/snap-${seq} is the newest published snapshot; a rollback must name an earlier one`)
+    this.epoch = epoch
+    this.seq = seq
+  }
+}
+
 /** Something else wrote into this holder's own epoch prefix: the single-writer invariant is broken. */
 export class CopyConflictError extends TenantStateError {
   constructor(message: string) {
