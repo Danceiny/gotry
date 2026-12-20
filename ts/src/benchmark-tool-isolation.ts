@@ -20,8 +20,12 @@ type Agent = {
 }
 type RootTools = {
   get?: (name: string, agent?: unknown) => unknown
-  schemas?: (agent?: unknown) => unknown
+  // dsh 0.3.0: ToolsService.schemas() became getAll(), which returns the
+  // ToolDefinition entries for a scope; project them to the model-visible
+  // schema shape (name/description/parameters/deferLoading) for comparison.
+  getAll?: (agent?: unknown) => readonly unknown[]
 }
+type DefinitionLike = { name?: unknown; description?: unknown; parameters?: unknown; deferLoading?: unknown }
 type EventBus = {
   on?: (event: string, listener: (...args: any[]) => unknown, options?: { prepend?: boolean }) => unknown
   effect?: (action: () => unknown, label?: string) => unknown
@@ -32,17 +36,30 @@ function requireDisposer(value: unknown, capability: string): Disposer {
   return value as Disposer
 }
 
+/** Project tool definitions to the model-visible schema shape the prompt assembly emits. */
+function projectSurface(entries: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(entries)) throw new Error('benchmark environment tool surface unavailable')
+  return entries.map((entry) => {
+    const definition = entry as DefinitionLike
+    const projected: Record<string, unknown> = {
+      name: definition.name,
+      description: definition.description,
+      parameters: structuredClone(definition.parameters),
+    }
+    if (definition.deferLoading === true) projected.deferLoading = true
+    return projected
+  })
+}
+
 /** Install the benchmark bridge's fail-closed, exact-tool per-agent boundary. */
 export function installBenchmarkToolIsolation(ctx: Context): void {
   const rootTools = ctx.tools as unknown as RootTools
   if (typeof rootTools.get !== 'function') throw new Error('benchmark environment root tool lookup unavailable')
-  if (typeof rootTools.schemas !== 'function') throw new Error('benchmark environment root tool schemas unavailable')
+  if (typeof rootTools.getAll !== 'function') throw new Error('benchmark environment root tool surface unavailable')
   const bridgeDefinition = rootTools.get(BRIDGE_TOOL)
   if (!bridgeDefinition) throw new Error('benchmark environment bridge definition unavailable')
-  const rootSchemas = rootTools.schemas()
-  const expected = Array.isArray(rootSchemas)
-    ? rootSchemas.filter(schema => schema && typeof schema === 'object' && (schema as { name?: unknown }).name === BRIDGE_TOOL)
-    : []
+  const rootSchemas = projectSurface(rootTools.getAll())
+  const expected = rootSchemas.filter(schema => schema.name === BRIDGE_TOOL)
   if (expected.length !== 1) throw new Error('benchmark environment bridge schema unavailable')
   const expectedSchemas = structuredClone(expected)
 
@@ -60,7 +77,7 @@ export function installBenchmarkToolIsolation(ctx: Context): void {
 
   const active = new Map<unknown, Disposer>()
   let stopping = false
-  const assertSurface = (agent: unknown, schemas: unknown = rootTools.schemas!(agent)): void => {
+  const assertSurface = (agent: unknown, schemas: unknown = projectSurface(rootTools.getAll!(agent))): void => {
     if (!active.has(agent)
       || rootTools.get!(BRIDGE_TOOL, agent) !== bridgeDefinition
       || !isDeepStrictEqual(schemas, expectedSchemas)) {
@@ -143,7 +160,14 @@ export function installBenchmarkToolIsolation(ctx: Context): void {
       const agent = context?.agent
       if (!agent) return result
       if (stopping || context?.scope !== agent || !result || typeof result !== 'object') throw new Error(SURFACE_VIOLATION)
-      assertSurface(agent, (result as { tools?: unknown }).tools)
+      // dsh 0.3.0: the assemble waterfall payload (PromptPresentation) no longer
+      // carries `tools`; the model-visible declarations are computed by the
+      // ToolsService provider after restrictions. When a chain listener returns
+      // a `tools` field it is checked directly; otherwise the scoped root
+      // surface (getAll after restrict) is the observed surface.
+      const observed = (result as { tools?: unknown }).tools
+      if (observed === undefined) assertSurface(agent)
+      else assertSurface(agent, observed)
       return result
     }, { prepend: true }), 'system-prompt/assemble listener')
 

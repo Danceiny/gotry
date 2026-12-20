@@ -671,7 +671,9 @@ async function assertRealCordisWaterfallOrdering(): Promise<void> {
   let addPreStepTool = false
   const rootTools = {
     get(name: string) { return name === bridge.name ? bridge : undefined },
-    schemas(agent?: unknown) {
+    // dsh 0.3.0: ToolsService.schemas() became getAll(); this fake root returns
+    // tool definitions whose projected surface the isolation check compares.
+    getAll(agent?: unknown) {
       return agent && addPreStepTool ? [exactSchema, { name: 'non_bridge' }] : [exactSchema]
     },
   }
@@ -859,11 +861,11 @@ try {
         return () => {}
       },
       get(name: string, agent?: unknown) { return name === 'gotry_benchmark_environment' ? (agent !== undefined && agent === shadowedAgent ? { name } : registered.find(tool => tool.name === name)) : undefined },
-      schemas(agent?: unknown) {
+      getAll(agent?: unknown) {
         const project = (tool: RegisteredTool) => ({ name: tool.name, description: tool.description, parameters: structuredClone(tool.parameters) })
-        const schemas = registered.map(project)
-        if (agent === undefined) return schemas
-        return [...schemas.filter(schema => schema.name === 'gotry_benchmark_environment'), ...(scopedExtraSchemas.get(agent) ?? [])]
+        const definitions = registered.map(project)
+        if (agent === undefined) return definitions
+        return [...definitions.filter(definition => definition.name === 'gotry_benchmark_environment'), ...(scopedExtraSchemas.get(agent) ?? [])]
       },
     },
     systemPrompt: { variable(name: string) { promptVariables.push(name) } },
@@ -906,7 +908,7 @@ try {
   const coldStartRoot = { name: 'gotry_benchmark_environment' }
   assert.throws(
     () => installBenchmarkToolIsolation({
-      tools: { get(name: string) { return name === 'gotry_benchmark_environment' ? coldStartRoot : undefined }, schemas() { return [{ name: 'gotry_benchmark_environment' }] } },
+      tools: { get(name: string) { return name === 'gotry_benchmark_environment' ? coldStartRoot : undefined }, getAll() { return [{ name: 'gotry_benchmark_environment' }] } },
       agents: { list() { return [{ id: 'already-live' }] } },
       on(event: string) { coldStartListeners.push(event); return () => {} },
     } as unknown as Context),
@@ -1047,7 +1049,7 @@ try {
   assert.throws(() => agentCreatedListeners[0]!({ agent: { ctx: { tools: { guard: guards[0] } } } }), /restrict/, 'missing scoped restrict fails hard')
   assert.throws(() => agentCreatedListeners[0]!({ agent: { ctx: { tools: { restrict(filter) { void filter } } } } }), /guard/, 'missing scoped guard fails hard')
   assert.throws(() => installBenchmarkToolIsolation({
-    tools: { get(name: string) { return name === 'gotry_benchmark_environment' ? { name: 'gotry_benchmark_environment' } : undefined }, schemas() { return [{ name: 'gotry_benchmark_environment' }] } },
+    tools: { get(name: string) { return name === 'gotry_benchmark_environment' ? { name: 'gotry_benchmark_environment' } : undefined }, getAll() { return [{ name: 'gotry_benchmark_environment' }] } },
     agents: { list() { return [] } },
     on() { return () => {} },
   } as unknown as Context), /effect/, 'missing ctx.effect fails hard')
@@ -1365,7 +1367,7 @@ try {
     tools: {
       register(tool: RegisteredTool) { spacedTools.push(tool); return () => {} },
       get(name: string) { return spacedTools.find(tool => tool.name === name) },
-      schemas() { return spacedTools.map(tool => ({ name: tool.name })) },
+      getAll() { return spacedTools.map(tool => ({ name: tool.name })) },
     },
     agents: { list() { return [] } },
     systemPrompt: { variable() {} },
@@ -1416,7 +1418,7 @@ try {
       tools: {
         register(tool: RegisteredTool) { modelTools.push(tool); return () => {} },
         get(name: string) { return modelTools.find(tool => tool.name === name) },
-        schemas() { return modelTools.map(tool => ({ name: tool.name })) },
+        getAll() { return modelTools.map(tool => ({ name: tool.name })) },
       },
       agents: { list() { return [] } },
       systemPrompt: { variable() {} },
@@ -1537,7 +1539,7 @@ try {
     writeFileSync(path, JSON.stringify(config))
     const tools: RegisteredTool[] = []
     const freshCtx = {
-      tools: { register(tool: RegisteredTool) { tools.push(tool); return () => {} }, get(name: string) { return tools.find(tool => tool.name === name) }, schemas() { return tools.map(tool => ({ name: tool.name })) } },
+      tools: { register(tool: RegisteredTool) { tools.push(tool); return () => {} }, get(name: string) { return tools.find(tool => tool.name === name) }, getAll() { return tools.map(tool => ({ name: tool.name })) } },
       systemPrompt: { variable() {} },
       on() { return () => {} },
       effect(action: () => unknown) { return runEffect(action) },
@@ -1630,7 +1632,7 @@ try {
   writeFileSync(strictConfigPath, JSON.stringify(validConfig))
   const strictTools: RegisteredTool[] = []
   const strictCtx = {
-    tools: { register(tool: RegisteredTool) { strictTools.push(tool); return () => {} }, get(name: string) { return strictTools.find(tool => tool.name === name) }, schemas() { return strictTools.map(tool => ({ name: tool.name })) } },
+    tools: { register(tool: RegisteredTool) { strictTools.push(tool); return () => {} }, get(name: string) { return strictTools.find(tool => tool.name === name) }, getAll() { return strictTools.map(tool => ({ name: tool.name })) } },
     systemPrompt: { variable() {} },
     on() { return () => {} },
     effect(_action: () => unknown) { return () => {} },
@@ -1667,7 +1669,7 @@ try {
 function loadConfigRegistration(path: string, stateRoot: string): boolean {
   const tools: RegisteredTool[] = []
   const freshCtx = {
-    tools: { register(tool: RegisteredTool) { tools.push(tool); return () => {} }, get(name: string) { return tools.find(tool => tool.name === name) }, schemas() { return tools.map(tool => ({ name: tool.name })) } },
+    tools: { register(tool: RegisteredTool) { tools.push(tool); return () => {} }, get(name: string) { return tools.find(tool => tool.name === name) }, getAll() { return tools.map(tool => ({ name: tool.name })) } },
     systemPrompt: { variable() {} },
     agents: { list() { return [] } },
     on() { return () => {} },

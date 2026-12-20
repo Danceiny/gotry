@@ -67,7 +67,7 @@ const makeAgent = (id: string): FakeAgent => ({
 })
 const ctx = {
   tools: {
-    schemas: () => [{ name: 'gotry_alpha' }, { name: 'gotry_beta' }],
+    getAll: () => [{ name: 'gotry_alpha' }, { name: 'gotry_beta' }],
   },
   on(event: string, listener: unknown) {
     const bucket = handlers.get(event) ?? []
@@ -79,7 +79,7 @@ const ctx = {
 
 // Product-path opt-out: `enabled: false` must install nothing.
 const productCtx = {
-  tools: { schemas: () => [] },
+  tools: { getAll: () => [] },
   on(event: string) {
     throw new Error(`opt-out path must not subscribe to ${event}`)
   },
@@ -263,7 +263,7 @@ sessionDisposed({ id: 'agent-handoff' })
     ] },
     ctx: { tools: { restrict: (filter: { deny: string[] }) => { denied = filter.deny; return () => {} } } } }
   const deliveryCtx = {
-    tools: { schemas: () => [{ name: 'write' }, { name: 'present' }, { name: 'search' }] },
+    tools: { getAll: () => [{ name: 'write' }, { name: 'present' }, { name: 'search' }] },
     on: (name: string, hook: unknown) => { hooks.set(name, hook) },
   } as unknown as Context
   installTurnDeadline(deliveryCtx, {
@@ -356,7 +356,7 @@ for (const overflow of [false, true]) {
       { type: 'tool/result', data: { message: { source: { kind: 'tool', callId: 'search' }, content: [{ type: 'text', text: 'recent search '.repeat(2000) }] } } },
     ],
   } }
-  const localCtx = { tools: { schemas: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context
+  const localCtx = { tools: { getAll: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context
   let time = 0
   installTurnDeadline(localCtx, { stateRoot: root, now: () => time, fixedPolicy: { softMs: 5, hardMs: 10, exit: 'handoff' },
     startHandoff: async ticket => { captured = ticket; return ticket } })
@@ -395,7 +395,7 @@ for (const overflow of [false, true]) {
   let time = 0
   const agent = { id: 'stale', ctx: { tools: { restrict: () => () => {} } },
     session: { id: 'stale', header: { cwd: root }, snapshotEvents: () => [] } }
-  installTurnDeadline({ tools: { schemas: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
+  installTurnDeadline({ tools: { getAll: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
     { stateRoot: root, now: () => time, startHandoff: async ticket => { started++; return { ...ticket, status: 'running', jobId: 'gotry-planning-1' } } })
   const bodies: string[] = []
   const call = (name: string, args: Record<string, unknown>, body: () => Result = success): Promise<Result> =>
@@ -439,7 +439,7 @@ for (const overflow of [false, true]) {
   let time = 0
   const agent = { id: 'stale-converge', ctx: { tools: { restrict: () => () => {} } },
     session: { id: 'stale-converge', header: { cwd: root }, snapshotEvents: () => [] } }
-  installTurnDeadline({ tools: { schemas: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
+  installTurnDeadline({ tools: { getAll: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
     { now: () => time, fixedPolicy: { softMs: 5, hardMs: 10, exit: 'converge' } })
   const call = (name: string, args: Record<string, unknown>, body: () => Result = success): Promise<Result> =>
     hooks.get('tools/execute')({ token: Symbol(name), name, agent, arguments: args }, async () => body())
@@ -600,7 +600,7 @@ await withApprovalPipeline(async ({ root, advance, search, searches, asked, star
   const hooks = new Map<string, any>()
   let time = 0
   const agent = { id: 'overlap', ctx: { tools: { restrict: () => () => {} } }, session: { id: 'overlap', header: { cwd: tmpdir() }, snapshotEvents: () => [] } }
-  installTurnDeadline({ tools: { schemas: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
+  installTurnDeadline({ tools: { getAll: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
     { now: () => time, fixedPolicy: { softMs: 100_000, hardMs: 240_000, exit: 'converge' } })
   const event = (type: string, data: unknown) => hooks.get('session/event')({ id: agent.id }, { type, data })
   const call = async () => (await hooks.get('tools/execute')({ token: Symbol('overlap'), name: 'search', agent }, async () => success()) as Result)
@@ -629,7 +629,7 @@ await withApprovalPipeline(async ({ root, advance, search, searches, asked, star
   const hooks = new Map<string, any>()
   let time = 0
   const agent = { id: 'question', ctx: { tools: { restrict: () => () => {} } }, session: { id: 'question', header: { cwd: root }, snapshotEvents: () => [] } }
-  installTurnDeadline({ tools: { schemas: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
+  installTurnDeadline({ tools: { getAll: () => [] }, on: (name: string, hook: unknown) => hooks.set(name, hook) } as unknown as Context,
     { stateRoot: root, now: () => time, startHandoff: async ticket => ticket })
   const search = async () => {
     let ran = false
