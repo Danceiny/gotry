@@ -31,7 +31,7 @@ peerDependencies 否决**:历史上游要求 `dsh-settings`/`dsh-tools`
 `>=0.1.2-rc.1`,而 gotry 历史锁定的运行时家族是 `0.1.2-alpha.3`
 (semver 上 alpha < rc)——npm/npx 严格 peer 解析直接 ERESOLVE
 (optionalDependencies 也不豁免),硬依赖会弄坏 `npx @danceiny/gotry`
-主安装路径。当前锁定 `0.2.0-rc.2` 家族(issue #600):上游 `>=0.1.2-rc.1`
+主安装路径。当前锁定 `0.2.2-rc.3` 家族(issue #600):上游 `>=0.1.2-rc.1`
 开区间直接满足,npm 解析与 0.2.0 起的运行时 peer 兼容闸均通过;但继续
 保持 vendored 形态(避免在 npm 依赖面引入额外硬依赖而弄坏
 `npx @danceiny/gotry` 主安装路径),vendored 副本为上游 `0.7.3`
