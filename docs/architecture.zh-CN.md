@@ -146,7 +146,7 @@ Option      = { id, move(services×transfers×缓冲×红眼×tz), stay?(晚数/
 
 ## 5. 对话循环（L2）
 
-`runTurn(state, msg, llm, solve)`：抽取事实（日历一次断言，冲突显式指出）→ 增量访谈（缺失字段驱动，workWindow/bookedResources 为求解前置，budgetTier 降为 gate 不阻塞）→ 约束齐备则 extractSpec→solve→渲染（方案+排除理由+红旗+gates 选择题）。复杂行程切**异步深度规划**（「一小时后回来看看」；回访交付自带不失望四条自检）。详细设计见 `design/stage1-top-down-design.md`。
+`runTurn(state, msg, llm, solve)`：抽取事实（日历一次断言，冲突显式指出）→ 增量访谈（缺失字段驱动，bookedResources 为求解前置，workWindow 仅在用户提到远程办公/工作时段/时区时追问，budgetTier 降为 gate 不阻塞）→ 约束齐备则 extractSpec→solve→渲染（方案+排除理由+红旗+gates 选择题）。复杂行程切**异步深度规划**（「一小时后回来看看」；回访交付自带不失望四条自检）。详细设计见 `design/stage1-top-down-design.md`。
 
 **搜索调度**：`gotry_hotel_search` 与 `gotry_anything_search` 将独立只读调用交给 dsh 既有有界并发调度器。依赖查询等待前序结果，其他工具保持原有独占执行；宿主取消信号贯穿效应层与 CLI 层，不另建调度器。性能验收与限制见[测试报告](evaluation/parallel-search-perf-report.zh-CN.md)。
 
@@ -181,7 +181,7 @@ Option      = { id, move(services×transfers×缓冲×红眼×tz), stay?(晚数/
 | 6 | 静态数据包（demo 期） | 直接接 API | M2 退役为夹具 | `data/*.json`；金标准用例 |
 | 7 | 算术/求解分层 | 混合 | 永不复审 | `model.ts`/`model.py` 纯函数层（分层测试结构） |
 | 8 | mock-LLM 先行 | 等 API key（伪阻塞） | S4 完成后 mock 留作回归夹具（已兑现） | `ts/src/mock-llm.ts`；`ts/scripts/replay.ts` |
-| 9 | 访谈确定性（缺失字段驱动） | LLM 即兴（Kimi 病根） | 永不复审 | `loop.ts interviewNext`；replay 夹具（首轮问出工作窗口） |
+| 9 | 访谈确定性（缺失字段驱动） | LLM 即兴（Kimi 病根） | 永不复审 | `loop.ts interviewNext`；replay 夹具（先问已订资源；工作窗口仅在提到工作上下文时追问） |
 | 10 | 翻译≠造数：LLM 只产骨架与锚点，班次数据永远来自能力层（数据包→实时API）；spec 校验闸兜底 | 让 LLM 直接产出完整 spec（实测：MiniMax-M2 编不出时刻，要么编造要么卡死） | 永不复审 | `loop.ts validateSpec`；`dsh-llm.ts SKELETON_SYSTEM`；`replay-real.ts` |
 | 11 | 评测分层进架构：回归层（单元/差分/重放）防退化、质量层（评测集+指标面板）防漂移、巡检层（nightly 真 LLM 重放带预算闸）防「mock 绿而真智能烂」；M-exit 必过对应层级 | 只靠重放夹具（质量漂移无感）/事后补评测工具（指标不进架构等于不存在） | M3 exit 指标面板上线后复审一次 | `run-all-tests.sh`；replay 三件套；`tech-strategy.md` §4 |
 | 12 | 时间感分层：锚点卡（算术进代码）+ 槽位逐字保留（LLM 不换算不翻译）+ 过期/language 判定归代码层 | [§8.12](adr-expansions.zh-CN.md#812-时间感分层) | **2026-08-27 复审（D-10 切片 A 触发）：设计成立**，补充边界[§8.12](adr-expansions.zh-CN.md#812-时间感分层) | `time-anchor.ts`；`travel-slots.ts`；`slot-spec.ts`；`time-eval-tests.ts` |
