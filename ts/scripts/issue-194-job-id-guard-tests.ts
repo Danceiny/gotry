@@ -9,9 +9,11 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
-import { apply as applyNativeToolExecutor, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
+import { apply as applyNativeToolRegistry, inject as nativeToolRegistryInject, name as nativeToolRegistryName } from '@deepseek-ai/dsh-tool-registry-native'
 import { LocalJobRegistry } from '@deepseek-ai/dsh-jobs-local'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { apply as applyJobs } from '@deepseek-ai/dsh-tool-jobs'
 import type { SubagentListEntry } from '@deepseek-ai/dsh-subagent'
 import { installSubagentJobIdGuard } from '../src/subagent-job-id-guard.ts'
@@ -39,11 +41,14 @@ const oneShot: SubagentListEntry = {
 }
 
 const ctx = new Context()
+// dsh 0.3.0: ToolsService injects systemPrompt -> sessionProjections -> sessionData.
+await ctx.plugin(PersistedSessionDataService)
+await ctx.plugin(SessionProjectionRegistry)
 await ctx.plugin(SystemPrompt)
 await ctx.plugin(ToolRuntime, {})
 // dsh 0.2.2: ToolRuntime.execute delegates to a registered executor; the bare
 // test composition must load the native one the real app boot requires.
-await ctx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+await ctx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
 await ctx.plugin(LocalJobRegistry, {})
 await ctx.inject(['tools', 'jobs'], () => applyJobs(ctx, {}))
 const removeSubagents = ctx.provide('subagents', {
@@ -115,7 +120,7 @@ try {
   assert.deepEqual(listedParents, [parentId, parentId, parentId, parentId, unrelatedId])
 
   console.log(JSON.stringify({
-    dsh: '0.2.2-rc.3',
+    dsh: '0.3.0-rc.4',
     toolRuntime: 'real ToolRuntime + LocalJobRegistry + dsh-tool-jobs',
     guarded: ['job_output', 'job_kill'],
     durableId,

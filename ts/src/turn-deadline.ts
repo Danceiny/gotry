@@ -306,7 +306,9 @@ function presentedPaths(args: unknown): string[] {
 }
 
 type RestrictableTools = {
-  schemas?: () => Array<{ name: string }>
+  // dsh 0.3.0: ToolsService.schemas() became getAll(), which returns the
+  // ToolDefinition entries registered for the scope (with `.name`).
+  getAll?: () => Array<{ name: string }>
   restrict?: (filter: { deny: string[] }) => () => void
 }
 
@@ -413,13 +415,13 @@ export function installTurnDeadline(ctx: Context, options: TurnDeadlineOptions =
     if (finalOnlyDisposers.has(agentId)) return
     const globalTools = ctx.tools as unknown as RestrictableTools
     const scopedTools = agent.ctx?.tools as unknown as RestrictableTools | undefined
-    if (typeof globalTools.schemas !== 'function' || typeof scopedTools?.restrict !== 'function') {
+    if (typeof globalTools.getAll !== 'function' || typeof scopedTools?.restrict !== 'function') {
       // No registry to suppress: subsequent tool calls in the same turn hit the
       // same per-call denial branch and stay refused until the next turn.
       return
     }
     // write stays visible for the one final write; later writes hit the guard.
-    const inheritedNames = globalTools.schemas()
+    const inheritedNames = globalTools.getAll()
       .map(schema => schema.name)
       .filter(name => name !== 'run_code' && name !== 'present' && name !== 'write')
     if (inheritedNames.length === 0) return

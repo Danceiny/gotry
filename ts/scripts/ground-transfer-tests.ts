@@ -29,8 +29,10 @@ import { readFile } from 'node:fs/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { defineTool, ToolRuntime, type ToolExecutionResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { apply as applyNativeToolExecutor, inject as nativeToolExecutorInject, name as nativeToolExecutorName } from '@deepseek-ai/dsh-tool-executor-native'
+import { apply as applyNativeToolRegistry, inject as nativeToolRegistryInject, name as nativeToolRegistryName } from '@deepseek-ai/dsh-tool-registry-native'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 
 import { apply } from '../src/index.ts'
@@ -155,10 +157,14 @@ async function publicToolExecution(payload: JsonRecord): Promise<PublicToolExecu
   const root = mkdtempSync(join(tmpdir(), 'gotry-341-ground-transfer-runtime-'))
   const mapCalls: JsonRecord[] = []
   const ctx = new Context()
+  // dsh 0.3.0: ToolsService injects systemPrompt -> sessionProjections -> sessionData;
+  // the bare composition mounts that chain explicitly.
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime, {})
   // dsh 0.2.2: bare composition needs the native executor for tools.execute.
-  await ctx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+  await ctx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
   const unregisterMap = ctx.tools.register(defineTool({
     name: 'map_driving_route',
     description: 'isolated public map tool fixture',
@@ -744,10 +750,12 @@ async function main(): Promise<void> {
     const realAsymmetricRoot = mkdtempSync(join(tmpdir(), 'gotry-364-real-asymmetric-'))
     const realMapCalls: JsonRecord[] = []
     const realCtx = new Context()
+    await realCtx.plugin(PersistedSessionDataService)
+    await realCtx.plugin(SessionProjectionRegistry)
     await realCtx.plugin(SystemPrompt)
     await realCtx.plugin(ToolRuntime, {})
     // dsh 0.2.2: bare composition needs the native executor for tools.execute.
-    await realCtx.plugin({ name: nativeToolExecutorName, inject: nativeToolExecutorInject, apply: applyNativeToolExecutor })
+    await realCtx.plugin({ name: nativeToolRegistryName, inject: nativeToolRegistryInject, apply: applyNativeToolRegistry })
     realCtx.tools.register(defineTool({
       name: 'map_driving_route',
       description: 'asymmetric real map tool',

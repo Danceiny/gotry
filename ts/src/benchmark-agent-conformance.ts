@@ -501,11 +501,18 @@ function correctionMessage(mode: Exclude<RetryMode, 'none'>, projection: Benchma
   })
 }
 
-function systemSection(projection: BenchmarkBridgeProjection): { name: string; text: string } {
+// dsh 0.3.0: every assembled prompt section must carry a finite numeric
+// `order` (appendSection copies it into the durable system/message); place the
+// benchmark contract after deliverable file references (9000) and before
+// structured output (9900).
+const CONFORMANCE_SECTION_ORDER = 9_500
+
+function systemSection(projection: BenchmarkBridgeProjection): { name: string; order: number; text: string } {
   const allowed = projection.allowedTools.join(', ')
   const outline = terminalSchemaOutline(projection.terminal.body_schema)
   return {
     name: 'benchmark:agent-conformance',
+    order: CONFORMANCE_SECTION_ORDER,
     text: [
       'Benchmark execution contract:',
       `- Translate every task instruction to use a CLI, shell, Python, or agent_env.cli into the native tool ${projection.toolName}; do not merely describe the intended command.`,
