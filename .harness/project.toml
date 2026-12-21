@@ -1,0 +1,41 @@
+# The project contract: what "verified" and "done" mean in this repository.
+# Loaded by every engineer that works here; it can make an engineer stricter,
+# never more permissive. An engineer remembers the contract it accepted: an edit
+# that loosens it (another verify command, a check removed or switched off) is
+# not in force until the human approves it.
+
+[project]
+id = "danceiny-gotry"
+name = "GoTry"
+
+[gates]
+# The one command that says this tree is good. Set by `harness init --verify`.
+verify = "GOTRY_SESSION_LIVE=0 bash scripts/run-all-tests.sh"
+timeout_minutes = 60
+
+# Extra Definition-of-Done items for every task in this repository.
+# `when` limits an item to changes that touch matching paths.
+# [[dod.item]]
+# id = "api-tests"
+# text = "Backend API tests pass"
+# run = "make test-api"
+# when = ["api/**", "server/**"]
+
+# The project's operations, one discoverable entry each: `harness tools`,
+# `harness x <name>`. Name the scenario when an operation cannot be undone.
+# [tools.deploy-staging]
+# run = "make deploy-staging"
+# about = "Deploy the current commit to staging"
+#
+# [tools.prod-migrate]
+# run = "make migrate-prod"
+# about = "Apply pending migrations to production"
+# scenario = "data-loss"
+
+# Project-specific irreversible actions (added to the built-in scenarios).
+# `command` is tried on each simple command of a line; `^` is its first word.
+# [[auth.rule]]
+# id = "prod-ssh"
+# scenario = "data-loss"
+# command = '^ssh\s+(?:\S+@)?prod-'
+# scope = "prod"

@@ -1,0 +1,3 @@
+# Per-checkout runtime state is never committed.
+local/
+tasks/

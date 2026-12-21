@@ -4,6 +4,10 @@
 dsh 发布家族的全量 vendored 成员,pnpm workspace 方式参与安装
 (`ts/dsh-runtime/pnpm-workspace.yaml` 声明 `vendor/*`,`linkWorkspacePackages: true`)。
 
+> 现状(2026-12, dsh `0.3.0-rc.4`):本目录的 dsh 家族副本(0.1.2-alpha.1)是历史遗留物料,
+> 运行时解析不再回退到它(见 `docs/debt-archive.md` D-27 / #120),当前运行时来自 root
+> manifest 的 `0.3.0-rc.4` npm 闭包;仍在用的是 `vendor/dsh-map-tools/`。
+
 ## 当前版本
 
 - 上游:`dsh-v0.1.2-alpha.1`(tag;alpha 面向 monorepo 内部,尚未发布到
