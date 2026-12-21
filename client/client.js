@@ -40,6 +40,11 @@ window.__ModuleLoader__.load({
         empty: 'No saved artifacts in this workspace.', noMatches: 'No matching artifacts.', noSession: 'Open a conversation to browse its workspace.',
         previous: 'Previous', next: 'Next', html: 'Open HTML preview', open: 'Open preview',
         htmlHint: 'HTML previews may run the document’s scripts.', failed: 'Could not read the current state. Please retry.',
+        examplesTitle: 'Try one of these',
+        examplePhuket: 'Help me plan a five-day Phuket trip for two, leaving from Shenzhen',
+        exampleHangzhou: 'Plan a relaxed two-day weekend in Hangzhou with my parents',
+        exampleKyoto: 'First time in Kyoto — how should I plan five days so the route makes sense?',
+        exampleBudget: 'With a 5,000 yuan budget and five days from Shanghai, where is a good beach getaway?',
       },
       zh: {
         title: 'GoTry', description: '旅行数据源与已保存行程', flyai: 'FlyAI（飞猪）',
@@ -66,6 +71,11 @@ window.__ModuleLoader__.load({
         empty: '这个工作区尚无已保存产物。', noMatches: '没有匹配的产物。', noSession: '打开一个对话后即可查看其工作区产物。',
         previous: '上一页', next: '下一页', html: '打开 HTML 预览', open: '打开预览',
         htmlHint: 'HTML 预览可能运行文档中的脚本。', failed: '无法读取当前状态，请重试。',
+        examplesTitle: '试试这样问',
+        examplePhuket: '帮我规划一趟从深圳出发、两人五天的普吉岛行程',
+        exampleHangzhou: '周末想带爸妈去杭州走走，帮我安排两天轻松一点的行程',
+        exampleKyoto: '第一次去京都，五天时间怎么安排比较顺路？',
+        exampleBudget: '预算五千元，从上海出发，五天四晚的海边度假去哪里合适？',
       },
     }
 
@@ -166,6 +176,38 @@ window.__ModuleLoader__.load({
       return element('div', { style: { display: 'grid', gap: '32px' } }, [
         element(SourceSettings, Object.assign({}, props, { key: 'flyai', provider: 'flyai' })),
         element(SourceSettings, Object.assign({}, props, { key: 'hbcli', provider: 'hbcli' })),
+      ])
+    }
+
+    var examplePromptKeys = ['examplePhuket', 'exampleHangzhou', 'exampleKyoto', 'exampleBudget']
+
+    function ExamplePrompts(props) {
+      var t = props.t
+      var session = props.session
+      var input = props.input
+      var actions = props.inputActions
+      if (!session || session.blank !== true) return null
+      if (input && input.phase && input.phase !== 'plain') return null
+      if (!actions || typeof actions.setDraft !== 'function') return null
+      return element('section', {
+        'data-gotry-example-prompts': '',
+        'aria-label': t('examplesTitle'),
+        style: { display: 'grid', gap: '8px', justifyItems: 'center' },
+      }, [
+        element('p', { key: 'title', style: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' } }, t('examplesTitle')),
+        element('div', { key: 'list', style: { display: 'flex', flexWrap: 'wrap', gap: '8px', justifyContent: 'center' } },
+          examplePromptKeys.map(function (key) {
+            var text = t(key)
+            return element(UI.Button, {
+              key: key,
+              type: 'button',
+              variant: 'outline',
+              size: 'sm',
+              'data-gotry-example-prompt': key,
+              style: { height: 'auto', padding: '6px 12px', whiteSpace: 'normal', textAlign: 'left', maxWidth: '100%' },
+              onClick: function () { actions.setDraft(text) },
+            }, text)
+          })),
       ])
     }
 
@@ -413,6 +455,9 @@ window.__ModuleLoader__.load({
         scope.effect(function () { return scope.locale.register(ns, webLocale) })
         scope.slots.inject('plugins.item', function () {
           return scope.slots.register({ name: 'plugins.item', id: 'gotry', order: 50, label: function () { return t('title') }, locale: ns }, GoTrySettings)
+        })
+        scope.slots.inject('conversation.input.dock', function () {
+          return scope.slots.register({ name: 'conversation.input.dock', id: 'gotry.example-prompts', order: 20, locale: ns }, ExamplePrompts)
         })
         scope.inject(['sidebarRightTabs'], function (sidebar) {
           sidebar.effect(function () { return sidebar.sidebarRightTabs.register({ id: '@danceiny/gotry:artifacts', kind: 'gotry-artifacts',
