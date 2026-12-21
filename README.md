@@ -140,7 +140,8 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 ./gotry web
 ```
 
-Node ≥ 22.15. LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.3.0-rc.4` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
+Node ≥ 22.15. CI runs the full regression on Node 22 and 24 and the focused dist-compatibility suite on Node 22, 24 and 26; the upstream dsh `0.3.0-rc.4` package declares its own `engines.node` as `^24.22.3 || >=26.13.1`, so on an older Node npm only prints an `EBADENGINE` warning — gotry keeps `>=22.15.0` because the regression evidence above covers those versions.
+LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.3.0-rc.4` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
 
 - **LLM key**: the first web open with no usable model provider shows "Add an API key to get started".
 - **Third-party / OpenAI-compatible endpoints**: Settings → Models → "Add model provider" → "Custom model API".
