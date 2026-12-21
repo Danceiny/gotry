@@ -64,13 +64,19 @@ export function assertLeaseTtl(ttlMs: number): void {
   }
 }
 
-function assertText(name: string, value: unknown): void {
+/**
+ * The text rule of a lease key or owner: a non-empty string of at most
+ * `MAX_TEXT_LENGTH` characters. Exported so every binding of the contract
+ * refuses the same inputs, in the same words, before it touches a store.
+ */
+export function assertLeaseText(name: string, value: unknown): void {
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_TEXT_LENGTH) {
     throw new RangeError(`${name} must be a non-empty string of at most ${MAX_TEXT_LENGTH} characters`)
   }
 }
 
-function assertEpoch(epoch: number): void {
+/** The epoch rule of the contract: a positive integer (it is a fencing token, so it starts at one). */
+export function assertLeaseEpoch(epoch: number): void {
   if (!Number.isInteger(epoch) || epoch < 1) throw new RangeError(`epoch must be a positive integer, got ${String(epoch)}`)
 }
 
@@ -152,14 +158,14 @@ export class SqliteLeaseStore implements LeaseStore {
   }
 
   async read(key: string): Promise<LeaseRecord | null> {
-    assertText('key', key)
+    assertLeaseText('key', key)
     const row = this.guard(() => this.selectRow(key))
     return row ? toRecord(row) : null
   }
 
   async acquire(key: string, owner: string, ttlMs: number): Promise<LeaseGrant> {
-    assertText('key', key)
-    assertText('owner', owner)
+    assertLeaseText('key', key)
+    assertLeaseText('owner', owner)
     assertLeaseTtl(ttlMs)
     return this.immediate(() => {
       const now = this.nowMs()
@@ -177,9 +183,9 @@ export class SqliteLeaseStore implements LeaseStore {
   }
 
   async renew(key: string, owner: string, epoch: number, ttlMs: number): Promise<LeaseGrant> {
-    assertText('key', key)
-    assertText('owner', owner)
-    assertEpoch(epoch)
+    assertLeaseText('key', key)
+    assertLeaseText('owner', owner)
+    assertLeaseEpoch(epoch)
     assertLeaseTtl(ttlMs)
     return this.immediate(() => {
       const now = this.nowMs()
@@ -191,9 +197,9 @@ export class SqliteLeaseStore implements LeaseStore {
   }
 
   async release(key: string, owner: string, epoch: number): Promise<LeaseRecord> {
-    assertText('key', key)
-    assertText('owner', owner)
-    assertEpoch(epoch)
+    assertLeaseText('key', key)
+    assertLeaseText('owner', owner)
+    assertLeaseEpoch(epoch)
     return this.immediate(() => {
       const now = this.nowMs()
       const row = this.selectRow(key)
@@ -205,9 +211,9 @@ export class SqliteLeaseStore implements LeaseStore {
   }
 
   async markForgotten(key: string, owner: string, epoch: number): Promise<LeaseRecord> {
-    assertText('key', key)
-    assertText('owner', owner)
-    assertEpoch(epoch)
+    assertLeaseText('key', key)
+    assertLeaseText('owner', owner)
+    assertLeaseEpoch(epoch)
     return this.immediate(() => {
       const now = this.nowMs()
       const row = this.requireHolder(key, owner, epoch, now)
