@@ -139,7 +139,7 @@ lease record: { key: "<org_id>/<tenant_id>", owner: <replica_id>, epoch: <int>, 
 
 完整性只依赖第 1–3 条，与时钟无关：不完美的租约服务只损失可用性，不损失正确性（见附录 A 的 fencing token 论证）。已确认写入的持久性取决于 §4.3 的介质。
 
-租约存储是决策 Q3。候选有：hotel-be 的 MySQL（每租户一行，在主库上做 CAS）；Redis（仅因 fencing 保护完整性才可接受；其故障切换可能发出两份租约）；对象存储的条件写（各家支持不一，事实项 F-3）。
+租约存储是决策 Q3。候选有：hotel-be 的 MySQL（每租户一行，在主库上做 CAS）；Redis（仅因 fencing 保护完整性才可接受；其故障切换可能发出两份租约）；对象存储的条件写（各家支持不一，事实项 F-3）。MySQL 形态已写出：`MySqlLeaseStore` 每租户一行，所有变更在单事务 + 行锁内完成，过期按服务端自己的时钟判定，epoch 与遗忘下限的不变量由数据库触发器承担。
 
 ### 4.3 持久性与 RPO
 
@@ -274,7 +274,7 @@ C2 是 hotel-be 的部署约束，不是 ADR。A3 边界 ADR 为 gotry 层取代
 |---|---|---|
 | Q1 | 是否把「按租户 keyed 单写者」作为 ADR-15 重新表述后的边界？ | 是 |
 | Q2 | 账本 owner 是否为人，principal scope 作为属性？ | 是 |
-| Q3 | 用哪个租约存储？ | hotel-be MySQL，每租户一行 |
+| Q3 | 用哪个租约存储？ | hotel-be MySQL，每租户一行；适配器 `MySqlLeaseStore`（`ts/src/tenant-state/mysql-lease-store.ts`）已写好，并在真实 MySQL 上通过 A1 租约一致性套件（`ts/scripts/mysql-lease-conformance-tests.ts`，真实半套由 `GOTRY_MYSQL_TEST_URL` 门控）；它仍然缺的部署事实是 F-4 |
 | Q4 | 用哪种持久性模式？ | A3 之前用 D-a，在总纲修订后引入 Litestream；AaaS 上 M5 之前具备 D-b |
 | Q5 | 用哪种拓扑？ | 专用内网层，加一条新的边界 ADR |
 | Q6 | AaaS v1 的范围是什么？ | 先做 `gotry-backend` 服务面；托管的对话式 agent 之后单独决策 |
@@ -285,7 +285,7 @@ C2 是 hotel-be 的部署约束，不是 ADR。A3 边界 ADR 为 gotry 层取代
 - **F-1** hotel-be 如何在节点间路由同一任务的后续轮次。
 - **F-2** 每个节点的 state root 里有什么：租户、事件类型与数量，以及 planner 工作文件。
 - **F-3** hotelbyte 的 S3 兼容存储是否支持条件写，以及 Litestream 能否在其上把动态的租户文件集合复制到按 epoch 区分的路径。
-- **F-4** hotel-be 的 MySQL 能否承载租约表，以及其 schema 由谁负责。
+- **F-4** hotel-be 的 MySQL 能否承载租约表，以及其 schema 由谁负责。仍未决。Q3 适配器提出了一个具体子问题：binlog 开启且 `log_bin_trust_function_creators` 关闭时，它的触发器 DDL 会被没有 `SUPER` 的角色拒掉（`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`），因此答案不只是谁能建表，还包括谁能建这些不变量。
 
 ### 8.3 风险
 

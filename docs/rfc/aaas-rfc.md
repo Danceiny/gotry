@@ -139,7 +139,7 @@ These are the contracts A1 must prove offline.
 
 Integrity follows from items 1–3 alone and does not depend on clocks: an imperfect lease service costs availability, not correctness (the fencing-token argument in Appendix A). Durability of acknowledged writes depends on the medium in §4.3.
 
-The lease store is decision Q3. Candidates are hotel-be's MySQL (one row per tenant, CAS on the primary), Redis (acceptable only because fencing protects integrity; its failover can grant two leases), or object-storage conditional writes (support varies by store, fact F-3).
+The lease store is decision Q3. Candidates are hotel-be's MySQL (one row per tenant, CAS on the primary), Redis (acceptable only because fencing protects integrity; its failover can grant two leases), or object-storage conditional writes (support varies by store, fact F-3). The MySQL form is written: `MySqlLeaseStore` keeps one row per tenant, takes every change in one transaction with a row lock, decides expiry on the server's own clock, and carries the epoch and forgotten-floor invariants in the database's triggers.
 
 ### 4.3 Durability and RPO
 
@@ -274,7 +274,7 @@ Simulated drills, fixtures and offline suites never count as A3 or A4 evidence.
 |---|---|---|
 | Q1 | Adopt keyed single writer per tenant as ADR-15's restated boundary? | Yes |
 | Q2 | Make the ledger owner the person, with the principal scope as an attribute? | Yes |
-| Q3 | Which lease store? | hotel-be MySQL, one row per tenant |
+| Q3 | Which lease store? | hotel-be MySQL, one row per tenant; the adapter `MySqlLeaseStore` (`ts/src/tenant-state/mysql-lease-store.ts`) is written and passes the A1 lease conformance suite over a real MySQL (`ts/scripts/mysql-lease-conformance-tests.ts`, live half gated by `GOTRY_MYSQL_TEST_URL`); what it still needs from a deployment is fact F-4 |
 | Q4 | Which durability mode? | D-a through A3, importing Litestream after the master-outline revision; D-b before M5 on AaaS |
 | Q5 | Which topology? | A dedicated intranet tier with a new boundary ADR |
 | Q6 | What is AaaS v1's scope? | The `gotry-backend` surfaces first; the hosted conversational agent later, by its own decision |
@@ -285,7 +285,7 @@ Simulated drills, fixtures and offline suites never count as A3 or A4 evidence.
 - **F-1** How hotel-be routes successive turns of one task across nodes.
 - **F-2** What each node's state roots contain: tenants, event kinds and counts, and planner working files.
 - **F-3** Whether hotelbyte's S3-compatible store supports conditional writes, and whether Litestream can copy a dynamic set of tenant files into epoch-specific paths on it.
-- **F-4** Whether hotel-be's MySQL can host a lease table, and who owns its schema.
+- **F-4** Whether hotel-be's MySQL can host a lease table, and who owns its schema. Still open. The Q3 adapter raised one concrete sub-question: its trigger DDL is refused for a role without `SUPER` while binary logging is on and `log_bin_trust_function_creators` is off (`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`), so the answer also decides who may create the invariants, not only the table.
 
 ### 8.3 Risks
 
