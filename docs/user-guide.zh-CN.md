@@ -36,6 +36,8 @@ node scripts/build-dist.mjs                      # 构建源码 runtime
 
 web 形态说明：对话由 dsh 宿主 LLM 驱动，受 GoTry persona 契约（`cordis.gotry-patch.yml`）与 `gotry_*` 工具约束。`ts/src/loop.ts` 的 `runTurn`/`interviewNext` 确定性访谈链是脚本／测试内核（`replay`、`persona-sim` 等），不在 web 请求路径上——因此访谈几轮、何时给出方案取决于模型是否遵守 persona 契约，而非固定轮数。
 
+新会话的空对话页会在输入框上方给出 4 条示例提问（随界面语言显示中文或英文）。点一下只是把这句话填进输入框，你可以改完再发送——不会自动提交，也不会因此调用模型。
+
 ### 试一试：不可行的憧憬被接住
 
 ```

@@ -146,6 +146,7 @@ npm ci && npm --prefix ts ci && node scripts/build-dist.mjs
 LLM key 由 dsh 宿主 UI 配（OpenAI 兼容端点同），gotry 不问也不回显。任何 npm 兼容 registry 皆可；镜像 `latest` 滞后时钉精确版本。仓内请走源码入口 `./gotry web`（裸名 npx 在仓内会失败）。符合条件的启动可能提供一次可选能力检查；CI / 非 TTY 不询问、不安装。onboarding 细节与运维脚本：[`docs/tools.md`](docs/tools.zh-CN.md)。源码检出与 npm 包同一组钉死的 DSH `0.3.0-rc.4` closure。全栈验证：`./scripts/run-all-tests.sh`。
 
 - **LLM key**：首次打开 web 且无可用模型提供商时，会弹「添加一个 API Key 开始使用」。
+- **空会话示例**：新会话首屏在输入框上方给出 4 条示例提问（随界面语言显示中文或英文）；点一下只把这句话填进输入框，可改完再发，不会自动提交或发起模型请求。
 - **第三方 / OpenAI 兼容端点**：设置 →「模型」→「添加模型提供商」→「自定义模型 API」。
 - **或用环境变量**：`cp .env.example .env`，填 `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`。
 - **没 key？** 先看离线 demo：`npx @danceiny/gotry demo`（源码检出：`./gotry demo`；备选 `cd ts && npx tsx scripts/gotry-try-demo.ts`）。它会把一份示例行程 deck 渲染到临时目录——免 LLM key、免 dsh、免网络。
