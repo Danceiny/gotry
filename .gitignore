@@ -11,6 +11,7 @@ async_result.json
 .codex/
 
 .env
+.worktree.env
 .zcode/
 ts/dsh-runtime/gotry-state/
 ts/dsh-runtime/node_modules/
