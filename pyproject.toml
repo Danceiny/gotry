@@ -9,9 +9,9 @@ name = "gotry"
 version = "0.0.0"
 description = "GoTry Python 侧:可行性 oracle(unified/engine/journey)与 TS↔Python CLI 桥"
 requires-python = ">=3.9"
-# z3-solver 锁 PyPI 最新;npm 侧(5.2.x)与 PyPI(5.1.x)版本号不同轨,
-# 若 diff-test 出现分歧,先比对双侧 Z3 内核版本再怀疑代码
-dependencies = ["z3-solver==5.1.0.0"]
+# z3-solver 锁 PyPI 最新:PyPI 5.5.0.0 / npm 5.5.0(两轨版本号写法不同)。
+# Python oracle 已随 v0.0.1-rc.2 下线(diff-test 为纯 TS 双路径幂等),本 pin 只服务 legacy py/ 包。
+dependencies = ["z3-solver==5.5.0.0"]
 
 [tool.setuptools]
 package-dir = { "" = "py" }
