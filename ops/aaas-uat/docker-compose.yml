@@ -1,0 +1,95 @@
+# The topology of the UAT drill: one MySQL, three replicas, one shared durable volume, one shared log volume.
+#
+# Brought up and torn down by `ts/scripts/aaas-uat-drill.ts` through `DockerHostDriver`, with a fresh project name,
+# fresh volumes and therefore a fresh database on every run. Containers of one host stand in for the nodes: the
+# network between them, the MySQL they share and the volume they share are real, the hosts are not.
+#
+# A replica's id is its container name, so a lease record says where the tenant runs.
+name: ${RUN_ID}
+
+x-replica: &replica
+  image: ${REPLICA_IMAGE}
+  init: true
+  depends_on:
+    mysql:
+      condition: service_healthy
+  environment: &replica-env
+    AAAS_UAT_ORG: ${AAAS_UAT_ORG}
+    AAAS_UAT_TENANT_A: ${AAAS_UAT_TENANT_A}
+    AAAS_UAT_TENANT_B: ${AAAS_UAT_TENANT_B}
+    AAAS_UAT_STATE_ROOT: /state
+    AAAS_UAT_LOG_DIR: /srv/logs
+    AAAS_UAT_DURABLE_KIND: ${AAAS_UAT_DURABLE_KIND}
+    AAAS_UAT_DURABLE_ROOT: /durable
+    AAAS_UAT_MYSQL_HOST: mysql
+    AAAS_UAT_MYSQL_PORT: "3306"
+    AAAS_UAT_MYSQL_USER: ${MYSQL_APP_USER}
+    AAAS_UAT_MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD}
+    AAAS_UAT_MYSQL_DATABASE: ${MYSQL_DATABASE}
+    AAAS_UAT_TTL_MS: ${AAAS_UAT_TTL_MS}
+    AAAS_UAT_MARGIN_MS: ${AAAS_UAT_MARGIN_MS}
+    AAAS_UAT_SNAPSHOT_EVERY_MS: ${AAAS_UAT_SNAPSHOT_EVERY_MS}
+    AAAS_UAT_RETRY_AFTER_HELD_MS: ${AAAS_UAT_RETRY_AFTER_HELD_MS}
+    AAAS_UAT_WRITE_PAUSE_MS: ${AAAS_UAT_WRITE_PAUSE_MS}
+  volumes:
+    # The sources of the working tree, mounted read-only. The image carries the Linux install of the three packages
+    # these files import; the host's own node_modules is not mounted.
+    - ${TS_DIR}/src:/app/ts/src:ro
+    - ${TS_DIR}/scripts:/app/ts/scripts:ro
+    - ${TS_DIR}/package.json:/app/ts/package.json:ro
+    - durable:/srv/shared
+    - logs:/srv/logs
+  networks: [uat]
+  # /durable is this node's mount point of the shared durable store: a link the drill can point somewhere else to make
+  # the store unreachable from this node alone. The link's target is created first — a store whose root is a dangling
+  # link fails every write it makes. exec keeps node the process that receives SIGTERM.
+  command:
+    - sh
+    - -c
+    - mkdir -p /srv/shared/live /state && ln -sfn /srv/shared/live /durable && exec node --import tsx /app/ts/scripts/aaas-uat-replica.ts
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: ${RUN_ID}-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+    volumes:
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    networks: [uat]
+
+  r1:
+    <<: *replica
+    container_name: ${RUN_ID}-r1
+    environment:
+      <<: *replica-env
+      AAAS_UAT_REPLICA_ID: ${RUN_ID}-r1
+
+  r2:
+    <<: *replica
+    container_name: ${RUN_ID}-r2
+    environment:
+      <<: *replica-env
+      AAAS_UAT_REPLICA_ID: ${RUN_ID}-r2
+
+  r3:
+    <<: *replica
+    container_name: ${RUN_ID}-r3
+    environment:
+      <<: *replica-env
+      AAAS_UAT_REPLICA_ID: ${RUN_ID}-r3
+
+volumes:
+  mysql:
+  durable:
+  logs:
+
+networks:
+  uat:
