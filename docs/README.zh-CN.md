@@ -210,6 +210,7 @@
 | [ops/security.md](ops/security.zh-CN.md) | 安全策略与漏洞披露：上报通道、triage 纪律、append-only 安全事件台账 |
 | [ops/ledger-tenant-repair.md](ops/ledger-tenant-repair.zh-CN.md) | #254 账本 tenant 修复 owner-gate 清单（dry-run → 授权 → apply → 私有回执） |
 | [ops/aaas-capacity-baseline.md](ops/aaas-capacity-baseline.zh-CN.md) | AaaS 容量基线（实测，living）：每个打开的租户、每次接管、每个已启动 planner 的开销，以及哪些数字仍需真实节点探测 |
+| [ops/aaas-uat-drill.md](ops/aaas-uat-drill.zh-CN.md) | AaaS UAT 演练（living）：容器拓扑、五类故障及其具名断言、怎么跑，以及为什么本机这一场不是 ADR-27 的接受证据 |
 
 ### assets/ 与 superpowers/
 

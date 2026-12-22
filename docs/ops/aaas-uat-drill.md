@@ -1,0 +1,100 @@
+[English](aaas-uat-drill.md) | [简体中文](aaas-uat-drill.zh-CN.md)
+
+# AaaS UAT drill — multi-replica topology, real MySQL, shared durable store, five faults
+
+> Role: the drill that exercises the per-tenant state layer under the five faults ADR-27 names, in a container topology with a real network, a real MySQL and a real shared durable store — and the statement of what such a run is not.
+> Status: living
+> Upstream: [AaaS RFC](../rfc/aaas-rfc.md) §4.2–§4.4 and §7; ADR-27 ([ADR expansions](../adr-expansions.md) §8.27).
+> Downstream: the A3 acceptance run on real nodes, which the deployment side still owes; the S3 durable store binding on `feat/aaas-s3-durable-store`; `makeDurableStore()` in `ts/scripts/aaas-uat-durable-store.ts`.
+> Evidence boundary: one host, containers standing in for nodes. The network between them, the MySQL they share and the volume they share are real; the hosts are not. A run here is not the ADR-27 acceptance evidence.
+> Last updated: 2026-12-23
+
+## TL;DR
+
+- `cd ts && npx tsx scripts/aaas-uat-drill.ts` brings up one MySQL and three replicas as containers, injects the five faults (kill the owner, cut a replica off the network, stop the lease store, make the durable store unreachable, restart every replica), has a fresh replica hold every tenant against the replicas' own logs and against the durable lineage, tears the topology down and prints one JSON verdict. The exit code is the verdict.
+- Every output of the tool carries the boundary sentence above, including the replicas' own log files and the verdict.
+- The verdicts are the ones run-all §92 uses: `ts/scripts/tenant-drill-verdicts.ts` holds I1–I6, and §92 now calls it, so "epoch consecutive", "one writer per epoch", "no write after the next grant", "the lineage is what the durable copies describe", "a graceful handoff loses nothing, a crash loses a tail" and "two tenants never see each other" mean the same thing in both.
+- "Object store down" is, today, the shared volume becoming unreachable from every replica. The durable store of this run is `DirDurableStore`; `makeDurableStore()` is the one place that picks the implementation, and it switches to the S3 binding when `feat/aaas-s3-durable-store` lands.
+- It is **not** registered in `scripts/run-all-tests.sh`: it needs Docker and takes minutes.
+- A run on real nodes still needs three things this drill cannot supply: a host driver for real nodes, fact F-3 (what hotelbyte's S3-compatible store can do), and the BFF assertion-issuing fact of A3.1.
+
+## 1. What runs
+
+| Piece | What it is | Where |
+|---|---|---|
+| Lease store | MySQL 8.4 in a container. The application role reads and writes the lease rows; the privileged role creates the role, the tables and the invariant triggers (AaaS RFC fact F-4). | `ops/aaas-uat/docker-compose.yml` |
+| Replicas | Three containers of `node:24.20.0-bookworm` with a Linux install of `better-sqlite3`, `mysql2` and `tsx` — the host's `node_modules` is never mounted, because `better-sqlite3` is a native module. A replica's id is its container name, so a lease record says where the tenant runs. | `ts/scripts/aaas-uat-replica.ts` |
+| Durable store | `DirDurableStore` on a volume all three replicas mount, chosen through `makeDurableStore()`. | `ts/scripts/aaas-uat-durable-store.ts` |
+| Logs | One structured log file per replica in a shared volume, in the shape `ts/scripts/tenant-state-drill-worker.ts` writes: `start`, `open`, `open-failed`, `ack`, `refused`, `snap-start`, `snap`, `snap-failed`, `event`, `draining`, `closed`. | `ts/scripts/aaas-uat-replica.ts` |
+| Orchestrator | Brings the topology up, injects the faults, verifies, tears down, prints the verdict. Every node operation goes through `HostDriver`. | `ts/scripts/aaas-uat-drill.ts` |
+| Host driver | `DockerHostDriver`: start, stop, kill, restart, disconnect, reconnect, make the store unreachable, read a log. | `ts/scripts/aaas-uat-host-driver.ts` |
+| Verifier | Runs inside the drill network, takes every tenant over and holds the restored ledger against the logs and the durable lineage; prints the named assertion of every fault. | `ts/scripts/aaas-uat-verifier.ts` |
+
+A replica keeps trying to own both tenants, writes one numbered event at a time with an idempotent key, and publishes a snapshot every `AAAS_UAT_SNAPSHOT_EVERY_MS`. On SIGTERM it hands every tenant off through the router's own graceful close (drain, final image, lease released) and then lets the process end; it never calls `process.exit`.
+
+## 2. How to run it
+
+```sh
+cd ts && npx tsx scripts/aaas-uat-drill.ts
+```
+
+It needs Docker and a local `node:24.20.0-bookworm` and `mysql:8.4`; it pulls nothing. The first run builds the replica image (`aaas-uat-replica:local`), which takes a few minutes, and later runs reuse it. That image is the only thing a run leaves on this host; `docker image rm aaas-uat-replica:local` removes it.
+
+- Every run gets a fresh project name, fresh containers, fresh volumes and therefore a fresh database.
+- `--rebuild-image` rebuilds the image; `--keep-on-failure` leaves the topology standing so it can be inspected.
+- The tunables are environment variables: `AAAS_UAT_TTL_MS` (5000), `AAAS_UAT_MARGIN_MS` (2000), `AAAS_UAT_SNAPSHOT_EVERY_MS` (500), `AAAS_UAT_MAX_LOST_TAIL` (800), `AAAS_UAT_MIN_GRANTS` (2).
+- The last line of stdout is one JSON object: the verdict, the phase markers, the named assertions and what was left behind. The exit code is 0 only when every assertion passed and nothing was left behind.
+
+## 3. The five faults
+
+Each fault is really injected, and each has named assertions the verifier prints with their evidence.
+
+| Fault | How it is injected | What it proves |
+|---|---|---|
+| Kill the owner | `docker kill` on the replica that holds tenant a | Another replica takes the tenant over, the epoch moves on, the dead epoch lost only the tail after its last snapshot, and every epoch still has exactly one writer. |
+| Partition | `docker network disconnect` on the replica that holds tenant b, and its durable mount point is pointed at itself, so it reaches neither MySQL, nor the volume, nor the other replicas | The cut-off replica is refused by its own local gate with typed errors, acknowledges nothing under the epoch it lost, pollutes no lineage, and after it is connected again it writes nothing under a stale epoch. |
+| Lease store down | MySQL is stopped for ten seconds | Writes are refused with typed codes, no two owners exist at any time, and the replicas serve again once the store answers. |
+| Object store down | The durable mount point of every replica is pointed at itself (the shared volume becomes unreachable) | Publishing fails with a typed code, the replicas keep serving inside their leases, publishing resumes afterwards, and not one acknowledged write is missing from the lineage. |
+| Recovery | Every replica is restarted | The replicas serve again, and a fresh replica's ledger is exactly the lineage the durable copies describe. |
+
+The last phase stops every replica gracefully and checks that each one handed its tenants off.
+
+## 4. The verdicts
+
+`ts/scripts/tenant-drill-verdicts.ts` holds the six invariants of run-all §92, and both drills call it:
+
+- **I1** the epochs of a tenant are consecutive: no epoch was granted twice or skipped;
+- **I2** each epoch has at most one writer;
+- **I3** no write is acknowledged after the next owner took the lease;
+- **I4** the restored ledger is exactly the lineage the durable copies describe: every pinned snapshot holds exactly the writes acknowledged before it began;
+- **I5** a graceful handoff loses nothing, a crash loses only the tail after the last snapshot;
+- **I6** the two tenants never see each other's writes.
+
+§92 was changed to call the shared module instead of carrying its own copy; its behaviour and its five-mutation list are unchanged, and `scripts/mutation-check.ts scripts/tenant-state-drill-mutations.json` still kills all five.
+
+## 5. The evidence boundary
+
+This drill runs on one host. Its containers are nodes in the sense that they have their own process, their own state root, their own network identity and their own failures — and they are not machines with their own failure domains, their own network latency and their own clocks.
+
+So a green run here says: the state layer behaves under these five faults when the nodes are containers on one host, over a real network, against a real MySQL and a real shared volume. It does not say that the same holds on several hosts, and it is not the ADR-27 acceptance evidence. The tool says so in every output it produces, in the replicas' own log files and in the verdict.
+
+## 6. What a run on real nodes still needs
+
+1. **A host driver for real nodes.** `HostDriver` is the seam: start, stop, kill, restart, disconnect, reconnect, make the store unreachable, read a log. `DockerHostDriver` is the implementation that runs. A driver that reaches real hosts over ssh (or an orchestrator's own API) is deliberately not written here: the phases above name no container, no volume and no `docker`, so the same drill can run against it once it exists.
+2. **A real object store, and fact F-3.** The durable store of this run is a directory on a shared volume. The object store of the deployment is hotelbyte's S3-compatible storage, and fact F-3 (whether it supports conditional writes, and whether a dynamic set of tenant files can be copied into epoch-specific paths on it) is not established. Until it is, the "object store down" fault is an unreachable shared volume, not an outage of an object store.
+3. **The BFF assertion-issuing fact.** A3.1's production authenticator is a short-lived signed assertion bound to the request digest, issued per organization at the BFF, and which format the BFF can issue is still an open question in [aaas-security-design](../design/aaas-security-design.md) §6. The drill does not exercise the authenticator at all.
+
+## 7. Why it is not in run-all
+
+`scripts/run-all-tests.sh` has to stay runnable without Docker, and it measures in seconds, not minutes. The drill is therefore a separate command with its own exit code, and the CI or the operator runs it when the deployment surface is under test. The suites it shares with run-all (§92, the tenant-state suites, the MySQL conformance suite) are still in run-all.
+
+## 8. Files
+
+- `ts/scripts/aaas-uat-drill.ts` — the orchestrator.
+- `ts/scripts/aaas-uat-replica.ts` — one replica.
+- `ts/scripts/aaas-uat-verifier.ts` — the in-network helper: applies the schema as the privileged role, reads the lease table, verifies.
+- `ts/scripts/aaas-uat-host-driver.ts` — `HostDriver` and `DockerHostDriver`.
+- `ts/scripts/aaas-uat-durable-store.ts` — `makeDurableStore()`.
+- `ts/scripts/aaas-uat-boundary.ts` — the evidence boundary sentence every output carries.
+- `ts/scripts/tenant-drill-verdicts.ts` — I1–I6, shared with §92.
+- `ops/aaas-uat/docker-compose.yml`, `ops/aaas-uat/Dockerfile`, `ops/aaas-uat/replica-deps/` — the topology.
