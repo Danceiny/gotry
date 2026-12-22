@@ -16,7 +16,7 @@
 - **持久性。** 明确声明 RPO，而不是暗示「不丢」。写路径封存期间，可接受异步的异地流式复制（RPO 为秒级）。在 AaaS 上启封 M5 之前，WriteGate outbox 必须先做到 RPO = 0。
 - **拓扑。** 在 BFF 之后部署专用的内网 gotry 层：N 个副本，按租户亲和路由。由一条新的边界 ADR 为该层取代 C2。浏览器可达面保持为零（C16）。
 - **ADR 复审。** ADR-14、ADR-15、ADR-17 与 ADR-23 成立，并补上 §5 的增量。ADR-16 保持冻结，其后置的同步与 claim 事项就此激活。
-- **决策。** §8.1 的 Q1–Q7 已于 2026-10-28 按建议接受，A1 已开工。事实项 F-1–F-4 以只读方式并行查明。
+- **决策。** §8.1 的 Q1–Q7 已于 2026-10-28 按建议接受，A1 已开工。事实项 F-1–F-3 以只读方式并行查明；F-4 已于 2026-12-22 成为 owner 的已定决策。
 
 ## 1. 问题
 
@@ -250,7 +250,7 @@ C2 是 hotel-be 的部署约束，不是 ADR。A3 边界 ADR 为 gotry 层取代
 
 | 阶段 | 交付物 | 退出证据 | 叫停时 |
 |---|---|---|---|
-| A0 设计 | 本 RFC、ADR 复审、威胁模型、文档对账、事实项 F-1–F-4 | founder 接受本 RFC（回答 Q1–Q7） | D-15 记下已满足的触发条件；运行时无任何变化 |
+| A0 设计 | 本 RFC、ADR 复审、威胁模型、文档对账、事实项 F-1–F-3 与 F-4 决策 | founder 接受本 RFC（回答 Q1–Q7） | D-15 记下已满足的触发条件；运行时无任何变化 |
 | A1 状态层 | 内核之外的租户路由器与租约；按 epoch 分区的副本；恢复与校验；隔离 state root 上的离线并发与故障注入套件 | 套件全绿；#275 清单每一条都对应一个通过的测试或一条记录在案的决定 | 不部署；按节点的孤岛保持不变 |
 | A2 身份与配额 | 接缝派生的租户、组织密钥、配额与计量 | 对抗套件：跨租户读写全部被拒（run-all §93 配额与计量、§94 接缝与服务面、§95 桥组织维度）；执行隔离与容量（§96 算力、§97 凭证、§98 缓存分区、§99 executor 绑定、§100 容量探针） | 只做单组织部署 |
 | A3 部署 | N 副本内网层、边界 ADR、可观测性（Prometheus 导出器为 `metrics-sink.ts`，run-all §107） | UAT 多副本运行加故障演练：杀 owner、分区、租约存储宕机、对象存储宕机、恢复 | 回滚到按节点回环 |
@@ -274,18 +274,18 @@ C2 是 hotel-be 的部署约束，不是 ADR。A3 边界 ADR 为 gotry 层取代
 |---|---|---|
 | Q1 | 是否把「按租户 keyed 单写者」作为 ADR-15 重新表述后的边界？ | 是 |
 | Q2 | 账本 owner 是否为人，principal scope 作为属性？ | 是 |
-| Q3 | 用哪个租约存储？ | hotel-be MySQL，每租户一行；适配器 `MySqlLeaseStore`（`ts/src/tenant-state/mysql-lease-store.ts`）已写好，并在真实 MySQL 上通过 A1 租约一致性套件（`ts/scripts/mysql-lease-conformance-tests.ts`，真实半套由 `GOTRY_MYSQL_TEST_URL` 门控）；它仍然缺的部署事实是 F-4 |
+| Q3 | 用哪个租约存储？ | hotel-be MySQL，每租户一行；适配器 `MySqlLeaseStore`（`ts/src/tenant-state/mysql-lease-store.ts`）已写好，并在真实 MySQL 上通过 A1 租约一致性套件（`ts/scripts/mysql-lease-conformance-tests.ts`，真实半套由 `GOTRY_MYSQL_TEST_URL` 门控）；部署遵循已定 F-4：特权 DBA 或迁移角色负责 schema，应用角色只有 DML 权限 |
 | Q4 | 用哪种持久性模式？ | A3 之前用 D-a，在总纲修订后引入 Litestream；AaaS 上 M5 之前具备 D-b |
 | Q5 | 用哪种拓扑？ | 专用内网层，加一条新的边界 ADR |
 | Q6 | AaaS v1 的范围是什么？ | 先做 `gotry-backend` 服务面；托管的对话式 agent 之后单独决策 |
 | Q7 | 现有按节点的 `local` 账本怎么办？ | 只读归档；不迁移 |
 
-### 8.2 A1 设计冻结前要查明的事实（只读）
+### 8.2 A1 设计冻结前要查明的事实（只读）与 schema 归属决策
 
 - **F-1** hotel-be 如何在节点间路由同一任务的后续轮次。
 - **F-2** 每个节点的 state root 里有什么：租户、事件类型与数量，以及 planner 工作文件。
 - **F-3** hotelbyte 的 S3 兼容存储是否支持条件写，以及 Litestream 能否在其上把动态的租户文件集合复制到按 epoch 区分的路径。
-- **F-4** hotel-be 的 MySQL 能否承载租约表，以及其 schema 由谁负责。仍未决。Q3 适配器提出了一个具体子问题：binlog 开启且 `log_bin_trust_function_creators` 关闭时，它的触发器 DDL 会被没有 `SUPER` 的角色拒掉（`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`），因此答案不只是谁能建表，还包括谁能建这些不变量。
+- **F-4——2026-12-22 已定；来源：owner 决策。** 由 DBA 或迁移脚本以特权角色建立租约表与全部三个不变量触发器；应用角色只读写，权限最小，适配器运行行为零改动。特权迁移执行器可以调用幂等的 `ensureSchema()`。DBA 也可以运行 `cd ts && npx tsx scripts/print-mysql-lease-ddl.ts > gotry-mysql-lease.sql`，在不连接数据库的情况下取得完全同源的语句，审查该文件后再以特权角色执行。应用的最小授权是 `GRANT SELECT, INSERT, UPDATE ON <database>.leases TO '<application-user>'@'<host>';` 与 `GRANT SELECT, INSERT ON <database>.lease_log TO '<application-user>'@'<host>';`（库级 `GRANT SELECT, INSERT, UPDATE ON <database>.*` 同样足够）。应用不获得 `DELETE`、`CREATE`、`TRIGGER` 或 `SUPER`，服务端也不需要 `log_bin_trust_function_creators=1`。原先的触发器 DDL 失败（`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`）因此是预期的负向证据，而不是放宽 binlog 安全设置的理由。双角色套件用 `GOTRY_MYSQL_TEST_SCHEMA_URL` 的特权连接执行 `ensureSchema()`，用 `GOTRY_MYSQL_TEST_URL` 的只含 DML 权限的应用连接执行租约操作。2026-12-22，套件分别在临时 MySQL 8.0.46 与 8.4.13 上连跑两次通过，条件均为 `log_bin=1`、`log_bin_trust_function_creators=0`；每次还证明应用角色不能建触发器，且特权角色仍不能删除租约行。
 
 ### 8.3 风险
 
