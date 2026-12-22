@@ -23,9 +23,14 @@ assert.ok(source.includes("gotry_artifacts_read"))
 assert.ok(!source.includes('@deepseek-ai/dsh-client-ui-tool/lib/'))
 
 const registrations: Array<{ id: string; factory: (require: (name: string) => unknown) => Record<string, unknown> }> = []
+const networkCalls: unknown[][] = []
 const context = vm.createContext({
   window: { __ModuleLoader__: { load: (registration: any) => registrations.push(registration) } },
   console,
+  fetch: (...args: unknown[]) => {
+    networkCalls.push(args)
+    return Promise.reject(new Error('the client half must not open requests on its own'))
+  },
 })
 new vm.Script(source, { filename: 'client/client.js' }).runInContext(context)
 assert.equal(registrations.length, 1)
@@ -44,19 +49,29 @@ const clientExports = registrations[0].factory(name => {
 })
 assert.deepEqual(Object.keys(clientExports), ['apply', 'inject'])
 
-const slotRegistrations: Array<{ key?: string; view: unknown }> = []
+const slotRegistrations: Array<{ name?: string; key?: string; id?: string; locale?: string; view: unknown }> = []
+const dictionaries = new Map<string, Record<string, Record<string, string>>>()
+let activeLanguage = 'en'
 const registrationContext = {
   inject(deps: string[], callback: (scope: any) => void) { if (deps.every(name => name in registrationContext)) callback(registrationContext) },
+  effect(callback: () => unknown) { return callback() },
+  locale: {
+    register(namespace: string, dicts: Record<string, Record<string, string>>) {
+      dictionaries.set(namespace, dicts)
+      return () => {}
+    },
+    bind(namespace: string) { return (key: string) => dictionaries.get(namespace)?.[activeLanguage]?.[key] ?? key },
+  },
   slots: {
     inject(_slot: string, callback: () => unknown) { callback() },
-    register(definition: { key?: string }, view: unknown) {
-      slotRegistrations.push({ key: definition.key, view })
+    register(definition: { name?: string; key?: string; id?: string; locale?: string }, view: unknown) {
+      slotRegistrations.push({ name: definition.name, key: definition.key, id: definition.id, locale: definition.locale, view })
       return () => {}
     },
   },
 }
 ;(clientExports.apply as (ctx: typeof registrationContext) => void)(registrationContext)
-assert.deepEqual(slotRegistrations.map(item => item.key), ['gotry_artifacts_list', 'gotry_artifacts_read'])
+assert.deepEqual(slotRegistrations.filter(item => item.key !== undefined).map(item => item.key), ['gotry_artifacts_list', 'gotry_artifacts_read'])
 assert.equal(slotRegistrations[0].view, slotRegistrations[1].view)
 
 const view = slotRegistrations[0].view as (props: Record<string, unknown>) => any
@@ -205,4 +220,60 @@ const mdSourceTree = view({
 assert.equal(mdSourceTree.props['data-gotry-artifact-source'], undefined, 'markdown 读卡不得被标注为 HTML 源码')
 assert.ok(textsOf(mdSourceTree).includes('产物预览'), 'markdown 读卡标题保持原样')
 
-console.log('ARTIFACT CLIENT CONTRACT: package export + web manifest + lazy loader + 2 keyed views + malformed fallback + HTML source-as-text + explicit HTML preview action OK')
+// ─── 空会话示例 prompt(M3 UX,Refs #22)────────────────────────────────────────
+// 首屏给 3–4 条示例 prompt(中英双语)。点击只把 prompt 写进 composer 草稿:
+// 写面是宿主给的 `inputActions.setDraft`,不提交、不发请求。
+const webDictionary = dictionaries.get('gotry.web')
+assert.ok(webDictionary?.en && webDictionary?.zh, '客户端半边必须注册中英双语词典')
+assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'),
+  '发布形态的 client 图必须先装载 conversation UI,再登记示例 prompt 槽位')
+const promptRegistration = slotRegistrations.find(item => item.name === 'conversation.input.dock' && item.id === 'gotry.example-prompts')
+assert.ok(promptRegistration, '示例 prompt 必须占用 hero 区输入卡上方的全宽列表槽')
+assert.equal(promptRegistration.locale, 'gotry.web', '示例 prompt 读取客户端半边自己的词典')
+const promptView = promptRegistration.view as (props: Record<string, unknown>) => any
+const exampleKeys = ['examplePhuket', 'exampleHangzhou', 'exampleKyoto', 'exampleBudget'] as const
+
+for (const language of ['en', 'zh'] as const) {
+  const dictionary: Record<string, string> = webDictionary![language]
+  for (const key of exampleKeys) {
+    const text = dictionary[key]
+    assert.equal(typeof text, 'string', `${language}.${key} 必须存在`)
+    assert.ok(text.length > 8, `${language}.${key} 必须是一句请求,不是一个标签`)
+    assert.ok(!/\b20\d\d\b|\d{1,2}\s*\/\s*\d{1,2}|今天|明天|本周|最新价格|实时/i.test(text),
+      `${language}.${key} 不得写死会过期的日期,也不得承诺实时数据:${text}`)
+    assert.ok(!/(tool|slot|llm|agent|dsh|工具|产物|接口|插件)/i.test(text),
+      `${language}.${key} 不得使用内部术语:${text}`)
+  }
+  const drafts: string[] = []
+  let submits = 0
+  const tree = promptView({
+    t: (key: string) => dictionary[key] ?? key,
+    session: { blank: true },
+    input: { phase: 'plain', draft: '' },
+    inputActions: { setDraft: (text: string) => { drafts.push(text) }, submit: () => { submits += 1 } },
+  })
+  const buttons = collect(tree).filter(node => node.props['data-gotry-example-prompt'] !== undefined)
+  assert.equal(buttons.length, 4, `${language}:首屏应给出 4 条示例 prompt`)
+  assert.deepEqual(buttons.map(node => node.props['data-gotry-example-prompt']), [...exampleKeys])
+  assert.deepEqual(buttons.map(node => textsOf(node)[0]), exampleKeys.map(key => dictionary[key]),
+    `${language}:每条入口显示的必须是它自己的 prompt 全文`)
+  for (const button of buttons) (button.props.onClick as () => void)()
+  assert.deepEqual(drafts, exampleKeys.map(key => dictionary[key]), `${language}:点击只把 prompt 填进草稿`)
+  assert.equal(submits, 0, `${language}:示例 prompt 绝不自行提交`)
+}
+assert.deepEqual(networkCalls, [], '示例 prompt 不得发起任何网络调用')
+assert.equal(promptView({ t: (key: string) => key, session: { blank: false }, input: { phase: 'plain', draft: '' }, inputActions: { setDraft: () => {}, submit: () => {} } }), null,
+  '对话已经开始后不再显示示例 prompt')
+assert.equal(promptView({ t: (key: string) => key, session: { blank: true }, input: { phase: 'sending', draft: '' }, inputActions: { setDraft: () => {}, submit: () => {} } }), null,
+  '发送过程中不再显示示例 prompt')
+const promptTree = promptView({
+  t: (key: string) => webDictionary!.zh[key] ?? key,
+  session: { blank: true }, input: { phase: 'plain', draft: '' },
+  inputActions: { setDraft: () => {}, submit: () => {} },
+})
+const forbiddenBefore = forbiddenProps.length
+walkTree(promptTree)
+assert.equal(forbiddenProps.length, forbiddenBefore, '示例 prompt 不得注入原始 HTML')
+assert.ok(!collect(promptTree).some(node => node.type === 'iframe'), '示例 prompt 不得内嵌浏览上下文')
+
+console.log('ARTIFACT CLIENT CONTRACT: package export + web manifest + lazy loader + 2 keyed views + malformed fallback + HTML source-as-text + explicit HTML preview action + blank-session example prompts (bilingual, draft-only, no network) OK')

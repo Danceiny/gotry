@@ -144,6 +144,7 @@ Node ≥ 22.15. CI runs the full regression on Node 22 and 24 and the focused di
 LLM keys live in the dsh host UI (OpenAI-compatible endpoints included) — gotry never asks for or echoes them. Any npm-compatible registry works; pin an exact version if a mirror's `latest` lags. Inside this repo use the source entry `./gotry web` (bare-name npx fails there). Eligible launches may offer a one-time capability check; CI / non-TTY never prompts, never installs. Onboarding details + operator scripts: [`docs/tools.md`](docs/tools.md). The source checkout uses the same pinned DSH `0.3.0-rc.4` closure as the npm package. Full-stack verify: `./scripts/run-all-tests.sh`.
 
 - **LLM key**: the first web open with no usable model provider shows "Add an API key to get started".
+- **Blank-session examples**: a new conversation shows four example prompts above the composer in the UI language; clicking one only fills that text into the input box so you can edit before sending — it never submits or calls the model on its own.
 - **Third-party / OpenAI-compatible endpoints**: Settings → Models → "Add model provider" → "Custom model API".
 - **Or via environment**: `cp .env.example .env` and fill `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`.
 - **No key yet?** Try the offline demo first: `npx @danceiny/gotry demo` (source checkout: `./gotry demo`; fallback `cd ts && npx tsx scripts/gotry-try-demo.ts`). It renders a sample itinerary deck to a temp folder — no LLM key, no dsh, no network.
