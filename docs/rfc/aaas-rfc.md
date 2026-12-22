@@ -16,7 +16,7 @@
 - **Durability.** Declare the RPO instead of implying "no loss". Asynchronous off-node streaming (an RPO of seconds) is admissible while writes stay sealed. RPO = 0 becomes a precondition for the WriteGate outbox before M5 can unseal on AaaS.
 - **Topology.** A dedicated intranet gotry tier with N replicas and tenant-affine routing sits behind the BFF. A new boundary ADR replaces C2 for that tier. The browser-reachable surface stays zero (C16).
 - **ADR re-review.** ADR-14, ADR-15, ADR-17 and ADR-23 hold with the additions in §5. ADR-16 stays frozen, and its deferred sync and claim items activate.
-- **Decisions.** Q1–Q7 in §8.1 were accepted as recommended on 2026-10-28, and A1 has started. Facts F-1–F-4 are established read-only in parallel.
+- **Decisions.** Q1–Q7 in §8.1 were accepted as recommended on 2026-10-28, and A1 has started. Facts F-1–F-3 are established read-only in parallel; F-4 became an owner decision on 2026-12-22.
 
 ## 1. Problem
 
@@ -250,7 +250,7 @@ The draft lives in [AaaS security design](../design/aaas-security-design.md). Th
 
 | Phase | Deliverable | Exit evidence | If stopped |
 |---|---|---|---|
-| A0 design | This RFC, the ADR re-review, the threat model, document reconciliation, facts F-1–F-4 | The founder accepts the RFC (Q1–Q7 answered) | D-15 records the met trigger; nothing changes at runtime |
+| A0 design | This RFC, the ADR re-review, the threat model, document reconciliation, facts F-1–F-3 and the F-4 decision | The founder accepts the RFC (Q1–Q7 answered) | D-15 records the met trigger; nothing changes at runtime |
 | A1 state layer | Tenant router and leases outside the kernel; epoch-scoped copies; restore and verification; offline concurrency and fault-injection suites on isolated state roots | Suites green; every #275 checklist bullet mapped to a passing test or a recorded decision | Not deployed; per-node islands unchanged |
 | A2 identity and quotas | Seam-derived tenants, organization keys, quotas and metering | Adversarial suite: every cross-tenant read and write rejected (run-all §93 quotas and metering, §94 seam and surface, §95 bridge organization); execution isolation and capacity (§96 compute, §97 credentials, §98 cache partition, §99 executor binding, §100 capacity probe) | Single-organization deployment only |
 | A3 deployment | Intranet tier with N replicas, the boundary ADR, observability (the Prometheus exporter is `metrics-sink.ts`, run-all §107) | UAT multi-replica run plus failure drills: owner kill, partition, lease store down, object store down, restore | Roll back to per-node loopback |
@@ -274,18 +274,18 @@ Simulated drills, fixtures and offline suites never count as A3 or A4 evidence.
 |---|---|---|
 | Q1 | Adopt keyed single writer per tenant as ADR-15's restated boundary? | Yes |
 | Q2 | Make the ledger owner the person, with the principal scope as an attribute? | Yes |
-| Q3 | Which lease store? | hotel-be MySQL, one row per tenant; the adapter `MySqlLeaseStore` (`ts/src/tenant-state/mysql-lease-store.ts`) is written and passes the A1 lease conformance suite over a real MySQL (`ts/scripts/mysql-lease-conformance-tests.ts`, live half gated by `GOTRY_MYSQL_TEST_URL`); what it still needs from a deployment is fact F-4 |
+| Q3 | Which lease store? | hotel-be MySQL, one row per tenant; the adapter `MySqlLeaseStore` (`ts/src/tenant-state/mysql-lease-store.ts`) is written and passes the A1 lease conformance suite over a real MySQL (`ts/scripts/mysql-lease-conformance-tests.ts`, live half gated by `GOTRY_MYSQL_TEST_URL`); deployment follows decided F-4: a privileged DBA or migration role owns the schema and the application role has only DML |
 | Q4 | Which durability mode? | D-a through A3, importing Litestream after the master-outline revision; D-b before M5 on AaaS |
 | Q5 | Which topology? | A dedicated intranet tier with a new boundary ADR |
 | Q6 | What is AaaS v1's scope? | The `gotry-backend` surfaces first; the hosted conversational agent later, by its own decision |
 | Q7 | What happens to the existing per-node `local` ledgers? | Archive read-only; no migration |
 
-### 8.2 Facts to establish before the A1 design freeze (read-only)
+### 8.2 Facts to establish before the A1 design freeze (read-only), and the schema-ownership decision
 
 - **F-1** How hotel-be routes successive turns of one task across nodes.
 - **F-2** What each node's state roots contain: tenants, event kinds and counts, and planner working files.
 - **F-3** Whether hotelbyte's S3-compatible store supports conditional writes, and whether Litestream can copy a dynamic set of tenant files into epoch-specific paths on it.
-- **F-4** Whether hotel-be's MySQL can host a lease table, and who owns its schema. Still open. The Q3 adapter raised one concrete sub-question: its trigger DDL is refused for a role without `SUPER` while binary logging is on and `log_bin_trust_function_creators` is off (`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`), so the answer also decides who may create the invariants, not only the table.
+- **F-4 — decided 2026-12-22; source: owner decision.** The DBA or a migration script creates the lease tables and all three invariant triggers with a privileged role; the application role only reads and writes, with minimum privileges and no adapter runtime change. A privileged migration runner may call the idempotent `ensureSchema()`. Alternatively, the DBA obtains exactly the same statements without a database connection by running `cd ts && npx tsx scripts/print-mysql-lease-ddl.ts > gotry-mysql-lease.sql`, reviews that file, and applies it with the privileged role. The minimum application grants are `GRANT SELECT, INSERT, UPDATE ON <database>.leases TO '<application-user>'@'<host>';` and `GRANT SELECT, INSERT ON <database>.lease_log TO '<application-user>'@'<host>';` (a schema-wide `GRANT SELECT, INSERT, UPDATE ON <database>.*` is also sufficient). The application receives no `DELETE`, `CREATE`, `TRIGGER` or `SUPER`, and the server does not need `log_bin_trust_function_creators=1`. The original trigger-DDL failure (`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`) is therefore the expected negative evidence, not a reason to relax binlog safety. The two-role suite uses `GOTRY_MYSQL_TEST_SCHEMA_URL` for privileged `ensureSchema()` and `GOTRY_MYSQL_TEST_URL` for the DML-only application. On 2026-12-22 it passed twice against each of temporary MySQL 8.0.46 and 8.4.13 with `log_bin=1` and `log_bin_trust_function_creators=0`; each run also proved that the application cannot create a trigger and that the privileged role still cannot delete a lease row.
 
 ### 8.3 Risks
 
