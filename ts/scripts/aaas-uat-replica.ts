@@ -33,7 +33,7 @@ import { createPool } from 'mysql2/promise'
 import { LeaseHeldError } from '../src/tenant-state/errors.ts'
 import { MySqlLeaseStore } from '../src/tenant-state/mysql-lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
-import { AAAS_UAT_EVIDENCE_BOUNDARY } from './aaas-uat-boundary.ts'
+import { AAAS_UAT_EVIDENCE_BOUNDARY, storageFaultNote } from './aaas-uat-boundary.ts'
 import { durableStoreConfigFromEnv, makeDurableStore } from './aaas-uat-durable-store.ts'
 
 const env = process.env
@@ -97,11 +97,13 @@ const pool = createPool({
   allowPublicKeyRetrieval: true,
 })
 
+const durableConfig = durableStoreConfigFromEnv(env)
+
 const router = new TenantRouter({
   stateRoot,
   replicaId,
   leases: new MySqlLeaseStore({ pool }),
-  durable: makeDurableStore(durableStoreConfigFromEnv(env)),
+  durable: makeDurableStore(durableConfig),
   ttlMs,
   marginMs,
   autoRenew: true,
@@ -147,8 +149,8 @@ async function openWithDeadline(seat: Seat): Promise<TenantHandle> {
   }
 }
 
-record({ t: 'start', pid: process.pid, boundary: AAAS_UAT_EVIDENCE_BOUNDARY })
-process.stdout.write(`aaas-uat-replica ${replicaId}: ${AAAS_UAT_EVIDENCE_BOUNDARY}\n`)
+record({ t: 'start', pid: process.pid, durableStore: durableConfig.kind, boundary: AAAS_UAT_EVIDENCE_BOUNDARY, storage: storageFaultNote(durableConfig.kind) })
+process.stdout.write(`aaas-uat-replica ${replicaId} (durable store: ${durableConfig.kind}): ${AAAS_UAT_EVIDENCE_BOUNDARY}\n`)
 
 while (!stopping) {
   for (const seat of seats) {

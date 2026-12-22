@@ -21,7 +21,7 @@ import { LeaseHeldError } from '../src/tenant-state/errors.ts'
 import { leaseKeyFor } from '../src/tenant-state/ids.ts'
 import { MySqlLeaseStore } from '../src/tenant-state/mysql-lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
-import { AAAS_UAT_EVIDENCE_BOUNDARY, AAAS_UAT_STORAGE_FAULT_NOTE } from './aaas-uat-boundary.ts'
+import { AAAS_UAT_EVIDENCE_BOUNDARY, storageFaultNote } from './aaas-uat-boundary.ts'
 import { durableStoreConfigFromEnv, makeDurableStore } from './aaas-uat-durable-store.ts'
 import {
   checkSampleBookkeeping,
@@ -155,7 +155,8 @@ async function verify(): Promise<number> {
 
   const pool = appPool()
   const store = new MySqlLeaseStore({ pool })
-  const durable = makeDurableStore(durableStoreConfigFromEnv(env))
+  const durableConfig = durableStoreConfigFromEnv(env)
+  const durable = makeDurableStore(durableConfig)
   const router = new TenantRouter({
     stateRoot: env.AAAS_UAT_STATE_ROOT ?? '/state',
     replicaId: `verifier-${Date.now()}`,
@@ -348,8 +349,8 @@ async function verify(): Promise<number> {
     mode: 'verify',
     ok,
     evidenceBoundary: AAAS_UAT_EVIDENCE_BOUNDARY,
-    storageFaultNote: AAAS_UAT_STORAGE_FAULT_NOTE,
-    durableStore: durableStoreConfigFromEnv(env).kind,
+    storageFaultNote: storageFaultNote(durableConfig.kind),
+    durableStore: durableConfig.kind,
     invariants: {
       suite: 'tenant-drill-verdicts.ts — I1-I6, the verdicts run-all §92 uses',
       assertionsPassed: passed,

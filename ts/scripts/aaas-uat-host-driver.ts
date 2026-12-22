@@ -7,18 +7,22 @@
  * for a rack of machines; everything below it is how this host does it.
  *
  * `DockerHostDriver` is the implementation that runs: containers of one host stand in for the nodes, so the network
- * between them, the MySQL they share and the volume they share are real, and the hosts are not.
+ * between them, the MySQL they share and the durable store they share are real, and the hosts are not. The durable
+ * store is an S3-compatible server this driver starts on the host (moto, bound to every interface so the containers
+ * reach it at `host.docker.internal`), or the shared volume of the `dir` mode.
  *
  * A driver for real nodes (one process per host over ssh, or an orchestrator's own API) is deliberately NOT written
  * here: it is the seam, and the run on real nodes has to be executed by the deployment side (docs/ops/aaas-uat-drill.md
  * lists what such a driver has to do). No node operation of the orchestrator names a container, a volume or `docker`.
  */
 
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+
+import { resolveS3Target, signS3Request, type S3Addressing } from '../src/tenant-state/s3-durable-store.ts'
 
 export interface HostDriver {
   readonly kind: string
@@ -39,11 +43,15 @@ export interface HostDriver {
   disconnect(node: string): Promise<void>
   reconnect(node: string): Promise<void>
   /**
-   * Makes the durable store unreachable from one node, and reachable again. With an object store this is the store's
-   * endpoint or credentials; with the shared volume of this topology it is the node's mount point (see the doc).
+   * Makes the durable store unreachable from one node, and reachable again. This is the shared-volume stand-in of an
+   * outage: a node that is cut off the network cannot reach an object store either, so an object store needs no
+   * per-node form of this.
    */
   storeUnreachable(node: string): Promise<void>
   storeReachable(node: string): Promise<void>
+  /** Takes the durable store away from every node and gives it back: the object store stops answering, or every node's mount point is pointed away. */
+  storeDown(): Promise<void>
+  storeUp(): Promise<void>
   /** The structured log this node wrote into the shared log volume. */
   readLog(node: string): Promise<string>
   isRunning(node: string): Promise<boolean>
@@ -51,8 +59,8 @@ export interface HostDriver {
   nodeOf(owner: string): Promise<string>
   /** Runs the in-network helper (`aaas-uat-verifier.ts`) with these arguments and returns what it printed and how it ended. */
   helper(args: readonly string[], env?: Record<string, string>): Promise<{ status: number; stdout: string; stderr: string }>
-  /** What is left of the run on this host: containers and volumes. */
-  leftovers(): Promise<{ containers: string[]; volumes: string[] }>
+  /** What is left of the run on this host: containers, volumes and processes this run started. */
+  leftovers(): Promise<{ containers: string[]; volumes: string[]; processes: string[] }>
 }
 
 export interface DockerHostDriverOptions {
@@ -67,9 +75,30 @@ export interface DockerHostDriverOptions {
   readonly mysqlDatabase: string
   /** What every node of the topology needs in its environment; passed to compose and to the helper. */
   readonly environment: Record<string, string>
+  /** Which durable store the topology runs against. */
+  readonly durableKind: 'dir' | 's3'
+  /** The S3-compatible server this driver starts on the host, when the durable store is an object store. */
+  readonly objectStore?: ObjectStoreConfig
+  /** How the "object store down" fault takes the store away: stop it from answering (the default) or restart it. */
+  readonly storageFault?: 'freeze' | 'restart'
   /** Rebuild the replica image even when it exists. */
   readonly rebuildImage?: boolean
   readonly log?: (line: string) => void
+}
+
+export interface ObjectStoreConfig {
+  /** The port the server listens on, on this host. */
+  readonly port: number
+  /** What this host itself uses to reach it — the bucket is created through this one. */
+  readonly hostEndpoint: string
+  /** What a container uses to reach it. */
+  readonly containerEndpoint: string
+  readonly bucket: string
+  readonly region: string
+  readonly accessKeyId: string
+  readonly secretAccessKey: string
+  readonly addressing: S3Addressing
+  readonly timeoutMs: number
 }
 
 const DEFAULT_GRACE_MS = 30_000
@@ -84,6 +113,7 @@ export class DockerHostDriver implements HostDriver {
   private readonly network: string
   private readonly durableVolume: string
   private readonly logsVolume: string
+  private objectStore: ChildProcess | null = null
 
   constructor(options: DockerHostDriverOptions) {
     this.options = options
@@ -107,6 +137,14 @@ export class DockerHostDriver implements HostDriver {
 
   async up(): Promise<void> {
     await this.ensureImage()
+    if (this.options.objectStore) {
+      // The bucket is a deployment act: it exists before any replica can ask for a lease, and the product never
+      // creates it. The request is signed the way the binding signs its own.
+      this.note(`starting the S3-compatible server on port ${this.options.objectStore.port} and creating the bucket ${this.options.objectStore.bucket}`)
+      this.startObjectStore()
+      await this.waitForObjectStore('the object store to answer')
+      await this.createBucket()
+    }
     const compose = (...args: string[]): void => { this.docker(['compose', '-f', this.composeFile, '-p', this.options.runId, ...args], 300_000) }
     // The lease store first: the schema is applied by the privileged role before any replica can ask for a lease.
     compose('up', '-d', 'mysql')
@@ -120,6 +158,7 @@ export class DockerHostDriver implements HostDriver {
   }
 
   async down(): Promise<void> {
+    this.killObjectStore()
     this.docker(['compose', '-f', this.composeFile, '-p', this.options.runId, 'down', '-v', '--remove-orphans'], 300_000)
     // The helper containers mount the durable and the log volume before compose ever declared them, and a volume that
     // came into being that way carries no compose label: `down -v` does not know it. Remove this run's volumes by name.
@@ -166,6 +205,32 @@ export class DockerHostDriver implements HostDriver {
     this.docker(['exec', this.containerOf(node), 'ln', '-sfn', '/srv/shared/live', '/durable'])
   }
 
+  async storeDown(): Promise<void> {
+    if (this.options.objectStore) {
+      // moto keeps every object in memory: a restart would destroy the tenant's durable copies, which is a different
+      // fault (and the drill reports it as the data loss it is). Stopping the process from answering is what an
+      // outage looks like to a client whose data survives it.
+      if (this.options.storageFault === 'restart') this.killObjectStore()
+      else this.signalObjectStore('SIGSTOP')
+      return
+    }
+    for (const node of this.options.nodes.filter(entry => entry !== 'mysql')) await this.storeUnreachable(node)
+  }
+
+  async storeUp(): Promise<void> {
+    if (this.options.objectStore) {
+      if (this.options.storageFault === 'restart') {
+        this.startObjectStore()
+        await this.waitForObjectStore('the object store to answer again')
+        await this.createBucket()
+        return
+      }
+      this.signalObjectStore('SIGCONT')
+      return
+    }
+    for (const node of this.options.nodes.filter(entry => entry !== 'mysql')) await this.storeReachable(node)
+  }
+
   async readLog(node: string): Promise<string> {
     if (node === 'mysql') return ''
     const container = this.containerOf(node)
@@ -188,12 +253,90 @@ export class DockerHostDriver implements HostDriver {
     return this.helperSync(args, env)
   }
 
-  async leftovers(): Promise<{ containers: string[]; volumes: string[] }> {
+  async leftovers(): Promise<{ containers: string[]; volumes: string[]; processes: string[] }> {
     // By name, not by compose label: a volume the helper containers mounted into existence has no label, and a check
     // that filtered on labels would call a leaked volume clean.
     const containers = this.docker(['ps', '-a', '--format', '{{.Names}}']).stdout.split('\n').map(line => line.trim()).filter(name => name.startsWith(`${this.options.runId}-`))
     const volumes = this.docker(['volume', 'ls', '--format', '{{.Name}}']).stdout.split('\n').map(line => line.trim()).filter(name => name.startsWith(`${this.options.runId}_`))
-    return { containers, volumes }
+    // The object store of this run, by the port it was given: `pgrep -f` never matches itself, and the pattern names
+    // this run's server and nothing else.
+    const port = this.options.objectStore?.port
+    const processes = port === undefined
+      ? []
+      : spawnSync('pgrep', ['-f', `moto_server -p ${port}`], { encoding: 'utf8' }).stdout.split('\n').map(line => line.trim()).filter(Boolean)
+    return { containers, volumes, processes }
+  }
+
+  // ---- the S3-compatible server of the topology ---------------------------------------------------
+
+  private startObjectStore(): void {
+    const store = this.options.objectStore
+    if (!store) return
+    // Bound to every interface, or a container cannot reach it; the pin on botocore keeps the resolution from drifting.
+    const child = spawn('uvx', ['--from', 'moto[server]==5.2.7', '--with', 'botocore==1.45.6', 'moto_server', '-p', String(store.port), '-H', '0.0.0.0'], {
+      env: { ...process.env, UV_HTTP_TIMEOUT: '120' },
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.unref()
+    this.objectStore = child
+  }
+
+  private killObjectStore(): void {
+    const child = this.objectStore
+    this.objectStore = null
+    if (!child?.pid) return
+    // The whole process group: uvx starts the server as a child, and killing the parent alone would leave it behind.
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {
+      try {
+        process.kill(child.pid, 'SIGKILL')
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  private signalObjectStore(signal: NodeJS.Signals): void {
+    const child = this.objectStore
+    if (!child?.pid) throw new Error('the object store of this run is not running')
+    process.kill(-child.pid, signal)
+  }
+
+  private async waitForObjectStore(label: string): Promise<void> {
+    const store = this.options.objectStore
+    if (!store) return
+    const until = Date.now() + 240_000
+    for (;;) {
+      try {
+        const response = await fetch(store.hostEndpoint, { signal: AbortSignal.timeout(2_000) })
+        if (response.status < 500) return
+      } catch {
+        // Not answering yet.
+      }
+      if (Date.now() > until) throw new Error(`timed out after 240000 ms waiting for ${label}`)
+      await sleep(500)
+    }
+  }
+
+  /** The bucket, created the way a deployment creates it: one signed request, before any replica exists. */
+  private async createBucket(): Promise<void> {
+    const store = this.options.objectStore
+    if (!store) return
+    const target = resolveS3Target({
+      endpoint: store.hostEndpoint,
+      bucket: store.bucket,
+      region: store.region,
+      credentials: { accessKeyId: store.accessKeyId, secretAccessKey: store.secretAccessKey },
+      addressing: store.addressing,
+      timeoutMs: store.timeoutMs,
+    })
+    const signed = signS3Request(target, { method: 'PUT', date: new Date() })
+    const response = await fetch(signed.url, { method: 'PUT', headers: signed.headers, signal: AbortSignal.timeout(store.timeoutMs) })
+    if (![200, 201, 204, 409].includes(response.status)) {
+      throw new Error(`creating the bucket ${store.bucket} answered ${response.status}`)
+    }
   }
 
   // ---- docker ------------------------------------------------------------------------------------

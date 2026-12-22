@@ -1,20 +1,21 @@
 [English](aaas-uat-drill.md) | [简体中文](aaas-uat-drill.zh-CN.md)
 
-# AaaS UAT drill — multi-replica topology, real MySQL, shared durable store, five faults
+# AaaS UAT drill — multi-replica topology, real MySQL, S3-compatible durable store, five faults
 
-> Role: the drill that exercises the per-tenant state layer under the five faults ADR-27 names, in a container topology with a real network, a real MySQL and a real shared durable store — and the statement of what such a run is not.
+> Role: the drill that exercises the per-tenant state layer under the five faults ADR-27 names, in a container topology with a real network, a real MySQL and a real S3-compatible durable store — and the statement of what such a run is not.
 > Status: living
 > Upstream: [AaaS RFC](../rfc/aaas-rfc.md) §4.2–§4.4 and §7; ADR-27 ([ADR expansions](../adr-expansions.md) §8.27).
-> Downstream: the A3 acceptance run on real nodes, which the deployment side still owes; the S3 durable store binding on `feat/aaas-s3-durable-store`; `makeDurableStore()` in `ts/scripts/aaas-uat-durable-store.ts`.
-> Evidence boundary: one host, containers standing in for nodes. The network between them, the MySQL they share and the volume they share are real; the hosts are not. A run here is not the ADR-27 acceptance evidence.
+> Downstream: the A3 acceptance run on real nodes, which the deployment side still owes; the S3 binding `ts/src/tenant-state/s3-durable-store.ts` (merged in PR #719); `makeDurableStore()` in `ts/scripts/aaas-uat-durable-store.ts`.
+> Evidence boundary: one host, containers standing in for nodes. The network between them, the MySQL they share and the object store they share are real; the hosts are not, and the object store is moto, which does not verify signatures. A run here is not the ADR-27 acceptance evidence.
 > Last updated: 2026-12-23
 
 ## TL;DR
 
-- `cd ts && npx tsx scripts/aaas-uat-drill.ts` brings up one MySQL and three replicas as containers, injects the five faults (kill the owner, cut a replica off the network, stop the lease store, make the durable store unreachable, restart every replica), has a fresh replica hold every tenant against the replicas' own logs and against the durable lineage, tears the topology down and prints one JSON verdict. The exit code is the verdict.
+- `cd ts && npx tsx scripts/aaas-uat-drill.ts` brings up one MySQL, one S3-compatible server and three replicas as containers, injects the five faults (kill the owner, cut a replica off the network, stop the lease store, stop the object store, restart every replica), has a fresh replica hold every tenant against the replicas' own logs and against the durable lineage, tears the topology down and prints one JSON verdict. The exit code is the verdict.
 - Every output of the tool carries the boundary sentence above, including the replicas' own log files and the verdict.
 - The verdicts are the ones run-all §92 uses: `ts/scripts/tenant-drill-verdicts.ts` holds I1–I6, and §92 now calls it, so "epoch consecutive", "one writer per epoch", "no write after the next grant", "the lineage is what the durable copies describe", "a graceful handoff loses nothing, a crash loses a tail" and "two tenants never see each other" mean the same thing in both.
-- "Object store down" is, today, the shared volume becoming unreachable from every replica. The durable store of this run is `DirDurableStore`; `makeDurableStore()` is the one place that picks the implementation, and it switches to the S3 binding when `feat/aaas-s3-durable-store` lands.
+- "Object store down" is the object store stopping: the orchestrator starts moto on this host, the containers reach it at `host.docker.internal:<port>` through `S3DurableStore`, and the fault stops the server from answering for a while and resumes it. moto keeps its objects in memory, so killing and restarting it would destroy the tenant's durable copies — that is a different fault, and the drill reports it as the data loss it is (`AAAS_UAT_STORAGE_FAULT=restart`).
+- moto does not verify signatures, so a run here is not evidence that the binding signs correctly; that evidence is the §108 suite (`ts/scripts/s3-durable-store-tests.ts`).
 - It is **not** registered in `scripts/run-all-tests.sh`: it needs Docker and takes minutes.
 - A run on real nodes still needs three things this drill cannot supply: a host driver for real nodes, fact F-3 (what hotelbyte's S3-compatible store can do), and the BFF assertion-issuing fact of A3.1.
 
@@ -24,7 +25,7 @@
 |---|---|---|
 | Lease store | MySQL 8.4 in a container. The application role reads and writes the lease rows; the privileged role creates the role, the tables and the invariant triggers (AaaS RFC fact F-4). | `ops/aaas-uat/docker-compose.yml` |
 | Replicas | Three containers of `node:24.20.0-bookworm` with a Linux install of `better-sqlite3`, `mysql2` and `tsx` — the host's `node_modules` is never mounted, because `better-sqlite3` is a native module. A replica's id is its container name, so a lease record says where the tenant runs. | `ts/scripts/aaas-uat-replica.ts` |
-| Durable store | `DirDurableStore` on a volume all three replicas mount, chosen through `makeDurableStore()`. | `ts/scripts/aaas-uat-durable-store.ts` |
+| Durable store | An S3-compatible server — moto, started by the orchestrator on this host — reached at `host.docker.internal:<port>` through `S3DurableStore`, whose bucket the orchestrator creates with a signed request before any replica exists. `AAAS_UAT_DURABLE_KIND=dir` runs the reference `DirDurableStore` on a shared volume instead; `makeDurableStore()` is the one place that picks. | `ts/scripts/aaas-uat-durable-store.ts` |
 | Logs | One structured log file per replica in a shared volume, in the shape `ts/scripts/tenant-state-drill-worker.ts` writes: `start`, `open`, `open-failed`, `ack`, `refused`, `snap-start`, `snap`, `snap-failed`, `event`, `draining`, `closed`. | `ts/scripts/aaas-uat-replica.ts` |
 | Orchestrator | Brings the topology up, injects the faults, verifies, tears down, prints the verdict. Every node operation goes through `HostDriver`. | `ts/scripts/aaas-uat-drill.ts` |
 | Host driver | `DockerHostDriver`: start, stop, kill, restart, disconnect, reconnect, make the store unreachable, read a log. | `ts/scripts/aaas-uat-host-driver.ts` |
@@ -38,11 +39,12 @@ A replica keeps trying to own both tenants, writes one numbered event at a time 
 cd ts && npx tsx scripts/aaas-uat-drill.ts
 ```
 
-It needs Docker and a local `node:24.20.0-bookworm` and `mysql:8.4`; it pulls nothing. The first run builds the replica image (`aaas-uat-replica:local`), which takes a few minutes, and later runs reuse it. That image is the only thing a run leaves on this host; `docker image rm aaas-uat-replica:local` removes it.
+It needs Docker, `uvx` (for moto) and a local `node:24.20.0-bookworm` and `mysql:8.4`; it pulls no image. The first run builds the replica image (`aaas-uat-replica:local`), which takes a few minutes, and later runs reuse it. That image is the only thing a run leaves on this host; `docker image rm aaas-uat-replica:local` removes it.
 
 - Every run gets a fresh project name, fresh containers, fresh volumes and therefore a fresh database.
 - `--rebuild-image` rebuilds the image; `--keep-on-failure` leaves the topology standing so it can be inspected.
-- The tunables are environment variables: `AAAS_UAT_TTL_MS` (5000), `AAAS_UAT_MARGIN_MS` (2000), `AAAS_UAT_SNAPSHOT_EVERY_MS` (500), `AAAS_UAT_MAX_LOST_TAIL` (800), `AAAS_UAT_MIN_GRANTS` (2).
+- The tunables are environment variables: `AAAS_UAT_TTL_MS` (5000), `AAAS_UAT_MARGIN_MS` (2000), `AAAS_UAT_SNAPSHOT_EVERY_MS` (500), `AAAS_UAT_MAX_LOST_TAIL` (800), `AAAS_UAT_MIN_GRANTS` (2), `AAAS_UAT_DURABLE_KIND` (`s3` by default, `dir` for the reference store), `AAAS_UAT_STORAGE_FAULT` (`freeze` by default, `restart` to take the store's data away), `AAAS_UAT_DURABLE_TIMEOUT_MS` (3000).
+- The run starts moto, creates the bucket and stops the server itself; when it ends, no moto process is left.
 - The last line of stdout is one JSON object: the verdict, the phase markers, the named assertions and what was left behind. The exit code is 0 only when every assertion passed and nothing was left behind.
 
 ## 3. The five faults
@@ -52,9 +54,9 @@ Each fault is really injected, and each has named assertions the verifier prints
 | Fault | How it is injected | What it proves |
 |---|---|---|
 | Kill the owner | `docker kill` on the replica that holds tenant a | Another replica takes the tenant over, the epoch moves on, the dead epoch lost only the tail after its last snapshot, and every epoch still has exactly one writer. |
-| Partition | `docker network disconnect` on the replica that holds tenant b, and its durable mount point is pointed at itself, so it reaches neither MySQL, nor the volume, nor the other replicas | The cut-off replica is refused by its own local gate with typed errors, acknowledges nothing under the epoch it lost, pollutes no lineage, and after it is connected again it writes nothing under a stale epoch. |
+| Partition | `docker network disconnect` on the replica that holds tenant b, so it reaches neither MySQL, nor the object store, nor the other replicas (in `dir` mode its mount point is pointed away as well) | The cut-off replica is refused by its own local gate with typed errors, acknowledges nothing under the epoch it lost, pollutes no lineage, and after it is connected again it writes nothing under a stale epoch. |
 | Lease store down | MySQL is stopped for ten seconds | Writes are refused with typed codes, no two owners exist at any time, and the replicas serve again once the store answers. |
-| Object store down | The durable mount point of every replica is pointed at itself (the shared volume becomes unreachable) | Publishing fails with a typed code, the replicas keep serving inside their leases, publishing resumes afterwards, and not one acknowledged write is missing from the lineage. |
+| Object store down | The S3-compatible server stops answering and answers again after the window; its objects survive | Publishing fails with a typed code, the replicas keep serving inside their leases, publishing resumes afterwards, and not one acknowledged write is missing from the lineage. |
 | Recovery | Every replica is restarted | The replicas serve again, and a fresh replica's ledger is exactly the lineage the durable copies describe. |
 
 The last phase stops every replica gracefully and checks that each one handed its tenants off.
@@ -76,12 +78,14 @@ The last phase stops every replica gracefully and checks that each one handed it
 
 This drill runs on one host. Its containers are nodes in the sense that they have their own process, their own state root, their own network identity and their own failures — and they are not machines with their own failure domains, their own network latency and their own clocks.
 
-So a green run here says: the state layer behaves under these five faults when the nodes are containers on one host, over a real network, against a real MySQL and a real shared volume. It does not say that the same holds on several hosts, and it is not the ADR-27 acceptance evidence. The tool says so in every output it produces, in the replicas' own log files and in the verdict.
+So a green run here says: the state layer behaves under these five faults when the nodes are containers on one host, over a real network, against a real MySQL and a real S3-compatible server. It does not say that the same holds on several hosts, and it is not the ADR-27 acceptance evidence. The tool says so in every output it produces, in the replicas' own log files and in the verdict.
+
+Two things about the object store of this run are not evidence either. moto does not verify signatures, so nothing here shows that the binding signs correctly — that is the §108 suite. And moto is not the store of the deployment: whether hotelbyte's S3-compatible storage supports the conditional write this binding requires is fact F-3, and it is still open.
 
 ## 6. What a run on real nodes still needs
 
 1. **A host driver for real nodes.** `HostDriver` is the seam: start, stop, kill, restart, disconnect, reconnect, make the store unreachable, read a log. `DockerHostDriver` is the implementation that runs. A driver that reaches real hosts over ssh (or an orchestrator's own API) is deliberately not written here: the phases above name no container, no volume and no `docker`, so the same drill can run against it once it exists.
-2. **A real object store, and fact F-3.** The durable store of this run is a directory on a shared volume. The object store of the deployment is hotelbyte's S3-compatible storage, and fact F-3 (whether it supports conditional writes, and whether a dynamic set of tenant files can be copied into epoch-specific paths on it) is not established. Until it is, the "object store down" fault is an unreachable shared volume, not an outage of an object store.
+2. **The store of the deployment, and fact F-3.** The object store of this run is moto. The object store of the deployment is hotelbyte's S3-compatible storage, and fact F-3 (whether it supports the conditional write this binding requires, and whether a dynamic set of tenant files can be copied into epoch-specific paths on it) is not established. The binding's conformance suite has to run against that store before it holds a real copy there.
 3. **The BFF assertion-issuing fact.** A3.1's production authenticator is a short-lived signed assertion bound to the request digest, issued per organization at the BFF, and which format the BFF can issue is still an open question in [aaas-security-design](../design/aaas-security-design.md) §6. The drill does not exercise the authenticator at all.
 
 ## 7. Why it is not in run-all
@@ -94,7 +98,7 @@ So a green run here says: the state layer behaves under these five faults when t
 - `ts/scripts/aaas-uat-replica.ts` — one replica.
 - `ts/scripts/aaas-uat-verifier.ts` — the in-network helper: applies the schema as the privileged role, reads the lease table, verifies.
 - `ts/scripts/aaas-uat-host-driver.ts` — `HostDriver` and `DockerHostDriver`.
-- `ts/scripts/aaas-uat-durable-store.ts` — `makeDurableStore()`.
+- `ts/scripts/aaas-uat-durable-store.ts` — `makeDurableStore()`; `s3` returns the product's `S3DurableStore` (`ts/src/tenant-state/s3-durable-store.ts`), `dir` the reference store.
 - `ts/scripts/aaas-uat-boundary.ts` — the evidence boundary sentence every output carries.
 - `ts/scripts/tenant-drill-verdicts.ts` — I1–I6, shared with §92.
 - `ops/aaas-uat/docker-compose.yml`, `ops/aaas-uat/Dockerfile`, `ops/aaas-uat/replica-deps/` — the topology.

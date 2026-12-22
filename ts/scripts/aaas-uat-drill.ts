@@ -1,10 +1,11 @@
 /**
  * The orchestrator of the UAT drill of the AaaS state layer (docs/ops/aaas-uat-drill.md, ADR-27 §8.27).
  *
- * It brings the topology of `ops/aaas-uat/docker-compose.yml` up, waits until it serves, runs the five fault phases
- * (kill the owner, cut a replica off the network, stop the lease store, make the durable store unreachable, restart
- * every replica), stops the replicas gracefully, has the in-network verifier hold every tenant against its logs and
- * its durable lineage, tears the topology down and prints one JSON verdict. Its exit code is the verdict.
+ * It brings the topology of `ops/aaas-uat/docker-compose.yml` up — an S3-compatible server on this host included, its
+ * bucket created by a signed request before any replica exists — waits until it serves, runs the five fault phases
+ * (kill the owner, cut a replica off the network, stop the lease store, stop the object store, restart every
+ * replica), stops the replicas gracefully, has the in-network verifier hold every tenant against its logs and its
+ * durable lineage, tears the topology down and prints one JSON verdict. Its exit code is the verdict.
  *
  * It is a tool, not product code, and it is not registered in `scripts/run-all-tests.sh`: it needs Docker and takes
  * minutes. Every node operation goes through `HostDriver`, so the same phases can run against real nodes once a
@@ -17,12 +18,13 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { deriveLedgerTenantId } from '../src/tenant-state/ids.ts'
-import { AAAS_UAT_EVIDENCE_BOUNDARY, AAAS_UAT_STORAGE_FAULT_NOTE } from './aaas-uat-boundary.ts'
+import { AAAS_UAT_EVIDENCE_BOUNDARY, storageFaultNote, type DurableKind } from './aaas-uat-boundary.ts'
 import { DockerHostDriver, type HostDriver } from './aaas-uat-host-driver.ts'
 import type { DrillEntry } from './tenant-drill-verdicts.ts'
 
@@ -64,6 +66,38 @@ const MYSQL_APP_PASSWORD = `gotry-app-${randomBytes(6).toString('hex')}`
 const MYSQL_ROOT_PASSWORD = `gotry-root-${randomBytes(6).toString('hex')}`
 
 const runId = `aaas-uat-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`
+
+/** The durable store of the run. `s3` is the evidence configuration; `dir` keeps the reference store runnable. */
+const DURABLE_KIND: DurableKind = (() => {
+  const raw = process.env.AAAS_UAT_DURABLE_KIND ?? 's3'
+  if (raw !== 'dir' && raw !== 's3') throw new Error(`AAAS_UAT_DURABLE_KIND must be "dir" or "s3", got ${JSON.stringify(raw)}`)
+  return raw
+})()
+const STORAGE_FAULT: 'freeze' | 'restart' = (() => {
+  const raw = process.env.AAAS_UAT_STORAGE_FAULT ?? 'freeze'
+  if (raw !== 'freeze' && raw !== 'restart') throw new Error(`AAAS_UAT_STORAGE_FAULT must be "freeze" or "restart", got ${JSON.stringify(raw)}`)
+  return raw
+})()
+const S3_REGION = process.env.AAAS_UAT_DURABLE_REGION ?? 'us-east-1'
+const S3_BUCKET = runId
+const S3_ACCESS_KEY_ID = `gotryuat${randomBytes(6).toString('hex')}`
+const S3_SECRET_ACCESS_KEY = randomBytes(16).toString('hex')
+const S3_ADDRESSING = 'path' as const
+/** Every request of the binding has a deadline; an outage is felt as that deadline, not as a hang for ever. */
+const S3_TIMEOUT_MS = integer('AAAS_UAT_DURABLE_TIMEOUT_MS', 3_000)
+
+/** A port nothing listens on, so the object store of this run cannot collide with anything else on the host. */
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address !== null ? address.port : 0
+      server.close(() => { if (port > 0) resolvePort(port); else reject(new Error('the host handed out no port')) })
+    })
+  })
+}
 
 interface LeaseProbe {
   readonly owner: string
@@ -143,13 +177,26 @@ class Drill {
 
 async function main(): Promise<number> {
   note(AAAS_UAT_EVIDENCE_BOUNDARY)
-  note(AAAS_UAT_STORAGE_FAULT_NOTE)
+  note(storageFaultNote(DURABLE_KIND))
+
+  // The S3-compatible server runs on this host and the containers reach it by the host's Docker name; the bucket is
+  // created through the loopback address by the driver, before any replica exists.
+  const s3Port = DURABLE_KIND === 's3' ? await freePort() : 0
+  const containerEndpoint = `http://host.docker.internal:${s3Port}`
+  const hostEndpoint = `http://127.0.0.1:${s3Port}`
 
   const environment: Record<string, string> = {
     AAAS_UAT_ORG: ORG,
     AAAS_UAT_TENANT_A: TENANT_A,
     AAAS_UAT_TENANT_B: TENANT_B,
-    AAAS_UAT_DURABLE_KIND: 'dir',
+    AAAS_UAT_DURABLE_KIND: DURABLE_KIND,
+    AAAS_UAT_DURABLE_ENDPOINT: containerEndpoint,
+    AAAS_UAT_DURABLE_BUCKET: S3_BUCKET,
+    AAAS_UAT_DURABLE_REGION: S3_REGION,
+    AAAS_UAT_DURABLE_ACCESS_KEY_ID: S3_ACCESS_KEY_ID,
+    AAAS_UAT_DURABLE_SECRET_ACCESS_KEY: S3_SECRET_ACCESS_KEY,
+    AAAS_UAT_DURABLE_ADDRESSING: S3_ADDRESSING,
+    AAAS_UAT_DURABLE_TIMEOUT_MS: String(S3_TIMEOUT_MS),
     AAAS_UAT_TTL_MS: String(TTL_MS),
     AAAS_UAT_MARGIN_MS: String(MARGIN_MS),
     AAAS_UAT_SNAPSHOT_EVERY_MS: String(SNAPSHOT_EVERY_MS),
@@ -176,20 +223,36 @@ async function main(): Promise<number> {
     mysqlAppPassword: MYSQL_APP_PASSWORD,
     mysqlDatabase: MYSQL_DATABASE,
     environment,
+    durableKind: DURABLE_KIND,
+    objectStore: DURABLE_KIND === 's3'
+      ? {
+        port: s3Port,
+        hostEndpoint,
+        containerEndpoint,
+        bucket: S3_BUCKET,
+        region: S3_REGION,
+        accessKeyId: S3_ACCESS_KEY_ID,
+        secretAccessKey: S3_SECRET_ACCESS_KEY,
+        addressing: S3_ADDRESSING,
+        timeoutMs: S3_TIMEOUT_MS,
+      }
+      : undefined,
+    storageFault: STORAGE_FAULT,
     rebuildImage: args.includes('--rebuild-image'),
     log: note,
   })
   const drill = new Drill(driver)
+  // The verifier reads the durable copies of the `dir` mode straight from the volume; an object store needs no path.
   const helperEnv = { AAAS_UAT_DURABLE_ROOT: '/srv/shared/live' }
 
   let verdict: unknown = null
   let failure: string | null = null
   let teardownFailure: string | null = null
   let ok = false
-  let leftovers: { containers: string[]; volumes: string[] } = { containers: [], volumes: [] }
+  let leftovers: { containers: string[]; volumes: string[]; processes: string[] } = { containers: [], volumes: [], processes: [] }
 
   try {
-    note('bringing the topology up: one MySQL, three replicas, a shared durable volume and a shared log volume')
+    note(`bringing the topology up: one MySQL, three replicas, a shared log volume and the durable store (${DURABLE_KIND})`)
     await driver.up()
 
     // ---- steady state ---------------------------------------------------------------------------
@@ -223,14 +286,16 @@ async function main(): Promise<number> {
     markers.partition = { node: cutOff, label: 'b', epochBefore: beforePartition.epoch, at: Date.now(), reconnectAt: 0 }
     note(`partition: ${cutOff} is disconnected from the drill network and from the durable store while it holds tenant b at epoch ${beforePartition.epoch}`)
     await driver.disconnect(cutOffNode)
-    await driver.storeUnreachable(cutOffNode)
+    // A node that is cut off the network cannot reach an object store either; only the shared volume of the `dir`
+    // mode needs its mount point pointed away as well.
+    if (DURABLE_KIND === 'dir') await driver.storeUnreachable(cutOffNode)
     const afterPartition = await drill.waitForOwner('b', beforePartition.epoch, cutOff)
     note(`partition: ${afterPartition.owner} took tenant b over at epoch ${afterPartition.epoch}; waiting for the cut-off replica's own gate to close`)
     await waitFor('the cut-off replica to be refused by its local gate', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'refused' && entry.replica === cutOff && entry.tenant === 'b'), 120_000)
     await sleep(1_500)
     await driver.reconnect(cutOffNode)
-    await driver.storeReachable(cutOffNode)
+    if (DURABLE_KIND === 'dir') await driver.storeReachable(cutOffNode)
     ;(markers.partition as { reconnectAt: number }).reconnectAt = Date.now()
     note(`partition: ${cutOff} is connected again`)
     await sleep(3_000)
@@ -259,14 +324,16 @@ async function main(): Promise<number> {
 
     // ---- 4. make the durable store unreachable ----------------------------------------------------
     markers.durableStoreDown = { at: Date.now(), backAt: 0 }
-    note('durable store down: every replica loses its mount point of the shared durable volume')
-    for (const node of REPLICAS) await driver.storeUnreachable(node)
+    note(DURABLE_KIND === 's3' ? 'object store down: the S3-compatible server stops answering' : 'durable store down: every replica loses its mount point of the shared durable volume')
+    await driver.storeDown()
     await waitFor('a snapshot to fail with a typed code', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'snap-failed' && (entry.wall ?? 0) >= (markers.durableStoreDown?.at ?? 0)), 120_000)
-    await sleep(3_000)
-    for (const node of REPLICAS) await driver.storeReachable(node)
+    // Long enough for a second round of attempts: every request of an object store that stopped answering runs into
+    // its deadline, so one round is a few seconds.
+    await sleep(6_000)
+    await driver.storeUp()
     ;(markers.durableStoreDown as { backAt: number }).backAt = Date.now()
-    note('durable store down: the volume is reachable again')
+    note('object store down: the store answers again')
     await waitFor('publishing to resume', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'snap' && (entry.wall ?? 0) > (markers.durableStoreDown?.backAt ?? 0)), 120_000)
 
@@ -303,23 +370,25 @@ async function main(): Promise<number> {
         note(teardownFailure)
       }
     }
-    leftovers = await driver.leftovers().catch(() => ({ containers: ['unknown'], volumes: ['unknown'] }))
+    leftovers = await driver.leftovers().catch(() => ({ containers: ['unknown'], volumes: ['unknown'], processes: ['unknown'] }))
   }
 
-  const clean = leftovers.containers.length === 0 && leftovers.volumes.length === 0
+  const clean = leftovers.containers.length === 0 && leftovers.volumes.length === 0 && leftovers.processes.length === 0
   const finalOk = ok && failure === null && teardownFailure === null && clean
   process.stdout.write(`${JSON.stringify({
     tool: 'aaas-uat-drill',
     runId,
     ok: finalOk,
     evidenceBoundary: AAAS_UAT_EVIDENCE_BOUNDARY,
-    storageFaultNote: AAAS_UAT_STORAGE_FAULT_NOTE,
+    storageFaultNote: storageFaultNote(DURABLE_KIND),
     notEvidenceFor: 'ADR-27 §8.27 acceptance (multi-replica UAT on real nodes)',
     topology: {
       hostDriver: driver.kind,
       nodes: NODES,
       leaseStore: 'MySQL 8.4 in a container (application role; the schema is applied by the privileged role)',
-      durableStore: 'DirDurableStore on a volume shared by the replicas',
+      durableStore: DURABLE_KIND === 's3'
+        ? { kind: 's3', binding: 'S3DurableStore', server: 'moto on this host', endpoint: containerEndpoint, bucket: S3_BUCKET, region: S3_REGION, addressing: S3_ADDRESSING, timeoutMs: S3_TIMEOUT_MS, fault: STORAGE_FAULT }
+        : { kind: 'dir', binding: 'DirDurableStore on a volume shared by the replicas' },
       image: IMAGE,
     },
     phases: markers,

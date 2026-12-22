@@ -1,8 +1,9 @@
-# The topology of the UAT drill: one MySQL, three replicas, one shared durable volume, one shared log volume.
+# The topology of the UAT drill: one MySQL, three replicas, one shared log volume, and the durable store.
 #
 # Brought up and torn down by `ts/scripts/aaas-uat-drill.ts` through `DockerHostDriver`, with a fresh project name,
 # fresh volumes and therefore a fresh database on every run. Containers of one host stand in for the nodes: the
-# network between them, the MySQL they share and the volume they share are real, the hosts are not.
+# network between them and the MySQL they share are real, the hosts are not. The durable store is an S3-compatible
+# server the orchestrator starts on the host (`s3`, the evidence configuration) or the shared volume below (`dir`).
 #
 # A replica's id is its container name, so a lease record says where the tenant runs.
 name: ${RUN_ID}
@@ -20,7 +21,16 @@ x-replica: &replica
     AAAS_UAT_STATE_ROOT: /state
     AAAS_UAT_LOG_DIR: /srv/logs
     AAAS_UAT_DURABLE_KIND: ${AAAS_UAT_DURABLE_KIND}
+    # `dir` mode: this node's mount point of the shared volume.
     AAAS_UAT_DURABLE_ROOT: /durable
+    # `s3` mode: the S3-compatible server the orchestrator started on the host, reached by the host's Docker name.
+    AAAS_UAT_DURABLE_ENDPOINT: ${AAAS_UAT_DURABLE_ENDPOINT}
+    AAAS_UAT_DURABLE_BUCKET: ${AAAS_UAT_DURABLE_BUCKET}
+    AAAS_UAT_DURABLE_REGION: ${AAAS_UAT_DURABLE_REGION}
+    AAAS_UAT_DURABLE_ACCESS_KEY_ID: ${AAAS_UAT_DURABLE_ACCESS_KEY_ID}
+    AAAS_UAT_DURABLE_SECRET_ACCESS_KEY: ${AAAS_UAT_DURABLE_SECRET_ACCESS_KEY}
+    AAAS_UAT_DURABLE_ADDRESSING: ${AAAS_UAT_DURABLE_ADDRESSING}
+    AAAS_UAT_DURABLE_TIMEOUT_MS: ${AAAS_UAT_DURABLE_TIMEOUT_MS}
     AAAS_UAT_MYSQL_HOST: mysql
     AAAS_UAT_MYSQL_PORT: "3306"
     AAAS_UAT_MYSQL_USER: ${MYSQL_APP_USER}
