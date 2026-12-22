@@ -1,0 +1,146 @@
+{
+  "suite": "scripts/tenant-metrics-sink-tests.ts",
+  "timeoutMs": 120000,
+  "mutations": [
+    {
+      "id": "MS1",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "router events are counted as zero (count drop)",
+      "find": "if (isRouterEventType(type)) this.bucketFor(record.event.key).events[type] += 1",
+      "replace": "if (isRouterEventType(type)) this.bucketFor(record.event.key).events[type] += 0"
+    },
+    {
+      "id": "MS2",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "fence refusals are counted as zero",
+      "find": "if (isFenceReason(reason)) this.bucketFor(record.fence.key).fences[reason] += 1",
+      "replace": "if (isFenceReason(reason)) this.bucketFor(record.fence.key).fences[reason] += 0"
+    },
+    {
+      "id": "MS3",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "quota refusals are counted as zero",
+      "find": "if (isQuotaScope(scope) && isQuotaDimension(dimension)) this.refusals[scope][dimension] += 1",
+      "replace": "if (isQuotaScope(scope) && isQuotaDimension(dimension)) this.refusals[scope][dimension] += 0"
+    },
+    {
+      "id": "MS4",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the open-slot gauge is never updated from the record",
+      "find": "        this.openSlots = record.count\n",
+      "replace": ""
+    },
+    {
+      "id": "MS5",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "failed snapshot publishes are not counted",
+      "find": "        if (seq === null) this.publishFailed += 1\n",
+      "replace": ""
+    },
+    {
+      "id": "MS6",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the publish max-lag gauge never rises",
+      "find": "        if (lagMs > this.publishMaxLagMs) this.publishMaxLagMs = lagMs\n",
+      "replace": ""
+    },
+    {
+      "id": "MS7",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "publish last lag reports the max lag instead of the latest",
+      "find": "        this.publishLastLagMs = lagMs\n",
+      "replace": "        this.publishLastLagMs = this.publishMaxLagMs\n"
+    },
+    {
+      "id": "MS8",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the maxTenants cardinality cap is removed",
+      "find": "    if (this.tenants.size >= this.maxTenants) return this.overflow\n",
+      "replace": ""
+    },
+    {
+      "id": "MS9",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "overflowing tenants are merged into an existing normal tenant bucket instead of __overflow__",
+      "find": "    if (this.tenants.size >= this.maxTenants) return this.overflow\n",
+      "replace": "    if (this.tenants.size >= this.maxTenants) return [...this.tenants.values()][0] as TenantBucket\n"
+    },
+    {
+      "id": "MS10",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "keys that are not lease keys are not folded into overflow (raw owner/path/e-mail can become a label)",
+      "find": "    if (!LEASE_KEY.test(key)) return this.overflow\n",
+      "replace": ""
+    },
+    {
+      "id": "MS11",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "double-quote escaping is dropped from label values",
+      "find": "  return value.replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, '\\\\n').replace(/\"/g, '\\\\\"')",
+      "replace": "  return value.replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, '\\\\n')"
+    },
+    {
+      "id": "MS12",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "backslash escaping is dropped from label values",
+      "find": "  return value.replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, '\\\\n').replace(/\"/g, '\\\\\"')",
+      "replace": "  return value.replace(/\\n/g, '\\\\n').replace(/\"/g, '\\\\\"')"
+    },
+    {
+      "id": "MS13",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "newline escaping is dropped from label values",
+      "find": "  return value.replace(/\\\\/g, '\\\\\\\\').replace(/\\n/g, '\\\\n').replace(/\"/g, '\\\\\"')",
+      "replace": "  return value.replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"')"
+    },
+    {
+      "id": "MS14",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the # HELP line is omitted for a metric family",
+      "find": "  lines.push(`# HELP ${name} ${escapeHelpText(help)}`)\n",
+      "replace": ""
+    },
+    {
+      "id": "MS15",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the # TYPE line is omitted for a metric family",
+      "find": "  lines.push(`# TYPE ${name} ${type}`)\n",
+      "replace": ""
+    },
+    {
+      "id": "MS16",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "series are emitted in arrival order: rendering is no longer stable",
+      "find": "  for (const entry of [...series].sort(compareSeries)) lines.push(formatMetricSample(name, entry.labels, entry.value))\n",
+      "replace": "  for (const entry of [...series]) lines.push(formatMetricSample(name, entry.labels, entry.value))\n"
+    },
+    {
+      "id": "MS17",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "a sink internal error escapes the subscriber handler to the hub",
+      "find": "    try {\n      this.ingest(record)\n    } catch {\n      // A broken sink must never change the outcome: the hub already counted this record and drops a subscriber's throw.\n    }\n",
+      "replace": "    this.ingest(record)\n"
+    },
+    {
+      "id": "MS18",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "unsubscribe no longer detaches the sink from the hub",
+      "find": "  unsubscribe(): void {\n    this.off()\n  }\n",
+      "replace": "  unsubscribe(): void {\n  }\n"
+    },
+    {
+      "id": "MS19",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "maxTenants validation is loosened (zero, negative, fractional and NaN are accepted)",
+      "find": "    if (typeof maxTenants !== 'number' || !Number.isSafeInteger(maxTenants) || maxTenants < 1) {\n",
+      "replace": "    if (typeof maxTenants !== 'number') {\n"
+    },
+    {
+      "id": "MS20",
+      "file": "src/tenant-state/metrics-sink.ts",
+      "note": "the __overflow__ bucket is not rendered",
+      "find": "    buckets.push([METRICS_OVERFLOW_TENANT, this.overflow])\n",
+      "replace": ""
+    }
+  ]
+}

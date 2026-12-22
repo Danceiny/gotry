@@ -820,6 +820,10 @@ echo
 echo "=== 106. AaaS MySQL 租约存储适配器(#674 决策 Q3,docs/rfc/aaas-rfc.md §4.2 与 §8.1;位于内核之外,state-ledger.ts 零 diff,hotel-be 真实库零触碰:MySqlLeaseStore 一行一租户,单事务 + SELECT ... FOR UPDATE 行锁,过期判定用 MySQL 服务端时间 UNIX_TIMESTAMP(NOW(3))*1000(行锁拿到之后才读时钟,不依赖调用方机器时钟),事务设为 READ COMMITTED 以免缺失行的间隙锁让两个副本在插入时死锁(输家拿 ER_DUP_ENTRY 重试,随后看见赢家的租约),acquire 仅当无记录或已过期才成功且 epoch n→n+1,持有中(含自己)抛 LeaseHeldError(带当前 record),renew 保持 epoch 且仅当前未过期持有者成功,release 立即过期且保留 epoch,markForgotten 仅当前持有者可抬高遗忘下限;存储级不变量由 MySQL 触发器承担(epoch 只能 +1、遗忘下限永不回退、租约行永不删除),schema 初始化为显式 ensureSchema()(构造不建表;真实证据:binlog 开启且无 SUPER 时建触发器被 ER_BINLOG_CREATE_ROUTINE_NEED_SUPER 拒,故 schema 归属仍是 F-4 未决事实);mysql2 3.27.0 精确钉版,池注入、零环境变量开关、类型级 import 使插件运行时不依赖 MySQL 驱动;离线契约断言始终可跑(schema 文本/保留字 key 处处加反引号/参数校验在任何 I/O 之前/错误映射纯函数),真实 MySQL 半套由 GOTRY_MYSQL_TEST_URL 门控,未设置时打印结构化 SKIP 并 exit 0(CI 无 MySQL),设置时全量跑 runLeaseStoreConformance(真实 sleep)+ 两个独立池并发 acquire 争用(每轮恰一赢家、epoch 严格递增)+ release/renew/forget 跨连接语义 + 服务端触发器拒绝违规语句 + 断连映射 LeaseStoreUnavailableError + 三个故意破坏的 store 让具名检查变红) ==="
 (cd ts && npx tsx scripts/mysql-lease-conformance-tests.ts) || FAIL=1
 
+echo
+echo "=== 107. AaaS 可观测 metrics sink(#674 A3,docs/rfc/aaas-rfc.md §4.5;位于内核之外,纯库、零第三方依赖、不改 observability.ts 既有语义:ObservabilityHub 的记录按租约键(HMAC 租户 id 与组织 id)与事件维度聚合,渲染为 Prometheus 文本导出 0.0.4——每个指标族都有 # HELP 与 # TYPE,样本行按标签值稳定排序,同输入逐字节相同;覆盖 router 事件按 type·围栏按 reason·配额拒绝按 scope 与 dimension·open-slot gauge·持久副本发布计数/失败计数/延迟 last 与 max;maxTenants 在构造时校验为正整数,之外的租户折叠进 __overflow__ 桶,非法或不带租约键形状的 key(原始 owner·路径·邮箱·URL)同样进 overflow,渲染里不出现任何非 HMAC 标识;sink 内部抛错被吞掉,不影响 hub 计数与层结果,unsubscribe 幂等;不读环境变量、不建连接、不写文件;另对 20 处守卫逐一变异均使套件变红(tenant-metrics-sink-mutations.json,由 mutation-check.ts 在临时克隆里执行);全离线,手摇时钟,隔离 mkdtemp,不碰任何共享状态) ==="
+(cd ts && npx tsx scripts/tenant-metrics-sink-tests.ts) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
