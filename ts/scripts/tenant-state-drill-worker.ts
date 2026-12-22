@@ -11,6 +11,8 @@
  * drain has to wait for, and then tries once more after the bracket, when the view has to refuse.
  *
  * TENANT_DRILL_SLOW_PUT_MS makes the object store slow to take an image, as a real one can be.
+ * TENANT_DRILL_SLOW_RENEW_MS makes the lease store slow to answer the renewal that follows a stall, so that a
+ * replica which was paused past its lease has only its local gate between it and a write until the store answers.
  */
 
 import { closeSync, openSync, writeSync } from 'node:fs'
@@ -18,7 +20,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DirDurableStore, type DurableStore } from '../src/tenant-state/durable-store.ts'
 import { LeaseHeldError } from '../src/tenant-state/errors.ts'
-import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
+import { SqliteLeaseStore, type LeaseGrant, type LeaseRecord, type LeaseStore } from '../src/tenant-state/lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
 
 const [stateRoot, leaseDb, durableDir, logDir, replicaId, organization, tenantA, tenantB] = process.argv.slice(2)
@@ -27,6 +29,36 @@ const SNAPSHOT_EVERY_MS = 120
 const RETRY_AFTER_HELD_MS = 150
 const DRAIN_WRITER_MS = 150
 const SLOW_PUT_MS = Number(process.env.TENANT_DRILL_SLOW_PUT_MS ?? 0)
+const SLOW_RENEW_MS = Number(process.env.TENANT_DRILL_SLOW_RENEW_MS ?? 0)
+/** A gap between two renewals of one tenant longer than the lease itself: the replica was paused past its lease. */
+const STALL_MS = 1_500
+const lastRenewalAt = new Map<string, number>()
+
+/**
+ * The reference lease store with a delay before the renewal that follows a stall. A replica paused past its lease
+ * wakes up to a store that does not answer at once; the store would refuse that renewal anyway, once another owner
+ * holds the lease, but until it answers the local gate is the only thing that keeps the replica from acknowledging
+ * a write.
+ */
+class SlowRenewals implements LeaseStore {
+  constructor(private readonly inner: LeaseStore, private readonly ms: number) {}
+
+  async renew(key: string, owner: string, epoch: number, ttlMs: number): Promise<LeaseGrant> {
+    const now = Date.now()
+    const stalled = now - (lastRenewalAt.get(key) ?? now) > STALL_MS
+    lastRenewalAt.set(key, now)
+    if (stalled) await sleep(this.ms)
+    return this.inner.renew(key, owner, epoch, ttlMs)
+  }
+
+  read(key: string): Promise<LeaseRecord | null> { return this.inner.read(key) }
+  acquire(key: string, owner: string, ttlMs: number): Promise<LeaseGrant> {
+    lastRenewalAt.set(key, Date.now())
+    return this.inner.acquire(key, owner, ttlMs)
+  }
+  release(key: string, owner: string, epoch: number): Promise<LeaseRecord> { return this.inner.release(key, owner, epoch) }
+  markForgotten(key: string, owner: string, epoch: number): Promise<LeaseRecord> { return this.inner.markForgotten(key, owner, epoch) }
+}
 
 /** The reference store with a delay before every image it takes, so an upload is a window and not an instant. */
 class SlowImages implements DurableStore {
@@ -50,7 +82,7 @@ function record(entry: Record<string, unknown>): void {
 const router = new TenantRouter({
   stateRoot,
   replicaId,
-  leases: new SqliteLeaseStore({ path: leaseDb }),
+  leases: SLOW_RENEW_MS > 0 ? new SlowRenewals(new SqliteLeaseStore({ path: leaseDb }), SLOW_RENEW_MS) : new SqliteLeaseStore({ path: leaseDb }),
   durable: SLOW_PUT_MS > 0 ? new SlowImages(new DirDurableStore(durableDir), SLOW_PUT_MS) : new DirDurableStore(durableDir),
   ttlMs: 1_500,
   marginMs: 400,

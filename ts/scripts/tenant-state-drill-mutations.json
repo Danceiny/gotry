@@ -1,0 +1,41 @@
+{
+  "suite": "scripts/tenant-state-drill-tests.ts",
+  "timeoutMs": 240000,
+  "mutations": [
+    {
+      "id": "TD1",
+      "file": "src/tenant-state/tenant-lease.ts",
+      "note": "本地闸: the monotonic fence never closes the write gate",
+      "find": "    if (this.clock.nowMs() >= this.fenceAtMs) this.refuse('lease_expired_locally')",
+      "replace": "    // TD1: the local fence is gone"
+    },
+    {
+      "id": "TD2",
+      "file": "src/tenant-state/lease-store.ts",
+      "note": "租约无 CAS: the store grants the lease to anyone, held or not",
+      "find": "      if (row && row.lease_until_ms > now) throw new LeaseHeldError(toRecord(row))",
+      "replace": "      if (false) throw new LeaseHeldError(toRecord(row))"
+    },
+    {
+      "id": "TD3",
+      "file": "src/tenant-state/lease-store.ts",
+      "note": "epoch 不前进: a takeover keeps the epoch it found",
+      "find": "      const epoch = row ? row.epoch + 1 : 1",
+      "replace": "      const epoch = row ? row.epoch : 1"
+    },
+    {
+      "id": "TD4",
+      "file": "src/tenant-state/epoch-copies.ts",
+      "note": "谱系取最旧: a restore starts from the oldest epoch instead of the newest lineage",
+      "find": "  const epochsWithEvidence = [...keysByEpoch.keys()].sort((a, b) => b - a)",
+      "replace": "  const epochsWithEvidence = [...keysByEpoch.keys()].sort((a, b) => a - b)"
+    },
+    {
+      "id": "TD5",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "交接不冲刷: a handoff releases the lease without its final image",
+      "find": "      this.setState('flushing')\n      await this.snapshot()",
+      "replace": "      this.setState('flushing')"
+    }
+  ]
+}

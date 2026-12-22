@@ -9,7 +9,8 @@
  * What it proves (all offline, on isolated roots, no network, no model):
  *   I1  the lease epochs of a tenant are consecutive: no epoch was granted twice or skipped;
  *   I2  each epoch has at most one writer;
- *   I3  no write is acknowledged after the next owner took the lease (the local gate works on a real clock);
+ *   I3  no write is acknowledged after the next owner took the lease (the local gate works on a real clock): the lease
+ *       store answers the renewal that follows a stall late, so a resumed owner has only its local gate left;
  *   I4  the restored ledger is intact, holds only this tenant, and is exactly the lineage the durable copies describe:
  *       every pinned snapshot holds exactly the writes acknowledged before it began, and nothing else is there;
  *   I5  a graceful handoff loses nothing, also from a consumer that keeps writing through the ledger it holds while the
@@ -84,7 +85,9 @@ function spawnReplica(): Replica {
   const child = spawn(process.execPath, ['--import', 'tsx', WORKER, join(root, 'nodes', id), leaseDb, durableDir, logDir, id, ORG, TENANT_A, TENANT_B], {
     cwd: TS_DIR,
     // A replica killed mid-snapshot cannot clean up its scratch directory, so it gets one inside the drill root.
-    env: { ...process.env, TMPDIR: join(root, 'tmp'), TENANT_DRILL_SLOW_PUT_MS: '40' },
+    // The lease store answers the renewal that follows a stall late, so that a replica paused past its lease has
+    // only its local gate between it and a write until the store answers.
+    env: { ...process.env, TMPDIR: join(root, 'tmp'), TENANT_DRILL_SLOW_PUT_MS: '40', TENANT_DRILL_SLOW_RENEW_MS: '2000' },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   const replica: Replica = {
