@@ -18,12 +18,15 @@
  * mysql2 connection URI (for example
  * `mysql://gotry:gotry@127.0.0.1:3306/gotry_lease_test`) and the suite runs it
  * for real. Without it the suite prints a structured skip and exits 0, so CI
- * stays green on a machine that has no MySQL.
+ * stays green on a machine that has no MySQL. A lease row is never deleted, so
+ * every run owns a fresh key namespace: a second run against the same database
+ * touches no row of the first and can be repeated as often as wanted.
  *
  * Run: cd ts && npx tsx scripts/mysql-lease-conformance-tests.ts
  */
 
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { createPool, type Pool } from 'mysql2/promise'
@@ -210,6 +213,11 @@ async function liveConformance(url: string): Promise<void> {
   try {
     await storeA.ensureSchema()
 
+    // A lease row is never deleted (that is the contract), so a second run against the
+    // same database must not reuse the keys of the first: every run owns a fresh namespace
+    // and touches no row of another run.
+    const run = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
+
     // The suite's clock is the server's clock, sampled once; the host clock only
     // carries it forward, and every wait is a real sleep.
     const offset = (await now()) - Date.now()
@@ -222,12 +230,12 @@ async function liveConformance(url: string): Promise<void> {
     }
 
     await check('B1 the MySQL binding passes every LeaseStore conformance check (real sleep)', async () => {
-      const failures = await runLeaseStoreConformance(subject, 'mysql')
+      const failures = await runLeaseStoreConformance(subject, `mysql-${run}`)
       assert.deepEqual(failures, [])
     })
 
     await check('B2 two independent pools contend for one tenant: one winner per round, the epoch strictly increases', async () => {
-      const key = 'contention/b2'
+      const key = `${run}/contention`
       let previousEpoch = 0
       for (let round = 0; round < 5; round += 1) {
         const results = await Promise.allSettled([
@@ -250,7 +258,7 @@ async function liveConformance(url: string): Promise<void> {
     })
 
     await check('B3 a release, a renewal and a forget are seen from another connection, and a stale caller is refused', async () => {
-      const key = 'cross-connection/b3'
+      const key = `${run}/cross-connection`
       const grant = await storeA.acquire(key, 'a', 5_000)
       assert.deepEqual(await storeB.read(key), grant.record, 'the other connection reads the same record')
       await assert.rejects(() => storeB.renew(key, 'b', grant.record.epoch, 5_000), LeaseLostError)
@@ -272,7 +280,7 @@ async function liveConformance(url: string): Promise<void> {
     })
 
     await check('B4 the server refuses an epoch that goes back or skips, a lower forgotten floor, and a deleted row', async () => {
-      const key = 'triggers/b4'
+      const key = `${run}/triggers`
       await storeA.acquire(key, 'a', 5_000)
       await storeA.markForgotten(key, 'a', 1)
       const conn = await poolA.getConnection()
@@ -322,13 +330,13 @@ async function liveConformance(url: string): Promise<void> {
         )
         return failures.map((failure) => failure.check)
       }
-      const evicting = await broken('evicting', (inner) => new EvictingLeaseStore(inner))
+      const evicting = await broken(`${run}-evicting`, (inner) => new EvictingLeaseStore(inner))
       assert.ok(evicting.includes('acquire is refused while another unexpired lease exists'), evicting.join(' | '))
       assert.ok(evicting.includes('acquire is refused for the current holder too'), evicting.join(' | '))
-      const flat = await broken('flat-epoch', (inner) => new FlatEpochLeaseStore(inner))
+      const flat = await broken(`${run}-flat-epoch`, (inner) => new FlatEpochLeaseStore(inner))
       assert.ok(flat.includes('epochs strictly increase and never repeat'), flat.join(' | '))
       assert.ok(flat.includes('an expired lease is taken at epoch + 1 and the old holder is refused everywhere'), flat.join(' | '))
-      const blind = await broken('token-blind', (inner) => new TokenBlindRenewLeaseStore(inner))
+      const blind = await broken(`${run}-token-blind`, (inner) => new TokenBlindRenewLeaseStore(inner))
       assert.ok(blind.includes('renew by another owner or for another epoch is refused'), blind.join(' | '))
       assert.ok(blind.includes('an expired lease is taken at epoch + 1 and the old holder is refused everywhere'), blind.join(' | '))
     })
