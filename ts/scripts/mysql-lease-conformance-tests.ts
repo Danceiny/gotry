@@ -15,12 +15,21 @@
  *      that turn named checks red, so the checks are not green by construction.
  *
  * B needs a server and is skipped without one: set `GOTRY_MYSQL_TEST_URL` to a
- * mysql2 connection URI (for example
- * `mysql://gotry:gotry@127.0.0.1:3306/gotry_lease_test`) and the suite runs it
- * for real. Without it the suite prints a structured skip and exits 0, so CI
- * stays green on a machine that has no MySQL. A lease row is never deleted, so
- * every run owns a fresh key namespace: a second run against the same database
- * touches no row of the first and can be repeated as often as wanted.
+ * mysql2 connection URI and the suite runs it for real. A stock MySQL 8.0 or
+ * 8.4 authenticates with `caching_sha2_password`, and over a connection without
+ * TLS mysql2 refuses to fetch the server's RSA public key, so the handshake
+ * fails with PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED (the binding reports that as
+ * LeaseStoreUnavailableError, which is the right answer: the store was not
+ * reached). A local server without TLS therefore needs
+ * `mysql://gotry:gotry@127.0.0.1:3306/gotry_lease_test?allowPublicKeyRetrieval=true`,
+ * or a pinned `serverPublicKey`, or TLS. A production connection uses TLS and
+ * never sets that flag: a public key fetched over a plain connection cannot be
+ * verified, so anyone on the path could substitute their own and recover the
+ * password. Without the variable the suite prints a structured skip and exits 0,
+ * so CI stays green on a machine that has no MySQL. A lease row is never
+ * deleted, so every run owns a fresh key namespace: a second run against the
+ * same database touches no row of the first and can be repeated as often as
+ * wanted.
  *
  * Run: cd ts && npx tsx scripts/mysql-lease-conformance-tests.ts
  */
