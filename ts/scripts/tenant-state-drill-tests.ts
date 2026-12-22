@@ -151,6 +151,48 @@ function readLogs(): Entry[] {
 const acksIn = (label: string, epoch: number): number => readLogs().filter(e => e.t === 'ack' && e.tenant === label && e.epoch === epoch).length
 const epochOf = async (key: string): Promise<number> => (await leases.read(key))?.epoch ?? 0
 
+/**
+ * The `covered` sample of every snapshot of one tenant that was published, by epoch and sequence number.
+ *
+ * A sample belongs to the snapshot that was taken for it, and only the sequence number says which one that is. An
+ * attempt that failed to publish leaves no number behind (the next attempt takes the number it would have had),
+ * and the final flush of a handoff takes a number without a sample at all. A sample read by its position among
+ * the attempts is therefore the sample of another snapshot as soon as one attempt fails in the middle of an epoch.
+ */
+function coveredSamples(logs: readonly Entry[], label: string): Map<number, Map<number, number>> {
+  const samples = new Map<number, Map<number, number>>()
+  for (const entry of logs) {
+    if (entry.t !== 'snap' || entry.tenant !== label || entry.epoch === undefined || entry.seq === undefined || entry.covered === undefined) continue
+    const bySeq = samples.get(entry.epoch) ?? new Map<number, number>()
+    if (!bySeq.has(entry.seq)) bySeq.set(entry.seq, entry.covered)
+    samples.set(entry.epoch, bySeq)
+  }
+  return samples
+}
+
+/**
+ * Pins the bookkeeping I4 reads the samples with, on the shape that turned main red on Node 22 (run 50967872886):
+ * an attempt that failed to publish in the middle of an epoch, and a handoff flush that took the next number
+ * without a sample of its own. Read by position, the flush was given the sample of the attempt before it.
+ */
+function checkSampleBookkeeping(): void {
+  const probe: Entry[] = [
+    { t: 'snap-start', replica: 'w1', wall: 1, tenant: 'a', epoch: 3, covered: 20 },
+    { t: 'snap', replica: 'w1', wall: 2, tenant: 'a', epoch: 3, seq: 1, covered: 20 },
+    { t: 'snap-start', replica: 'w1', wall: 3, tenant: 'a', epoch: 3, covered: 40 },
+    { t: 'snap-failed', replica: 'w1', wall: 4, tenant: 'a', epoch: 3, code: 'GOTRY_TENANT_FENCED' },
+    { t: 'snap-start', replica: 'w1', wall: 5, tenant: 'a', epoch: 3, covered: 60 },
+    { t: 'snap', replica: 'w1', wall: 6, tenant: 'a', epoch: 3, seq: 2, covered: 60 },
+    { t: 'snap-start', replica: 'w2', wall: 7, tenant: 'b', epoch: 1, covered: 9 },
+    { t: 'snap', replica: 'w2', wall: 8, tenant: 'b', epoch: 1, seq: 1, covered: 9 },
+  ]
+  const a = coveredSamples(probe, 'a')
+  eq(a.get(3)?.get(1), 20, 'I4 a sample is read by the sequence number of the snapshot it was taken for')
+  eq(a.get(3)?.get(2), 60, 'I4 an attempt that failed to publish takes no number, so the next snapshot keeps its own sample')
+  eq(a.get(3)?.get(3), undefined, 'I4 the final flush of a handoff has no sample of its own and is given no other one')
+  eq(coveredSamples(probe, 'b').get(1)?.get(1), 9, 'I4 the samples of another tenant are not read')
+}
+
 async function crash(replica: Replica): Promise<void> {
   replica.child.kill('SIGKILL')
   await replica.exited
@@ -223,6 +265,7 @@ try {
 
   // ---- verification --------------------------------------------------------------------------------------
   console.log('-- verification: a fresh replica takes each tenant over and the ledger is compared with the logs')
+  checkSampleBookkeeping()
   const verifier = new TenantRouter({
     stateRoot: join(root, 'verifier'), replicaId: 'verifier', leases, durable, ttlMs: 1_500, marginMs: 400, autoRenew: true,
   })
@@ -277,10 +320,7 @@ try {
       const base = JSON.parse(Buffer.from(baseBytes).toString('utf8')) as { from: { epoch: number; seq: number } | null }
       cursor = base.from
     }
-    const startsByEpoch = new Map<number, number[]>()
-    for (const entry of logs) {
-      if (entry.t === 'snap-start' && entry.tenant === label) startsByEpoch.set(entry.epoch as number, [...startsByEpoch.get(entry.epoch as number) ?? [], entry.covered as number])
-    }
+    const samples = coveredSamples(logs, label)
     const expected = new Set<string>()
     const writesInChain = new Map<number, number>()
     let previousEvents = 0
@@ -291,7 +331,9 @@ try {
       const written = manifest.events - previousEvents
       previousEvents = manifest.events
       writesInChain.set(link.epoch, written)
-      const covered = startsByEpoch.get(link.epoch)?.[link.seq - 1]
+      const covered = samples.get(link.epoch)?.get(link.seq)
+      // The final flush of a handoff has no sample: it is taken by the router, after the drain, and I5 holds it to
+      // every acknowledged write of its epoch instead.
       if (covered !== undefined) {
         eq(written, covered, `I4 tenant ${label}: e${link.epoch}/snap-${link.seq} holds exactly the ${covered} writes acknowledged before it began`)
         checkedLinks += 1
