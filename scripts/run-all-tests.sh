@@ -824,6 +824,10 @@ echo
 echo "=== 107. AaaS 可观测 metrics sink(#674 A3,docs/rfc/aaas-rfc.md §4.5;位于内核之外,纯库、零第三方依赖、不改 observability.ts 既有语义:ObservabilityHub 的记录按租约键(HMAC 租户 id 与组织 id)与事件维度聚合,渲染为 Prometheus 文本导出 0.0.4——每个指标族都有 # HELP 与 # TYPE,样本行按标签值稳定排序,同输入逐字节相同;覆盖 router 事件按 type·围栏按 reason·配额拒绝按 scope 与 dimension·open-slot gauge·持久副本发布计数/失败计数/延迟 last 与 max;maxTenants 在构造时校验为正整数,之外的租户折叠进 __overflow__ 桶,非法或不带租约键形状的 key(原始 owner·路径·邮箱·URL)同样进 overflow,渲染里不出现任何非 HMAC 标识;sink 内部抛错被吞掉,不影响 hub 计数与层结果,unsubscribe 幂等;不读环境变量、不建连接、不写文件;另对 20 处守卫逐一变异均使套件变红(tenant-metrics-sink-mutations.json,由 mutation-check.ts 在临时克隆里执行);全离线,手摇时钟,隔离 mkdtemp,不碰任何共享状态) ==="
 (cd ts && npx tsx scripts/tenant-metrics-sink-tests.ts) || FAIL=1
 
+echo
+echo "=== 108. AaaS S3 兼容持久副本绑定(#674 决策 Q4,docs/rfc/aaas-rfc.md §4.3;位于内核之外,state-ledger.ts 零 diff,零新增第三方依赖:S3DurableStore 是 DurableStore 契约的对象存储形态,键与前缀校验复用目录实现的 assertDurableKey/assertDurablePrefix/assertDurableDeletePrefix;唯一的写是带 If-None-Match: "*" 的条件 PUT(200/201 创建·412 与 409 报告键已存在·其它状态码一律 DurableStoreUnavailableError,没有无条件覆盖写这种退路),读取 200 返回原字节·404 返回 null(写明 NoSuchBucket 的 404 是故障而不是缺键),列举沿 ListObjectsV2 的 ContinuationToken 翻页取全并排序,按前缀删除先校验整段前缀再列举、以每批至多 1000 个键调用 DeleteObjects 并在任何一批报错时整次失败;SigV4 由 node:crypto 自算(规范化请求·待签字符串·派生密钥·HMAC,体哈希进 x-amz-content-sha256,时间进 x-amz-date),HTTP 用平台自带 fetch;每个请求有注入的截止时间 timeoutMs(AbortController 一直生效到读完响应体,超时·连接失败·异常状态码均抛 DurableStoreUnavailableError 并带 cause,失败信息不泄漏凭据),不重试、不跟随重定向;endpoint·桶·region·凭据·寻址方式(path / virtual-host)·截止时间全部显式注入,产品代码零环境变量,不做桶的自动创建;离线契约断言始终可跑(公开 AWS SigV4 测试向量与五个由独立签名器 botocore 钉住字节的 S3 请求·请求形状·任何 I/O 之前的键校验·状态码映射纯函数·凭据不泄漏·截止时间·翻页·批量删除,对着回环 HTTP 服务器),真实半套由 GOTRY_S3_TEST_ENDPOINT 门控,未设置时打印结构化 SKIP 并 exit 0(CI 无对象存储),设置时跑完整 runDurableStoreConformance + 第二次 putIfAbsent 同一键返回 false 且字节仍是第一次的 + list 翻页(>1000 个对象)+ deletePrefix 只删整段前缀不碰 acme2/ + 不可达·静默·缺桶均在截止时间内报不可用且不建桶 + 一个忽略条件头的故意写坏的绑定让具名检查变红;GOTRY_S3_TEST_EXPECT_UNAVAILABLE=1 是「存储已停」的故障形态) ==="
+(cd ts && npx tsx scripts/s3-durable-store-tests.ts) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
