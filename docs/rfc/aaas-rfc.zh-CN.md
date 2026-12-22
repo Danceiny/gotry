@@ -148,6 +148,7 @@ lease record: { key: "<org_id>/<tenant_id>", owner: <replica_id>, epoch: <int>, 
 | D-a 异步 | 把每个租户文件流式复制到 S3 兼容存储（Litestream 一类）；恢复 = 最新快照加 WAL | 故障时刻的复制延迟；只有时钟偏差超出自我隔离 margin 时才会更多 | **A1–A3 推荐**，前提是写路径仍封存 |
 | D-b 确认即持久 | 只有在已提交的变更经 epoch 条件追加、持久落到异地之后，才回复 BFF | 已确认写入为零，与时钟无关 | **在 AaaS 上启封 M5 之前必须具备** |
 
+- **S3 兼容绑定（Q4）。** `S3DurableStore`（`ts/src/tenant-state/s3-durable-store.ts`）是 `DurableStore` 契约的对象存储形态：唯一的写是带 `If-None-Match: "*"` 的 `PUT`，每个请求都有截止时间且绝不重试，不建桶、不读任何环境变量，按前缀删除是「列举 + `DeleteObjects`（每批至多 1000 个键）」，任何一批被拒都响亮失败。它已在真实的 S3 兼容服务器上通过 A1 一致性检查（run-all §108；真实半套由 `GOTRY_S3_TEST_ENDPOINT` 门控，未设置时打印结构化 SKIP）。条件写是硬要求：绑定没有无条件覆盖的退路，忽略条件头的服务器由一致性检查发现，而不是由绑定自己发现。事实项 F-3 仍未决：hotelbyte 的存储是否支持条件写、Litestream 能否在其上把动态的租户文件集合复制到按 epoch 区分的路径，决定这个绑定可以跑在哪里。
 - **为什么现在 D-a 就够。** 写路径封存期间不存在涉及资金的状态。有风险的数据是最后几秒的规划轮次，BFF 可以用同一 request key 重放。
 - **为什么 D-a 止步于 M5。** 若在供应商调用之后丢失已持久化的 `dispatching` claim，intent 会被重新排队，从而可能二次预订。[WriteGate 设计](../design/write-gate-production-design.zh-CN.md) §5.3 恰恰禁止这一点。
 - **为什么 D-b 需要改账本。** 当下并非每个权威行都是事件。`workflow_steps` 的 intent 与 done 行变化时不产生事件，所以只复制事件的副本恢复出的 run 会缺少步骤结果。D-b 因此需要页级捕获或事件完备的步骤日志，两者都会动到内核。
@@ -275,7 +276,7 @@ C2 是 hotel-be 的部署约束，不是 ADR。A3 边界 ADR 为 gotry 层取代
 | Q1 | 是否把「按租户 keyed 单写者」作为 ADR-15 重新表述后的边界？ | 是 |
 | Q2 | 账本 owner 是否为人，principal scope 作为属性？ | 是 |
 | Q3 | 用哪个租约存储？ | hotel-be MySQL，每租户一行；适配器 `MySqlLeaseStore`（`ts/src/tenant-state/mysql-lease-store.ts`）已写好，并在真实 MySQL 上通过 A1 租约一致性套件（`ts/scripts/mysql-lease-conformance-tests.ts`，真实半套由 `GOTRY_MYSQL_TEST_URL` 门控）；部署遵循已定 F-4：特权 DBA 或迁移角色负责 schema，应用角色只有 DML 权限 |
-| Q4 | 用哪种持久性模式？ | A3 之前用 D-a，在总纲修订后引入 Litestream；AaaS 上 M5 之前具备 D-b |
+| Q4 | 用哪种持久性模式？ | A3 之前用 D-a，在总纲修订后引入 Litestream；AaaS 上 M5 之前具备 D-b。持久副本的 S3 兼容绑定 `S3DurableStore` 已写出，并在真实的 S3 兼容服务器上通过 A1 一致性检查（run-all §108，真实半套由 `GOTRY_S3_TEST_ENDPOINT` 门控）；F-3 仍未决，因此尚未为任何部署选定存储 |
 | Q5 | 用哪种拓扑？ | 专用内网层，加一条新的边界 ADR |
 | Q6 | AaaS v1 的范围是什么？ | 先做 `gotry-backend` 服务面；托管的对话式 agent 之后单独决策 |
 | Q7 | 现有按节点的 `local` 账本怎么办？ | 只读归档；不迁移 |
