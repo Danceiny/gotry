@@ -21,8 +21,14 @@
  * suite runs it for real. `GOTRY_S3_TEST_BUCKET` (default `gotry-s3-durable-test`), `GOTRY_S3_TEST_REGION`
  * (default `us-east-1`), `GOTRY_S3_TEST_ACCESS_KEY_ID` / `GOTRY_S3_TEST_SECRET_ACCESS_KEY` (default `test` /
  * `test`), `GOTRY_S3_TEST_SESSION_TOKEN`, `GOTRY_S3_TEST_ADDRESSING` (`path`, the default, or `virtual-host`)
- * and `GOTRY_S3_TEST_SERVER` (a label for the evidence line) complete the configuration. The bucket is created
- * by the suite if it is not there, with a signed request the product never makes. None of these variables is
+ * and `GOTRY_S3_TEST_SERVER` (a label for the evidence line) complete the configuration. `virtual-host` needs
+ * a host name in the endpoint (for example `http://localhost:9000`): with one, B1–B4, B6 and the missing-bucket
+ * probe of B5 run against the real server in that style. The two loopback probes of B5 (a closed port, a silent
+ * server) always run in `path`, whatever the variable says, because a loopback IP cannot be addressed
+ * virtual-host and what they prove is the deadline. An endpoint whose host is an IP address together with
+ * `virtual-host`, or any other value of the variable, is refused with a structured line and exit 1, not with a
+ * stack trace. The bucket is created by the suite if it is not there, with a signed request the product never
+ * makes. None of these variables is
  * read by the product runtime: the binding takes its endpoint, bucket, region, credentials, addressing style
  * and deadline by injection. Without the endpoint variable the suite prints a structured skip and exits 0, so
  * CI stays green on a machine that has no object store. Every run owns a fresh key namespace and removes it
@@ -722,11 +728,18 @@ interface LiveConfig {
   readonly server: string
 }
 
-function liveConfig(): LiveConfig | null {
+/** The live configuration, or the reason it is refused. A refusal is a structured answer, never a stack trace. */
+type LiveSetup = { readonly config: LiveConfig } | { readonly refusal: string }
+
+function liveSetup(): LiveSetup | null {
   const endpoint = process.env.GOTRY_S3_TEST_ENDPOINT
   if (!endpoint) return null
+  const addressing = process.env.GOTRY_S3_TEST_ADDRESSING ?? 'path'
+  if (addressing !== 'path' && addressing !== 'virtual-host') {
+    return { refusal: `GOTRY_S3_TEST_ADDRESSING is "path" or "virtual-host", got ${JSON.stringify(addressing)}` }
+  }
   const sessionToken = process.env.GOTRY_S3_TEST_SESSION_TOKEN
-  return {
+  const config: LiveConfig = {
     endpoint,
     bucket: process.env.GOTRY_S3_TEST_BUCKET ?? 'gotry-s3-durable-test',
     region: process.env.GOTRY_S3_TEST_REGION ?? 'us-east-1',
@@ -735,9 +748,19 @@ function liveConfig(): LiveConfig | null {
       secretAccessKey: process.env.GOTRY_S3_TEST_SECRET_ACCESS_KEY ?? 'test',
       ...(sessionToken ? { sessionToken } : {}),
     },
-    addressing: process.env.GOTRY_S3_TEST_ADDRESSING === 'virtual-host' ? 'virtual-host' : 'path',
+    addressing,
     server: process.env.GOTRY_S3_TEST_SERVER ?? 'unspecified',
   }
+  try {
+    resolveS3Target(liveOptions(config))
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+    const hint = addressing === 'virtual-host'
+      ? '; name a host in GOTRY_S3_TEST_ENDPOINT (for example http://localhost:9000) or use path addressing'
+      : ''
+    return { refusal: `the live configuration is not one the binding can sign for: ${error.message}${hint}` }
+  }
+  return { config }
 }
 
 function liveOptions(config: LiveConfig, overrides: Partial<S3DurableStoreOptions> = {}): S3DurableStoreOptions {
@@ -797,6 +820,15 @@ async function outageEvidence(config: LiveConfig): Promise<Record<string, number
     assert.ok(elapsed[name] <= 2_000 + 1_000, `${name} settled after ${elapsed[name]} ms, past its 2000 ms deadline`)
   }
   return elapsed
+}
+
+/**
+ * An outage probe against a loopback server. It reaches a loopback IP, and the binding refuses virtual-host
+ * addressing on an IP host, so it always runs in `path`, whatever `GOTRY_S3_TEST_ADDRESSING` says. What it
+ * proves is the deadline; the configured style is exercised by B1–B4, B6 and the missing-bucket probe of B5.
+ */
+function loopbackProbe(config: LiveConfig, endpoint: string): LiveConfig {
+  return { ...config, endpoint, addressing: 'path' }
 }
 
 async function liveConformance(config: LiveConfig): Promise<Record<string, unknown>> {
@@ -865,14 +897,15 @@ async function liveConformance(config: LiveConfig): Promise<Record<string, unkno
     const closed = await startLoopback()
     const origin = closed.origin
     await closed.close()
-    const refused = await outageEvidence({ ...config, endpoint: origin })
+    const refused = await outageEvidence(loopbackProbe(config, origin))
     for (const [name, ms] of Object.entries(refused)) assert.ok(ms < 10_000, `${name} took ${ms} ms against a closed port`)
     evidence.closed_port_ms = refused
+    evidence.outage_probe_addressing = 'path'
 
     const silent = await startLoopback()
     try {
       silent.reply(() => { /* never answers */ })
-      const hung = await outageEvidence({ ...config, endpoint: silent.origin })
+      const hung = await outageEvidence(loopbackProbe(config, silent.origin))
       for (const [name, ms] of Object.entries(hung)) {
         assert.ok(ms >= 1_900 && ms < 4_000, `${name} settled after ${ms} ms against a silent server`)
       }
@@ -909,13 +942,17 @@ async function liveConformance(config: LiveConfig): Promise<Record<string, unkno
 
 await offlineContract()
 const offlineChecks = passed
-const config = liveConfig()
+const setup = liveSetup()
 
-if (config && process.env.GOTRY_S3_TEST_EXPECT_UNAVAILABLE === '1') {
-  const elapsed = await outageEvidence(config)
+if (setup !== null && 'refusal' in setup) {
+  console.log(`s3-durable-store-tests: ${passed} offline checks passed; the live half was refused`)
+  console.log(JSON.stringify({ suite: SUITE, status: 'refused', reason: setup.refusal, offline_checks: offlineChecks, live_checks: 0 }))
+  process.exitCode = 1
+} else if (setup !== null && process.env.GOTRY_S3_TEST_EXPECT_UNAVAILABLE === '1') {
+  const elapsed = await outageEvidence(setup.config)
   console.log(`s3-durable-store-tests: ${passed} checks passed (outage mode)`)
   console.log(JSON.stringify({ suite: SUITE, status: 'passed', mode: 'expect-unavailable', offline_checks: offlineChecks, elapsed_ms: elapsed }))
-} else if (!config) {
+} else if (setup === null) {
   console.log(`s3-durable-store-tests: ${passed} offline checks passed`)
   console.log(JSON.stringify({
     suite: SUITE,
@@ -925,7 +962,7 @@ if (config && process.env.GOTRY_S3_TEST_EXPECT_UNAVAILABLE === '1') {
     live_checks: 0,
   }))
 } else {
-  const evidence = await liveConformance(config)
+  const evidence = await liveConformance(setup.config)
   console.log(`s3-durable-store-tests: ${passed} checks passed`)
   console.log(JSON.stringify({ suite: SUITE, status: 'passed', offline_checks: offlineChecks, live_checks: passed - offlineChecks, ...evidence }))
 }
