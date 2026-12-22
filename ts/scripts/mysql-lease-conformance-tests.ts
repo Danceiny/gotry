@@ -6,16 +6,26 @@
  *   A  the contract of the binding that needs no server: the schema text and the
  *      invariants it hands to the database, the parameter rules (refused before
  *      the store is touched), and the mapping of a driver failure onto an
- *      availability failure. This half always runs.
+ *      availability failure. It also runs the DBA DDL printer and proves that
+ *      every adapter statement reaches both stdout and a redirected file. This
+ *      half always runs.
  *   B  the binding over a real MySQL: the same conformance suite the reference
  *      SQLite store passes, with real sleeps instead of a fake clock; two
  *      independent pools contending for one tenant; release, renewal and forget
  *      seen from another connection; the server's own triggers refusing a rogue
  *      statement; an unreachable server; and three deliberately broken stores
  *      that turn named checks red, so the checks are not green by construction.
+ *      In the two-role mode it also proves the DML-only grants, binary logging
+ *      with trusted routine creation off, and a refused application DDL call.
  *
  * B needs a server and is skipped without one: set `GOTRY_MYSQL_TEST_URL` to a
- * mysql2 connection URI and the suite runs it for real. A stock MySQL 8.0 or
+ * mysql2 connection URI and the suite runs it for real. To exercise the decided
+ * F-4 ownership boundary, also set `GOTRY_MYSQL_TEST_SCHEMA_URL` to a privileged
+ * migration connection. That connection alone runs `ensureSchema()`; the normal
+ * URL must identify a role with only SELECT, INSERT and UPDATE grants, and every
+ * lease operation then runs through that role. Without the schema variable the
+ * original single-role behaviour is unchanged. Neither variable is read by the
+ * product runtime. A stock MySQL 8.0 or
  * 8.4 authenticates with `caching_sha2_password`, and over a connection without
  * TLS mysql2 refuses to fetch the server's RSA public key, so the handshake
  * fails with PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED (the binding reports that as
@@ -35,10 +45,14 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { createPool, type Pool } from 'mysql2/promise'
+import { createPool, type Pool, type RowDataPacket } from 'mysql2/promise'
 
 import { LeaseHeldError, LeaseLostError, LeaseStoreUnavailableError } from '../src/tenant-state/errors.ts'
 import type { LeaseGrant, LeaseRecord, LeaseStore } from '../src/tenant-state/lease-store.ts'
@@ -209,23 +223,123 @@ async function offlineContract(): Promise<void> {
     await assert.rejects(() => dead.read('k'), LeaseStoreUnavailableError)
     await assert.rejects(() => dead.acquire('k', 'a', TTL), LeaseStoreUnavailableError)
   })
+
+  await check('A7 the DBA DDL printer emits every adapter statement and its stdout redirects to a file', () => {
+    const cwd = new URL('..', import.meta.url)
+    const args = ['tsx', 'scripts/print-mysql-lease-ddl.ts']
+    const direct = spawnSync('npx', args, { cwd, encoding: 'utf8' })
+    if (direct.error) throw direct.error
+    assert.equal(direct.status, 0, direct.stderr)
+    assert.equal(direct.stderr, '')
+    const statements = [...MYSQL_LEASE_SCHEMA_STATEMENTS, ...MYSQL_LEASE_TRIGGERS.map((trigger) => trigger.statement)]
+    for (const statement of statements) {
+      assert.ok(direct.stdout.includes(statement), `the printer omitted: ${statement.split('\n')[0]}`)
+    }
+
+    const temporary = mkdtempSync(join(tmpdir(), 'gotry-mysql-lease-ddl-'))
+    try {
+      const output = join(temporary, 'leases.sql')
+      const descriptor = openSync(output, 'w')
+      try {
+        const redirected = spawnSync('npx', args, { cwd, encoding: 'utf8', stdio: ['ignore', descriptor, 'pipe'] })
+        if (redirected.error) throw redirected.error
+        assert.equal(redirected.status, 0, redirected.stderr)
+        assert.equal(redirected.stderr, '')
+      } finally {
+        closeSync(descriptor)
+      }
+      assert.equal(readFileSync(output, 'utf8'), direct.stdout, 'the redirected file is byte-for-byte the stdout DDL')
+    } finally {
+      rmSync(temporary, { recursive: true, force: true })
+    }
+  })
 }
 
-async function liveConformance(url: string): Promise<void> {
+async function liveConformance(url: string, schemaUrl: string | undefined): Promise<Record<string, string | string[]>> {
   console.log('-- B the binding over a real MySQL')
   const poolA = createPool(url)
   const poolB = createPool(url)
+  const schemaPool = schemaUrl ? createPool(schemaUrl) : null
   const storeA = new MySqlLeaseStore({ pool: poolA })
   const storeB = new MySqlLeaseStore({ pool: poolB })
   const now = async (): Promise<number> => storeA.nowMs()
+  const evidence: Record<string, string | string[]> = {
+    schema_mode: schemaPool ? 'privileged-schema-dml-application' : 'application-also-owns-schema',
+  }
 
   try {
-    await storeA.ensureSchema()
+    // With a schema URL the migration owner creates the tables and triggers;
+    // without it the suite keeps its original single-role behaviour.
+    if (schemaPool) await new MySqlLeaseStore({ pool: schemaPool }).ensureSchema()
+    else await storeA.ensureSchema()
 
     // A lease row is never deleted (that is the contract), so a second run against the
     // same database must not reuse the keys of the first: every run owns a fresh namespace
     // and touches no row of another run.
     const run = `${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
+
+    if (schemaPool) {
+      await check('B0 the application role has DML only, binary logging is on and trigger creation is not trusted', async () => {
+        const conn = await poolA.getConnection()
+        try {
+          const [serverRows] = await conn.query<RowDataPacket[]>(
+            'SELECT VERSION() AS version, @@global.log_bin AS log_bin, @@global.log_bin_trust_function_creators AS trust',
+          )
+          const server = serverRows[0]
+          assert.ok(server, 'the server answered its binary-logging settings')
+          assert.equal(Number(server.log_bin), 1, 'binary logging must be on for this evidence')
+          assert.equal(Number(server.trust), 0, 'log_bin_trust_function_creators must stay off')
+          evidence.mysql_version = String(server.version)
+
+          const [grantRows] = await conn.query<RowDataPacket[]>('SHOW GRANTS')
+          const grants = grantRows.map((row) => String(Object.values(row)[0]))
+          const dataGrants = grants.filter((grant) => !/^GRANT USAGE ON \*\.\*/i.test(grant))
+          assert.ok(dataGrants.length > 0, `the application role has no table grants: ${grants.join(' | ')}`)
+          const granted = new Set<string>()
+          for (const grant of dataGrants) {
+            const match = /^GRANT (.+?) ON /i.exec(grant)
+            assert.ok(match, `unexpected grant shape: ${grant}`)
+            for (const privilege of match[1].split(',').map((value) => value.trim().toUpperCase())) {
+              granted.add(privilege)
+            }
+          }
+          assert.deepEqual([...granted].sort(), ['INSERT', 'SELECT', 'UPDATE'], grants.join(' | '))
+          evidence.application_grants = grants
+          console.log(`     mysql ${server.version}; ${grants.join(' | ')}`)
+        } finally {
+          conn.release()
+        }
+
+        const [triggerRows] = await schemaPool.query<RowDataPacket[]>(
+          'SELECT TRIGGER_NAME AS name FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN (?, ?, ?)',
+          MYSQL_LEASE_TRIGGERS.map((trigger) => trigger.name),
+        )
+        assert.deepEqual(
+          triggerRows.map((row) => String(row.name)).sort(),
+          MYSQL_LEASE_TRIGGERS.map((trigger) => trigger.name).sort(),
+          'the privileged schema owner created every invariant trigger',
+        )
+      })
+
+      await check('B0b the application role cannot create a trigger while trigger creation is not trusted', async () => {
+        const conn = await poolA.getConnection()
+        const triggerName = `gotry_app_trigger_${run.replaceAll('-', '_')}`
+        const statement = MYSQL_LEASE_TRIGGERS[0].statement.replace('leases_epoch_forward_only', triggerName)
+        try {
+          await assert.rejects(
+            () => conn.query(statement),
+            (error: unknown) => {
+              const driver = error as { code?: string; errno?: number; message?: string }
+              assert.equal(driver.code, 'ER_BINLOG_CREATE_ROUTINE_NEED_SUPER', driver.message)
+              assert.equal(driver.errno, 1419, driver.message)
+              return true
+            },
+          )
+        } finally {
+          conn.release()
+        }
+      })
+    }
 
     // The suite's clock is the server's clock, sampled once; the host clock only
     // carries it forward, and every wait is a real sleep.
@@ -238,7 +352,9 @@ async function liveConformance(url: string): Promise<void> {
       now: (): number => Date.now() + offset,
     }
 
-    await check('B1 the MySQL binding passes every LeaseStore conformance check (real sleep)', async () => {
+    await check(schemaPool
+      ? 'B1 the DML-only application role passes every LeaseStore conformance check (real sleep)'
+      : 'B1 the MySQL binding passes every LeaseStore conformance check (real sleep)', async () => {
       const failures = await runLeaseStoreConformance(subject, `mysql-${run}`)
       assert.deepEqual(failures, [])
     })
@@ -306,7 +422,27 @@ async function liveConformance(url: string): Promise<void> {
           () => conn.query('UPDATE leases SET forgotten_at_epoch = 0 WHERE `key` = ?', [key]),
           /never moves back/,
         )
-        await assert.rejects(() => conn.query('DELETE FROM leases WHERE `key` = ?', [key]), /never deleted/)
+        if (schemaPool) {
+          // The application role has no DELETE grant. Separately prove that even
+          // the privileged schema owner is stopped by the no-delete trigger.
+          await assert.rejects(
+            () => conn.query('DELETE FROM leases WHERE `key` = ?', [key]),
+            (error: unknown) => {
+              const driver = error as { code?: string; errno?: number; message?: string }
+              assert.equal(driver.code, 'ER_TABLEACCESS_DENIED_ERROR', driver.message)
+              assert.equal(driver.errno, 1142, driver.message)
+              return true
+            },
+          )
+          const schemaConn = await schemaPool.getConnection()
+          try {
+            await assert.rejects(() => schemaConn.query('DELETE FROM leases WHERE `key` = ?', [key]), /never deleted/)
+          } finally {
+            schemaConn.release()
+          }
+        } else {
+          await assert.rejects(() => conn.query('DELETE FROM leases WHERE `key` = ?', [key]), /never deleted/)
+        }
       } finally {
         conn.release()
       }
@@ -352,13 +488,17 @@ async function liveConformance(url: string): Promise<void> {
   } finally {
     await poolA.end()
     await poolB.end()
+    if (schemaPool) await schemaPool.end()
   }
+  return evidence
 }
 
 const url = process.env.GOTRY_MYSQL_TEST_URL
+const schemaUrl = process.env.GOTRY_MYSQL_TEST_SCHEMA_URL
 await offlineContract()
 const offlineChecks = passed
 if (!url) {
+  console.log(`mysql-lease-conformance-tests: ${passed} offline checks passed`)
   console.log(
     JSON.stringify({
       suite: SUITE,
@@ -369,7 +509,13 @@ if (!url) {
     }),
   )
 } else {
-  await liveConformance(url)
-  console.log(JSON.stringify({ suite: SUITE, status: 'passed', offline_checks: offlineChecks, live_checks: passed - offlineChecks }))
+  const evidence = await liveConformance(url, schemaUrl)
+  console.log(`mysql-lease-conformance-tests: ${passed} checks passed`)
+  console.log(JSON.stringify({
+    suite: SUITE,
+    status: 'passed',
+    offline_checks: offlineChecks,
+    live_checks: passed - offlineChecks,
+    ...evidence,
+  }))
 }
-console.log(`mysql-lease-conformance-tests: ${passed} checks passed`)

@@ -22,18 +22,20 @@
  *     both find no row for a tenant deadlock on the insert. At READ COMMITTED
  *     the loser of that insert gets a duplicate-key error instead, retries, and
  *     then sees the winner's lease: exactly one holder, one epoch higher.
- *   - The schema is not created behind anyone's back. `ensureSchema()` is an
- *     explicit call, and who owns the table in hotel-be's MySQL is still open
- *     fact F-4 of the AaaS RFC (`docs/rfc/aaas-rfc.md` §8.2).
+ *   - The schema is not created behind anyone's back. F-4 of the AaaS RFC was
+ *     decided by the owner on 2026-12-22: a DBA or migration script owns the
+ *     tables and invariant triggers, and calls `ensureSchema()` with a
+ *     privileged role. The application role only reads and writes (`SELECT`,
+ *     `INSERT`, `UPDATE`); it never calls schema initialization.
  *
- * A deployment fact the operator has to know: creating the triggers needs more
- * than the application role. With binary logging enabled, MySQL refuses to
- * create a trigger for a role without `SUPER` unless
- * `log_bin_trust_function_creators` is on (`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`,
- * errno 1419 — seen on MySQL 8.0.46 while this binding was tested). So either
- * the schema owner runs `ensureSchema()` once with the privileges it needs, or
- * the deployment sets that server variable. The store itself needs only the
- * ordinary table privileges; it never creates anything on its own.
+ * With binary logging enabled, MySQL refuses to create a trigger for a role
+ * without `SUPER` when `log_bin_trust_function_creators` is off
+ * (`ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`, errno 1419). The privileged schema
+ * owner therefore supplies the DDL privileges; the application needs neither
+ * `SUPER` nor a relaxation of that server variable. A DBA can obtain the exact
+ * same statements without connecting by running
+ * `ts/scripts/print-mysql-lease-ddl.ts`. The store itself never creates anything
+ * on its own.
  *
  * The store reads no environment variable, opens no connection by itself and
  * never ends the pool it was given: the pool is injected, so the deployment
@@ -236,17 +238,18 @@ export class MySqlLeaseStore implements LeaseStore {
   }
 
   /**
-   * Creates the tables and the triggers if they are not there yet. It is a
-   * separate call on purpose: a deployment may own the schema itself (open
-   * fact F-4), and a store that created tables behind the operator's back
-   * would answer "it works" for a database it never had permission to change.
+   * Creates the tables and the triggers if they are not there yet. Under the
+   * owner's 2026-12-22 F-4 decision, only the privileged DBA or migration role
+   * calls this method; the application role has only SELECT, INSERT and UPDATE
+   * and uses the already-created schema. A store that created tables behind the
+   * operator's back would answer "it works" for a database it never had
+   * permission to change.
    *
-   * It is idempotent, so two replicas may call it at once, and it may be called
-   * by a privileged schema owner before the application role runs the store.
-   * The triggers need `SUPER` (or `log_bin_trust_function_creators=1`) when
-   * binary logging is on: a role that cannot create them is refused by the
-   * server, and that refusal is not hidden here — the invariants must not be
-   * silently dropped.
+   * It is idempotent, so two migration runners may call it at once. When binary
+   * logging is on and `log_bin_trust_function_creators` is off, a role that
+   * cannot create the triggers is refused with
+   * `ER_BINLOG_CREATE_ROUTINE_NEED_SUPER`. That refusal is not hidden here: the
+   * invariants must not be silently dropped.
    */
   async ensureSchema(): Promise<void> {
     const conn = await this.connect()
