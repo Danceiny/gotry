@@ -122,6 +122,7 @@ function workerLaunch(path: string, heapMb?: number): readonly string[] {
 export class ManagedDshRunPort implements DshPlannerRunPort {
   private readonly handle: SubprocessHandle
   private readonly runtime: LocalSubprocessRuntime
+  private readonly runtimeContext: Context
   private readonly pending = new Map<number, { ok: (value?: DshPlannerRunResult) => void; fail: (error: Error) => void; progress?: () => void }>()
   private sequence = 0
   private closePromise: Promise<void> | undefined
@@ -149,7 +150,8 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
     this.bootLog = bootLog ?? ((line: string) => { process.stderr.write(`${line}\n`) })
     this.onBoot = onBoot
     this.constructedAtMs = Date.now()
-    this.runtime = new LocalSubprocessRuntime(new Context())
+    this.runtimeContext = new Context()
+    this.runtime = new LocalSubprocessRuntime(this.runtimeContext)
     this.handle = this.runtime.spawn({
       argv: workerLaunch(workerPath, limits?.heapMb),
       cwd: options.cwd ?? process.cwd(),
@@ -404,8 +406,23 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
         }
       }
       if (await outcome) throw await this.cleanupError('managed DSH worker failed', started)
+      // The tree is gone and observed, so the runtime this port built has nothing left to supervise — and its
+      // process-exit hook is a cordis effect on this port's own context that nothing else would ever take off, so a
+      // replica that serves for days would collect one listener (and the context behind it) per port it ever closed.
+      // A port that was never closed keeps its listener: that hook is what still terminates the tree when this
+      // process exits abnormally, and this branch is only reached once the tree is known to be gone.
+      await this.disposeRuntime()
     })()
     return this.closePromise
+  }
+
+  /**
+   * Takes the port's own runtime context down after its tree is gone. The context's disposers already report their
+   * own failures to the cordis logger, and a teardown of an already-terminated tree must not turn a successful
+   * close into a failed one.
+   */
+  private async disposeRuntime(): Promise<void> {
+    try { await this.runtimeContext.fiber.dispose() } catch { /* the tree is closed; the hook is the runtime's own to report */ }
   }
 
   private async cleanupError(message: string, started: number, processGroup?: ManagedDshProcessGroupSnapshot): Promise<ManagedDshCleanupError> {

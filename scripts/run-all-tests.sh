@@ -849,6 +849,10 @@ echo
 echo "=== 113. AaaS 持续负载与浸泡的回归形态(#674,docs/ops/aaas-capacity-baseline.md §2.8;完整形态是手工运行的 tenant-sustained-load-probe.ts,本节只跑它的 --smoke:进程内多租户 server + 真实 createDshTenantPlannerProvider(环境什么都不说,于是默认闸门 4 / 8000 ms、每副本一棵预热树)+ 真实 planner + 真实端口 + 真实 broker,上游是绑在回环上的本地假 provider——按仓库自己的 gateway-chat 适配器期望的协议回一个合法的 typed 只读动作工具调用 booking_run_search,零真实模型调用、零云调用、零外网请求、不读任何凭据文件;2 个租户各 2 轮,只断言正确性与零残留,不断言速度:每轮都得到预期的 typed 决策(search.run)、真实端口确实经 broker 调了 stub 恰好一次、每个租户自己的账本里落下了决策行、闸门全部录取零拒绝、每轮都测到握手与 provider 与计费用量且四段分解(排队·握手·provider·其余)相加不小于总时长;开头与结尾两次采样之间进程数·端口树·描述符·租户句柄·临时目录条目不增长;关闭后零 planner 树、零票据、零 planner 临时目录、隔离 state root 已删除;全离线,隔离 mkdtemp 与隔离 TMPDIR,不碰任何共享状态) ==="
 (cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke) || FAIL=1
 
+echo
+echo "=== 114. AaaS 副本每轮保留的回归形态(#674,docs/ops/aaas-capacity-baseline.md §2.8;位于内核之外,零第三方依赖,state-ledger.ts 零 diff:持续负载探针量到副本进程每轮保留约 57 KB 堆与一个 exit 监听器,三处产品结构各留一条且都不修剪——planner 的 closingPorts 强引用每一个关闭过的端口、端口自己的 LocalSubprocessRuntime 把 exit 钩子挂在只有 dispose 才摘掉的 cordis Context 上而 close() 只终止进程树、server 的会话表为每个停在 waiting_receipt 的任务留一条;本节断言修后的性质而不是算术:planner 关闭过的端口在 planner 仍存活时即可被回收(WeakRef + 回收器),仍可达的已退役端口照旧被 isRetiredPort 认出(工厂把退役实例递回来仍结算为类型化的启动超时);真实端口(真实进程,夹具 worker,零模型调用)关闭后 process.listenerCount('exit') 回到基线且端口本身可被回收,从未 close 的端口仍留着监听器(进程异常退出时清理子进程树的保证不变);会话表有界——回执在阈值内回来的任务仍复用原会话,空闲超过阈值或超出每租户上限的最久未用会话被释放,被淘汰的任务下一轮由新会话正常服务且无 task_terminal 之类的副作用,有轮次在飞的会话永不被淘汰,关闭时全部释放且每个会话恰好关闭一次,非法阈值在监听器存在之前按名字被拒;需 --expose-gc,全离线,隔离 mkdtemp,不碰任何共享状态) ==="
+(cd ts && NODE_OPTIONS=--expose-gc npx tsx scripts/aaas-port-retention-tests.ts) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
