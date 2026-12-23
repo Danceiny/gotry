@@ -3,7 +3,8 @@
  *
  * In-process only: one hub subscribes to everything the layer already reports — all nine router events, typed
  * fence refusals, quota 429 refusals (dimension and retry hint, never a plaintext subject), the open-slot gauge,
- * and the lag of a durable-copy publish measured by the caller — and keeps counters a snapshot reads back.
+ * the lag of a durable-copy publish measured by the caller, and what a replica's planner boot gate admitted or
+ * turned away — and keeps counters a snapshot reads back.
  * Keys are the HMAC ids the layer already uses; no personal data; zero third-party dependencies.
  *
  * Offline and deterministic: the clock is a number the suite moves by hand, the lease store is a SQLite file,
@@ -15,6 +16,8 @@
  *      renewal, publish lag with a failed publish counted, the open-slot gauge.
  *   Q  quota refusals: dimension and retry hint observed where the meter refuses; a broken observer changes
  *      nothing.
+ *   B  boot admission: a real boot gate's queue depth, admissions, refusals and waits reach the hub, and its
+ *      records carry no key at all.
  *   S  the single-callback slots: combineObservers feeds a hub and a deployment's own observer, skips empty
  *      slots, one observer's throw never blocks the others, unsubscribe stops the stream.
  *   P  privacy: everything the hub emitted is keyed by the HMAC lease key and names nobody.
@@ -36,7 +39,7 @@ import { deriveLedgerTenantId, leaseKeyFor } from '../src/tenant-state/ids.ts'
 import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
 import { ObservabilityHub, combineObservers, type ObservabilityRecord } from '../src/tenant-state/observability.ts'
 import { TenantRouter, type RouterEvent, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
-import { deriveSeamTenant, QuotaExceededError, StaticOrganizationKeyring, TenantQuotas, type QuotaPolicy, type SeamTenant } from '../src/tenant-seam/index.ts'
+import { deriveSeamTenant, PlannerBootAdmissionRefused, PlannerBootGate, QuotaExceededError, StaticOrganizationKeyring, TenantQuotas, type QuotaPolicy, type SeamTenant } from '../src/tenant-seam/index.ts'
 import { FaultyDurableStore, ManualClock } from './tenant-state-test-kit.ts'
 
 const TS_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..')
@@ -300,6 +303,37 @@ try {
     const error = refusalOf(() => quotas.admitTurn(tenant))
     assert.deepEqual([error.scope, error.dimension, error.limit, error.retryAfterMs], ['tenant', 'turn_rate', 3, 1_000])
     assert.equal(quotas.snapshot().tenants.find(entry => entry.key === `${ORG}/${tenant.ledgerTenant}`)?.rejected.turn_rate, 1)
+  })
+
+  // ---- B: boot admission ----------------------------------------------------------------------
+  console.log('-- B boot admission')
+  await check('B1 a real boot gate reports its queue depth, admissions, refusals and waits to the hub, and its records carry no key', async () => {
+    const hub = new ObservabilityHub()
+    const records: ObservabilityRecord[] = []
+    hub.subscribe((record) => { records.push(record) })
+    const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 40, onEvent: hub.onBootAdmission })
+    // Two admissions that never queued, one caller turned away, and last an admission that did queue.
+    const immediate = await gate.acquire()
+    immediate.release()
+    const holder = await gate.acquire()
+    const refused = await gate.acquire().then(() => null, (error: unknown) => error)
+    holder.release()
+    assert.ok(refused instanceof PlannerBootAdmissionRefused, `expected a boot admission refusal, got ${String(refused)}`)
+    assert.equal(refused.reason, 'wait_budget')
+    const first = await gate.acquire()
+    const queued = gate.acquire()
+    assert.deepEqual(hub.snapshot().bootAdmission, { admitted: 3, refused: 1, queueDepth: 1, booting: 1, lastWaitMs: 0, maxWaitMs: 0 })
+    await sleep(20)
+    first.release()
+    const second = await queued
+    second.release()
+    const stats = hub.snapshot().bootAdmission
+    assert.deepEqual([stats.admitted, stats.refused, stats.queueDepth, stats.booting], [4, 1, 0, 0])
+    assert.ok(stats.lastWaitMs >= 15 && stats.maxWaitMs === stats.lastWaitMs, `the last admission queued for ${stats.lastWaitMs} ms`)
+    const boot = records.filter((record): record is Extract<ObservabilityRecord, { kind: 'boot_admission' }> => record.kind === 'boot_admission')
+    assert.deepEqual(boot.map((record) => record.event.outcome), ['admitted', 'released', 'admitted', 'queued', 'refused', 'released', 'admitted', 'queued', 'released', 'admitted', 'released'])
+    assert.deepEqual(boot[4]!.event, { outcome: 'refused', waitedMs: refused.waitedMs, queueDepth: 0, booting: 1, retryAfterMs: refused.retryAfterMs, reason: 'wait_budget' })
+    for (const record of boot) assert.deepEqual(keysOfRecord(record), [], 'a boot admission record is about the replica, not about a tenant')
   })
 
   // ---- S: the single-callback slots ----------------------------------------------------------
