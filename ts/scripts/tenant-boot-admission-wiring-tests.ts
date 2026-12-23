@@ -37,7 +37,7 @@ import {
   startBookingCopilotFromEnvironment,
 } from '../src/booking-surface/startup.ts'
 import type { DshEmbeddedBookingPlannerHandle, DshEmbeddedBookingPlannerOptions, DshPlannerTurnMetric } from '../src/booking-surface/dsh-planner.ts'
-import type { BookingPlannerDecision, BookingPlannerSession, BookingPlannerSessionFactory } from '../src/booking-surface/runtime.ts'
+import type { BookingPlannerDecision, BookingPlannerSessionFactory } from '../src/booking-surface/runtime.ts'
 import type { TenantPlannerContext, TenantPlannerProvider } from '../src/booking-surface/tenancy.ts'
 import { PlannerBootAdmissionRefused, PlannerBootGate } from '../src/tenant-seam/boot-admission.ts'
 import { startLlmCredentialBroker } from '../src/tenant-seam/llm-broker.ts'
