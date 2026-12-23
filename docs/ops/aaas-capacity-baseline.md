@@ -7,7 +7,7 @@
 > Upstream: [AaaS RFC](../rfc/aaas-rfc.md) §3.4 switch trigger 4 and §4.8; [AaaS security design](../design/aaas-security-design.md) S-17.
 > Downstream: the A3 capacity plan and failure drills; the per-replica `maxOpenTenants`, the global turn cap and the planner resource ceilings; whoever weighs the Postgres or MySQL fallback.
 > Evidence boundary: one development machine (Apple M4, 10 cores, 32 GiB, a desktop with other work on it and 10 GiB of swap already in use), a `mysql:8.4` container on the same machine, and `moto` as the object store, which does not verify signatures and keeps every object in memory. It sizes the cost of the code on the real bindings and shows what grows with what. It is not a node capacity, a latency promise or A3 evidence.
-> Last updated: 2026-12-23
+> Last updated: 2026-12-24
 
 ## TL;DR
 
@@ -17,6 +17,8 @@
 - Taking a tenant over through the object store is about **5.6 to 6.3 ms per MiB** to publish the final snapshot and **2.3 to 3.3 ms per MiB** to restore, on an object store that is in memory on the same host. A 100 MiB ledger takes 0.6 s to publish and 0.3 s to take over. A store across a network adds what this run cannot see.
 - Nothing grew faster than linearly on the real stores. The restore slope rises by 1.5 times from the smallest to the largest ledger and the durable list by 1.2 times from 100 to 2000 tenants; both are inside the spread between repeats on this host, and a node that is not under memory pressure has to settle them.
 - `maxOpenTenants` turns the descriptor cliff into a typed refusal: the 101st tenant of a replica capped at 100 was refused with `ReplicaAtCapacityError`, the 100 open tenants kept serving, and all 100 flushed.
+- **A node of this class serves about 285 turns a minute for as long as it is asked, and the shipped quota asks for about 3.9.** With a local fake provider at 1,000 ms, 16 turns in flight behind the shipped gate of 4 boot slots: 2,866 turns in 603 s, every one a typed decision, no refusal and no timeout, a median turn of 3.3 s of which 1.4 s is the queue for a boot slot. At the shipped quota the same node serves 29 turns a tenant and is then refused on `llm_tokens` for the rest of the hour, so the quota binds about fifty times before the node does (§2.8).
+- **Nothing a replica hands out grows under that load; the replica's own memory does.** Processes, descriptors, open tenants, live ports, scratch directories and tickets are the same at the end of a 10-minute run as at the start, and the shutdown leaves nothing behind. The replica process itself gains 56.7 KB of retained heap per turn — one `closingPorts` entry and one `exit` listener per port, plus one planner session per task that never reaches a terminal state — which is about 16 MiB a minute at this rate (§2.8).
 - The values this argues for are in §3: **16 concurrent turns per node**, **8 per organization**, **2 per tenant**, and **`maxOpenTenants` of 1000 per replica** on a node of this class. The two concurrency caps and the boot gate are now what the product ships; `maxOpenTenants` is still unset. §2.7 measures that default through the production composition root.
 
 ## 1. Method
@@ -162,6 +164,65 @@ A `—` is a state with no gate: nothing can be refused and nothing queues. The 
 
 **What this run is not.** A development machine (Apple M4, 10 cores, 32 GiB, about 13.5 GiB of swap already in use), not a node capacity and not a promise about a node under a different load: two runs of one script on one host, and §4's list of what is still a human probe stands.
 
+### 2.8 Sustained load on the production path
+
+`cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --duration 600 --tenants 8 --orgs 2 --concurrency 2 --provider-latency-ms 1000`, 2026-12-23, on the same host as §2.7. Every section above booted trees and stopped there; this one runs turns. The probe serves the multi-tenant surface in its own process — `startBookingCopilotServer` over a `BookingTenancy`, the production composition root `createDshTenantPlannerProvider` with an environment that says nothing (so the gate is the shipped 4 / 8000 ms and the replica warms once), the real planner, real ports, the real broker, the real router, the real quotas and the real ledger — and drives real HTTP turns through it. Tenants come from the seam and live under an isolated state root.
+
+What is not real is the upstream. A loopback HTTP stub answers in the dialect the repository's own gateway adapter reads (`dsh-llm-gateway-chat.js`): SSE frames of `data: {...}` closed by `data: [DONE]`, one tool call in `choices[].delta.tool_calls[]`, a `finish_reason`, and a final frame carrying `usage`. It answers one legal typed read-only action, `booking_run_search` with `{"kind":"search.run","input":{},"intent":{"target":"search.results"}}`. No model call, no cloud call, no request leaves the loopback interface and no credential file is read. Its latency is synthetic — 1000 ms here, 0 ms and 3000 ms in two shorter runs — and that is what separates the replica's own fixed cost from the provider's share of a turn; what a deployment's own model adds on top is its own.
+
+The load: 8 tenants in 2 organizations, each keeping 2 turns in flight — the tenant cap, so 16 turns at once, the node cap. A turn is a fresh task over HTTP: the quota admits it, it queues for a boot slot, boots a tree, makes one provider call, gets the typed decision, writes it to its own tenant's ledger and retires the port. One warm-up turn per tenant is measured separately and left out of the numbers below. Two runs of 600 s: the shipped quota, and a lifted one that raises only the rolling turn-rate and LLM budgets (the concurrency caps, the ledger ceilings and the gate stay as shipped), because at the shipped numbers a tenant is refused after about 29 turns and the node's own ceiling is never reached.
+
+| Run | Turns requested | Served | Refused by a quota | Anything else | Served window | Turns a minute while served | Over the whole load |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 600 s, shipped quota | 376 | 232 | 144, all `tenant` / `llm_tokens` | 0 | 68.5 s | 203.1 | 25.4 |
+| 600 s, lifted | 2,866 | 2,866 | 0 | 0 | 603.3 s | 285.1 | 285.1 |
+
+**Every turn ended as the typed decision the stub was asked for** — 3,098 of 3,098 across the two runs, `operation` / `search.run` and no error event — and every one of them was one provider call, one ticket, one forwarded request. The gate admitted 240 and 2,874 leases and refused none; 228 of 232 and 2,862 of 2,866 turns queued for a slot, and no turn needed a second port.
+
+| Run | Total p50 / p95 / p99 (ms) | Queue | Handshake | Provider | Rest |
+|---|---|---|---|---|---|
+| shipped quota | 4,586 / 4,981 / 6,058 | 2,274 / 2,612 / 3,350 | 1,001 / 1,143 / 1,266 | 1,002 / 1,005 / 1,010 | 301 / 429 / 466 |
+| lifted | 3,344 / 3,630 / 3,756 | 1,384 / 1,597 / 1,704 | 705 / 791 / 837 | 1,002 / 1,005 / 1,009 | 249 / 291 / 321 |
+
+**At the shipped quota the node is idle after 68.5 seconds.** Each turn carries a prompt of 55,734 bytes, which the stub prices at 13,934 input tokens plus 18 output tokens; a tenant's 400,000 tokens an hour are 29 turns. Every tenant served 29 turns and was then refused with `quota_exceeded` / `tenant` / `llm_tokens` — 418,560 tokens and $0.1847 charged per tenant, 18 refusals each — and stayed refused for the rest of the hour, which is what the 144 refusals of the run are (the probe honours `Retry-After` up to 60 s a time). So the shipped quota serves this node about 8 × 29 = 232 turns an hour, 3.9 a minute, against the 203 a minute the same node serves while the budget lasts. The stub reports no cache hits, which is the conservative case: a gateway with prefix caching bills fewer input tokens, and the partition label the product puts ahead of the tenant's part of the prompt is what makes that possible. The 30 turns a minute a tenant may also ask for was never reached — the token budget binds first.
+
+**The node's own ceiling is the boot gate, not the concurrency cap.** A turn is `queue + handshake + provider + rest`, and a node runs out in one of two ways: the 16 permits, which give `16 × 60 s / (handshake + rest + provider)` turns a minute, or the 4 boot slots, which give `4 × 60 s / mean slot hold`. Three runs at three provider latencies put the two against each other:
+
+| Provider latency | Handshake + rest (ms) | 16 permits would give (a minute) | 4 slots would give (a minute) | Measured (a minute) | Median queue (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 0 ms (120 s) | 960 | 1,000 | 279 | 280.5 | 2,418 |
+| 1,000 ms (600 s) | 954 | 491 | 285 | 285.1 | 1,384 |
+| 3,000 ms (120 s) | 767 | 255 | 339 | 248.6 | 0 |
+
+At 0 ms and 1,000 ms the gate is what binds and the measured rate is the gate's own arithmetic; at 3,000 ms the permits bind, the queue disappears and the measured rate is the permits'. So at the shipped gate a node of this class serves about **285 turns a minute** whatever the provider does inside a second, and its fixed cost per turn — handshake plus everything else the replica does around the provider call — is **0.8 to 1.0 s**. Past roughly 8 s of provider latency the 12 s turn deadline starts to bite: the median turn at 3,000 ms is already 3.8 s, and the p99 of the shipped-quota run is 6.1 s with a 4.2 s longest queue.
+
+**Nothing that a replica hands out grew; the replica's own memory did.** The lifted run, sampled every 30 s (the run's JSON holds all 22 samples):
+
+| At (s) | Processes | Port trees | Tree RSS (MiB) | Replica RSS (MiB) | Descriptors | Open tenants | Turns in flight | `exit` listeners | Heap (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 15 (start) | 0 | 0 | 0 | 145 | 46 | 8 | 0 | 10 | 34.3 |
+| 45 | 18 | 9 | 1,922 | 229 | 124 | 8 | 16 | 148 | 80.7 |
+| 105 | 22 | 11 | 2,301 | 315 | 134 | 8 | 16 | 434 | 165.1 |
+| 196 | 23 | 10 | 2,133 | 396 | 139 | 8 | 16 | 875 | 222.0 |
+| 286 | 22 | 11 | 2,230 | 394 | 134 | 8 | 16 | 1,306 | 142.2 |
+| 376 | 16 | 8 | 1,756 | 633 | 122 | 8 | 16 | 1,735 | 147.0 |
+| 466 | 20 | 9 | 1,718 | 655 | 137 | 8 | 16 | 2,175 | 388.9 |
+| 557 | 19 | 8 | 1,543 | 684 | 134 | 8 | 16 | 2,602 | 295.0 |
+| 617 | 12 | 6 | 1,487 | 827 | 118 | 8 | 6 | 2,876 | 188.2 |
+| 632 (end) | 0 | 0 | 0 | 810 | 46 | 8 | 0 | 2,876 | 206.1 |
+
+Processes, port trees, descriptors, open tenants, planner scratch directories and tickets are what they were: 0 / 0 / 46 / 8 / 0 / 0 at the start and at the end, and 16 to 23 processes with 8 to 11 live port trees and 118 to 139 descriptors while the load runs. The shutdown left no planner tree, no ticket (2,874 issued, 0 active), no planner scratch directory and no state root. What grew is the replica process itself: **145 → 810 MiB resident and 34 → 206 MiB of heap over 2,866 turns**, one `exit` listener per turn.
+
+A 120 s run with `--expose-gc` puts a number on it: with a collection before each reading, the heap went 24.6 → 61.0 MiB over 660 turns, **56.7 KB retained per turn** (the replica's resident set grew 101 MiB). The probe's own per-turn record is 628 bytes of that, measured by dropping it, and taking the `exit` listeners off at the end freed 210 bytes each — so the listeners are a second reference to something larger, not the thing itself. Three structures in the product's own code hold one entry per turn and none of them is pruned:
+
+- `createDshEmbeddedBookingPlanner` (`ts/src/booking-surface/dsh-planner.ts`) keeps `closingPorts`, a `Map` from every port it ever closed to that port's close promise; entries are added on close and never deleted, so each one retains the port, its managed worker handle and that handle's buffers.
+- `ManagedDshRunPort` (`ts/src/booking-surface/managed-dsh-run-port.ts`) builds a `LocalSubprocessRuntime` per port, whose constructor adds a `process.prependListener('exit', …)` inside a cordis effect that only comes off when its `Context` is disposed — and `close()` terminates the tree without disposing the context.
+- The server keeps one planner session per task that is not terminal (`ts/src/booking-surface/server.ts`); every turn here leaves its task in `waiting_receipt`, so that map grows one entry a turn as well.
+
+This run does not separate the shares of the three; it measures their sum. It does say what the sum costs: at 285 turns a minute, a replica of this class gains about 16 MiB of retained heap a minute, and a 24-hour run at that rate would gain about 23 GiB. The per-turn retention is a property of the planner's port lifecycle, not of this probe: the same three structures grow with any turn that boots a port, whatever the upstream is.
+
+**What this run is not.** The provider is a local fake and its latency is synthetic, so every number here is the replica's own cost plus a delay this probe chose; a real model's latency, its token counts and its cache hits are a deployment's own. The lease store is a SQLite file and the durable store a directory on this host, not the MySQL and S3-compatible bindings of §2.1. The host is the same desktop as §2.6 with 10.8 GiB of swap in use, and another lane's suite was running on it during parts of the runs, which is why the same configuration's handshake moved between 579 ms and 1,001 ms. And a turn here is one user turn of a fresh task: no receipt comes back, so the tasks stay open and the sessions stay — a client that closes its tasks with receipts releases the third structure above, not the first two.
+
 ## 3. What the numbers say
 
 This is arithmetic on the tables above, not a forecast.
@@ -173,6 +234,9 @@ This is arithmetic on the tables above, not a forecast.
 - **Tenants are cheap in memory and expensive in renewals.** 0.25 MiB and three descriptors per tenant, flat. At the default lease, 0.3 renewals a second per tenant: 2000 tenants are 600 renewals a second on the lease store, and the store of this run took them without a failure. A node with the common soft limit of 1024 descriptors holds `(1024 − 256) / 3 = 256` tenants; at 65,536 descriptors the same arithmetic gives about 21,000.
 - **A rolling deploy is a drain.** Handing 2000 tenants back took 14.5 s, before any network, and up to `drainTimeoutMs` more for each tenant with a call that never returns. A deploy plan has to allow for the drain time of a full replica.
 - **Takeover time is a ledger-size question.** A tenant that has not been busy takes over in tens of milliseconds; a 100 MiB ledger takes 0.3 s, and the turn that triggers the takeover waits for it. The default tenant quota of 64 MiB per ledger bounds that wait at about 0.2 s on a store like this one.
+- **The turn rate and the token budget are the first thing a sustained load meets, and they are an order of magnitude below the node.** A tenant's 400,000 tokens an hour are 29 turns at the prompt this product sends (55.7 KB, 13,934 tokens as the stub prices it), and the 30 turns a minute a tenant may ask for is unreachable behind it. A node that can serve 285 turns a minute is therefore told to serve 3.9 by the shipped quota; `organization.turns` of 600 a minute is further still from what one node does. What the numbers support is the opposite of raising the caps: the token budget and the rate window should be sized from a measured prompt, or the first thing a deployment sees is refusals rather than the node's ceiling (§2.8).
+- **The boot gate is the node's ceiling for sustained load, and the concurrency cap only binds behind a slow provider.** 4 slots at a mean 841 ms give 285 turns a minute; 16 permits give 491 at a 1,000 ms provider and 255 at 3,000 ms. Raising `maxConcurrentBoots` is the only knob that raises the sustained rate on a node whose handshake is 0.7 s, and §2.6 already measured what a wider gate costs a burst.
+- **A replica leaks per turn, and the leak is in the planner's port lifecycle.** 56.7 KB of retained heap per turn: `closingPorts` never drops a closed port, each port's subprocess runtime leaves a `process` `exit` listener behind, and the server keeps a planner session per non-terminal task. None of it is a descriptor, a process or a ticket; all of it is memory in the replica process. A fix belongs in a lane of its own, with a test that asserts a closed port leaves neither an entry nor a listener.
 - **The fallback trigger.** Trigger 4 of the RFC compares tenant count times per-file overhead with the replica budget. The per-tenant cost did not change on the real stores, and the budget that binds first is the lease store's renewal rate, which is a property of the deployment's database. These numbers do not argue for the shared-database fallback.
 
 The values this argues for, for a node of this class (10 cores, 32 GiB, the lease store reachable at about 3 ms):
@@ -198,6 +262,9 @@ For another node, `maxOpenTenants` is the smallest of `(descriptor limit − 256
 - **A quiet host.** The host was a desktop with other work on it, 10 GiB of swap in use and the compressor busy. Resident sizes taken under memory pressure can be lower than on a quiet node, and the spread between repeats of the takeover was wide. The two runs of §2.6 are the same script on the same host at two different loads, and the distance between them is what that load costs: a task tree's handshake went from 3.6 to 3.8 s of its 5 s budget to 4.0 to 4.1 s, a slot behind the gate from 0.7 s to 1.1 s, and the 64-port queue from 11.5 s to 18.8 s. A number from one run of this section is not a promise about a node under a different load.
 - **Busy tenants.** The tenants here were idle after opening. Page caches and statements grow with use, so 0.25 MiB is a floor.
 - **A turn in progress.** The planner figure is a booted tree that made no model call. A turn that is running, with a long prompt and a long response, will use more.
+- **A real provider.** §2.8 measures the replica against a local fake whose latency, token counts and zero cache hits are this probe's own choice; a real model's latency and its prefix-cache hits are not in these numbers, and neither is what a real answer costs in tokens.
+- **The MySQL and S3-compatible bindings under sustained load.** §2.8 runs the local stores, so the renewal rate of 8 open tenants (1,512 renewals in 603 s) is the only lease fact it has.
+- **What share of the per-turn retention belongs to which structure.** §2.8 measures the sum of `closingPorts`, the leaked `exit` listener and the server's session map, not each of them; and its turns leave every task open, which a client that sends receipts would not.
 - **Variance.** Density and planner are one run each per step. Takeover is the median of five.
 
 ## 5. Re-running
@@ -207,6 +274,15 @@ cd ts && npx tsx --expose-gc scripts/tenant-capacity-probe.ts --real --repeats 5
 ```
 
 `--real` starts the temporary topology (a `mysql:8.4` container and moto on this host), measures on it, and removes both; the run's own report says what was left behind. `--smoke` is the regression form: the local stores, small numbers, and it asserts correctness only (everything opened, the handles came back, a restored ledger holds what was written, never a speed); it is part of the full regression as run-all §100 and never starts a container. `--tenants`, `--sizes-mb`, `--repeats`, `--trees`, `--warmup`, `--only` and `--no-planner` change what is measured. The probe uses temporary directories only and never touches a state root.
+
+The sustained load of §2.8 is a third script. Its full form is a manual run and is not part of the regression; `--smoke` is the regression form (run-all §113: a handful of turns, correctness and zero leftovers only, never a speed, no request beyond the loopback interface):
+
+```bash
+cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --duration 600 --tenants 8 --orgs 2 --concurrency 2 --provider-latency-ms 1000 --json /tmp/aaas-sustained-load.json
+cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --quota lifted --json /tmp/aaas-sustained-load-lifted.json
+```
+
+`--quota lifted` raises only the rolling turn-rate and LLM budgets, so that the node's own ceiling can be read; `--smoke` runs 2 tenants × 2 turns. `--duration` is in seconds. The probe samples the host every 30 s, stops and says so if reclaimable memory falls under its floor, and removes its state root, its temporary directory and its stub when it ends.
 
 The burst of §2.6 is a separate script, because its `=always` state is expected to push a small host into swap and is not a regression:
 

@@ -845,6 +845,10 @@ echo
 echo "=== 112. AaaS 闸门拒绝的重试提示送达 HTTP 调用方(#674,docs/rfc/aaas-rfc.md §4.8,docs/ops/aaas-capacity-baseline.md §2.6,docs/adr-expansions.md §8.23;位于内核之外,零第三方依赖,state-ledger.ts 零 diff:surface 错误事件新增唯一可选字段 retryAfterSeconds——整秒、至少 1,取自 planner 这一轮类型化拒绝的 retryAfterMs,换算 Math.max(1, ceil(ms/1000)) 与 QuotaExceededError.retryAfterSeconds 给 Retry-After 头用的同口径——只有 PLANNER_BOOT_ADMISSION_REFUSED 带,schema 以错误对象上的 if/then 把这条写成机器规则;其它错误码的错误事件逐字节不变(带不带决策级提示都一样),retryable 仍是 runtime 一直写下的值,版本仍是 booking.surface、schema 哈希按 ADR-23 仍是诊断值并随工件重算;事实通道是决策级的 retryAfterMs(毫秒,闸门给的原值),runtime 消费它而它绝不成为事件字段,planner 自己写进 error 的提示不是这一轮的类型化拒绝而被丢弃,不是正整数毫秒的提示同样被丢弃;决策 error 的其余键原样保留,未知字段照旧被拒、调用方收到 INVALID_EVENT;持久批次逐字节重放、提示在内、零新行;流开始之前的 tenantRejection 不动,仍是 Retry-After 头;真实路径 E——进程内多租户 server + 真实 createDshTenantPlannerProvider + 真实 planner + 真实端口 + 真实 broker,第一个租户的两棵树用永不握手的假 dsh CLI 占满启动槽,第二个租户以 maxWaitMs=250 被拒,HTTP 错误事件的 code 与提示齐备且提示等于闸门自己给出的数字换算,零残留进程;全离线,零模型调用,隔离 mkdtemp 与隔离 TMPDIR,不碰任何共享状态) ==="
 (cd ts && npx tsx scripts/tenant-boot-refusal-retry-hint-tests.ts) || FAIL=1
 
+echo
+echo "=== 113. AaaS 持续负载与浸泡的回归形态(#674,docs/ops/aaas-capacity-baseline.md §2.8;完整形态是手工运行的 tenant-sustained-load-probe.ts,本节只跑它的 --smoke:进程内多租户 server + 真实 createDshTenantPlannerProvider(环境什么都不说,于是默认闸门 4 / 8000 ms、每副本一棵预热树)+ 真实 planner + 真实端口 + 真实 broker,上游是绑在回环上的本地假 provider——按仓库自己的 gateway-chat 适配器期望的协议回一个合法的 typed 只读动作工具调用 booking_run_search,零真实模型调用、零云调用、零外网请求、不读任何凭据文件;2 个租户各 2 轮,只断言正确性与零残留,不断言速度:每轮都得到预期的 typed 决策(search.run)、真实端口确实经 broker 调了 stub 恰好一次、每个租户自己的账本里落下了决策行、闸门全部录取零拒绝、每轮都测到握手与 provider 与计费用量且四段分解(排队·握手·provider·其余)相加不小于总时长;开头与结尾两次采样之间进程数·端口树·描述符·租户句柄·临时目录条目不增长;关闭后零 planner 树、零票据、零 planner 临时目录、隔离 state root 已删除;全离线,隔离 mkdtemp 与隔离 TMPDIR,不碰任何共享状态) ==="
+(cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke) || FAIL=1
+
 if [ "$FAIL" -ne 0 ]; then
   echo "REGRESSION FAILED"
   exit 1
