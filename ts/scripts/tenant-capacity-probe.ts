@@ -19,7 +19,7 @@
  *     of the document; a node that matters has to be probed itself.
  *
  *   cd ts && npx tsx --expose-gc scripts/tenant-capacity-probe.ts [--smoke] [--real] [--json <file>] [--only density|restore|planner]
- *        [--tenants 1,10,100] [--sizes-mb 1,10] [--repeats 3] [--trees 1,4] [--warmup off|on|both] [--no-planner]
+ *        [--tenants 1,10,100] [--sizes-mb 1,10] [--repeats 3] [--trees 1,4] [--warmup off|once|always|both|all] [--no-planner]
  *        [--max-open-tenants N] [--cap-probe N] [--ttl-ms N] [--pool-size N] [--durable-timeout-ms N] [--memory-floor-mib N]
  *
  * `--smoke` is the regression form: small numbers, the local stores, and it asserts correctness only (everything opened,
@@ -36,7 +36,7 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { createRealRunPort } from '../src/booking-surface/dsh-planner.ts'
+import { createRealRunPort, resetReplicaWarmupAttempt } from '../src/booking-surface/dsh-planner.ts'
 import { DirDurableStore, type DurableStore } from '../src/tenant-state/durable-store.ts'
 import { deriveLedgerTenantId, leaseKeyFor } from '../src/tenant-state/ids.ts'
 import { SqliteLeaseStore, type LeaseStore } from '../src/tenant-state/lease-store.ts'
@@ -77,8 +77,14 @@ const REPEATS = integer('--repeats', SMOKE ? 1 : 3)
 if (REPEATS < 1) throw new Error('--repeats takes a positive integer')
 const WITH_PLANNER = !SMOKE && !flag('--no-planner')
 const WARMUP = value('--warmup') ?? (REAL ? 'both' : 'off')
-if (!['off', 'on', 'both'].includes(WARMUP)) throw new Error('--warmup takes off, on or both')
-const WARMUP_FORMS = WARMUP === 'both' ? (['warmup-off', 'production-default'] as const) : WARMUP === 'on' ? (['production-default'] as const) : (['warmup-off'] as const)
+if (!['off', 'once', 'on', 'always', 'both', 'all'].includes(WARMUP)) throw new Error('--warmup takes off, once, always, both or all')
+// `on` was this probe's name for the production default, which is now one warm-up tree per replica process; `both`
+// is that default next to the warm-up turned off, and `all` adds a warm-up tree on every port.
+const WARMUP_FORMS = WARMUP === 'all' ? (['warmup-off', 'warmup-once', 'warmup-always'] as const)
+  : WARMUP === 'both' ? (['warmup-off', 'warmup-once'] as const)
+    : WARMUP === 'always' ? (['warmup-always'] as const)
+      : WARMUP === 'once' || WARMUP === 'on' ? (['warmup-once'] as const)
+        : (['warmup-off'] as const)
 /** The product's own lease settings in the real form (DEFAULT_TTL_MS of the router); the local form keeps the probe's own. */
 const TTL_MS = integer('--ttl-ms', 10_000)
 const POOL_SIZE = integer('--pool-size', 16)
@@ -206,7 +212,7 @@ interface DensityRow {
 interface RestoreRow { ledgerMiB: number; snapshotMs: number; restoreMs: number; restoredRows: number; writtenRows: number }
 interface PlannerRow {
   trees: number
-  form: 'warmup-off' | 'production-default'
+  form: 'warmup-off' | 'warmup-once' | 'warmup-always'
   processes: number
   rssMiB: number
   rssPerTreeMiB: number
@@ -408,9 +414,13 @@ async function plannerStep(trees: number, form: PlannerRow['form'], perTreePeakE
     swapDeltaMiB: 0,
     projectedPeakMiB: round(trees * perTreePeakEstimateMiB),
   }
-  // The production default starts a second, short-lived tree per port as a warmer; the probe's own default turns it off.
+  // The warm-up forms: off starts one tree per port, once starts a second short-lived tree beside the first port of
+  // the replica, always starts one beside every port. The probe's own default turns it off.
   if (form === 'warmup-off') process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
+  else if (form === 'warmup-always') process.env.GOTRY_BOOKING_COPILOT_WARMUP = 'always'
   else delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
+  // Every step is a replica of its own, so the `once` form gets its one warm-up attempt back before it starts.
+  resetReplicaWarmupAttempt()
   // A tree that does not fit what this host can still hand out is not measured: a swapped-out tree reports a resident
   // size that is not its size, and a host that is already swapping would be pushed further into it by the measurement
   // itself. The projection is the row's finding.
