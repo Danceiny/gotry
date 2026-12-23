@@ -135,9 +135,17 @@ export type BookingSurfaceEventDraft =
   | Pick<Extract<BookingSurfaceEvent, { kind: 'terminal' }>, 'kind' | 'terminal'>
   | Pick<Extract<BookingSurfaceEvent, { kind: 'error' }>, 'kind' | 'error'>
 
+/**
+ * A planner error decision may carry the retry hint of the refusal it settled, in the milliseconds the gate gave it.
+ * It is a fact of this turn's own typed refusal and never a surface field: the runtime turns it into the single
+ * optional `retryAfterSeconds` of the error event, and only for `PLANNER_BOOT_ADMISSION_REFUSED`.
+ */
+export type BookingPlannerErrorDecision = Pick<Extract<BookingSurfaceEvent, { kind: 'error' }>, 'kind' | 'error'> & { retryAfterMs?: number }
+
 export type BookingPlannerDecision =
   | { kind: 'operation'; action: BookingReadAction; intent: BookingIntentProjection }
   | BookingSurfaceEventDraft
+  | BookingPlannerErrorDecision
 
 export interface BookingPlannerSession {
   next(input: { turn: BookingCopilotTurn; task: BookingCopilotTaskState }): Promise<readonly BookingPlannerDecision[]>
@@ -456,6 +464,22 @@ function eventDraftDigest(event: Exclude<BookingSurfaceEvent, { kind: 'operation
   if (event.kind === 'explanation') return bookingDigest({ kind: event.kind, explanation: event.explanation })
   if (event.kind === 'terminal') return bookingDigest({ kind: event.kind, terminal: event.terminal })
   return bookingDigest({ kind: event.kind, error: event.error })
+}
+
+/**
+ * The one optional hint an error event may carry: how long to wait before asking again, taken from the planner's typed
+ * refusal for this turn, and only for `PLANNER_BOOT_ADMISSION_REFUSED`. Another code, or a hint that is not a positive
+ * integer of milliseconds, has none — the event then stays exactly `{ code, message, retryable }`, and an unusable hint
+ * never turns a refusal into a broken stream.
+ */
+function bootRefusalRetryAfterSeconds(code: string, retryAfterMs: unknown): number | undefined {
+  if (code !== 'PLANNER_BOOT_ADMISSION_REFUSED') return undefined
+  if (typeof retryAfterMs !== 'number' || !Number.isSafeInteger(retryAfterMs) || retryAfterMs < 1) return undefined
+  // Milliseconds in, whole seconds out: rounded up, so a caller that waits exactly this long is never early, and never
+  // zero. The same conversion `QuotaExceededError.retryAfterSeconds` uses for the `Retry-After` header of a refusal
+  // raised before the stream starts; the hint's own meaning (queue position × mean slot hold, capped at the wait
+  // budget) is the gate's and is not recomputed here.
+  return Math.max(1, Math.ceil(retryAfterMs / 1_000))
 }
 
 function eventPayloadMatchesEvent(payload: EventPayload, event: Exclude<BookingSurfaceEvent, { kind: 'operation' }>): boolean {
@@ -1607,23 +1631,34 @@ export class BookingCopilotTaskRuntime {
     }).immediate()
   }
 
-  private emitEventInTransaction(taskId: string, draft: BookingSurfaceEventDraft) {
+  private emitEventInTransaction(taskId: string, draft: BookingSurfaceEventDraft | BookingPlannerErrorDecision) {
       const state = this.requireTask(taskId)
       assertReplayUpgradeReanchored(state)
-      const safeDraft = draft.kind === 'error'
-        ? {
-            ...draft,
-            error: {
-              ...draft.error,
-              code: normalizeBookingErrorCode(draft.error.code),
-              message: safeBookingErrorMessage(normalizeBookingErrorCode(draft.error.code)),
-              // An error event closes this task immediately. Until the public
-              // protocol has an idempotent same-task retry command, claiming
-              // that such an event is retryable would send the client into a
-              // guaranteed task_terminal response on its next request.
-              retryable: false,
-            },
-          }
+      const safeDraft: BookingSurfaceEventDraft = draft.kind === 'error'
+        ? (() => {
+            // The decision's own `retryAfterMs` is the fact channel of the planner's typed refusal: it is consumed
+            // here and never becomes a field of the event. Every other key of the draft and of its error is kept as
+            // it came, so an unknown field still reaches the validator and is refused exactly as before.
+            const { retryAfterMs, ...draftRest } = draft as BookingPlannerErrorDecision
+            const { retryAfterSeconds: _authoredHint, ...draftError } = draft.error
+            const code = normalizeBookingErrorCode(draft.error.code)
+            const retryAfterSeconds = bootRefusalRetryAfterSeconds(code, retryAfterMs)
+            return {
+              ...draftRest,
+              kind: 'error' as const,
+              error: {
+                ...draftError,
+                code,
+                message: safeBookingErrorMessage(code),
+                // An error event closes this task immediately. Until the public
+                // protocol has an idempotent same-task retry command, claiming
+                // that such an event is retryable would send the client into a
+                // guaranteed task_terminal response on its next request.
+                retryable: false,
+                ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
+              },
+            }
+          })()
         : draft
       const event = { schemaVersion: 'booking.surface' as const, eventId: this.idFactory('event'), taskId, contextRef: state.contextRef, sequence: state.lastSequence + 1, emittedAt: this.now(), ...safeDraft } as Exclude<BookingSurfaceEvent, { kind: 'operation' }>
       const checked = validateBookingSurfaceEvent(event)

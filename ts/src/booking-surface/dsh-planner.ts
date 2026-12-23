@@ -2308,7 +2308,9 @@ export async function createDshEmbeddedBookingPlanner(
             logPlannerBootAdmissionRefused(error)
             portPromise = undefined
             if (runPort) retire(runPort)
-            return [{ kind: 'error', error: { code: 'PLANNER_BOOT_ADMISSION_REFUSED', message: providerFailureMessage('PLANNER_BOOT_ADMISSION_REFUSED'), retryable: true } }]
+            // The gate's hint travels with the decision as this turn's own fact (milliseconds, as the gate gave it);
+            // the runtime turns it into the optional `retryAfterSeconds` of the error event the caller receives.
+            return [{ kind: 'error', error: { code: 'PLANNER_BOOT_ADMISSION_REFUSED', message: providerFailureMessage('PLANNER_BOOT_ADMISSION_REFUSED'), retryable: true }, retryAfterMs: error.retryAfterMs }]
           }
           // A port that fails its own initialize (createManagedDshRunPort with
           // initializeTimeoutMs) rejects with the SDK's raw typed message,

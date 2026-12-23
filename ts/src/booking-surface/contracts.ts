@@ -8,7 +8,7 @@
 /** Compatibility line. Additive compatible changes retain this value; breaking changes must bump it. */
 export const BOOKING_SURFACE_SCHEMA_VERSION = 'booking.surface' as const
 /** Diagnostic SHA-256 of the exact local schema artifact; it detects drift but is not a compatibility gate. */
-export const BOOKING_SURFACE_SCHEMA_SHA256 = 'a6b4ded86998a25a3345a0813d46cf7c43c9c91c14c5a6cac053af75f8064847' as const
+export const BOOKING_SURFACE_SCHEMA_SHA256 = 'dba351ae4dfbce0de3dcafea7aa84a7f5febc9053ef1917b87ff6117cdd428dd' as const
 export const BOOKING_SURFACE_VERSION_HEADER = 'x-booking-surface-version' as const
 export const BOOKING_SURFACE_SCHEMA_SHA256_HEADER = 'x-booking-surface-schema-sha256' as const
 
@@ -472,4 +472,9 @@ export type BookingSurfaceEvent =
   | (BookingEventBase & { kind: 'operation'; action: BookingReadAction })
   | (BookingEventBase & { kind: 'explanation'; explanation: { text: string; factRefs: string[] } })
   | (BookingEventBase & { kind: 'terminal'; terminal: { status: 'completed' | 'stopped'; summary: string; factRefs: string[] } })
-  | (BookingEventBase & { kind: 'error'; error: { code: string; message: string; retryable: boolean } })
+  // The error payload is a closed set plus one optional hint. `retryAfterSeconds` is whole seconds to wait before asking
+  // again — the unit and the name of the `Retry-After` answer a refusal raised before the stream starts — and it is
+  // present only on `PLANNER_BOOT_ADMISSION_REFUSED`, the one refusal that can say when to come back. Every other
+  // code's payload is exactly `{ code, message, retryable }`. An optional field added to an existing line is a
+  // compatible additive change: the version stays `booking.surface` and the schema hash stays diagnostic (ADR-23).
+  | (BookingEventBase & { kind: 'error'; error: { code: string; message: string; retryable: boolean; retryAfterSeconds?: number } })
