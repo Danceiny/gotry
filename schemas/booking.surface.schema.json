@@ -1810,6 +1810,25 @@
                 },
                 "retryable": {
                   "type": "boolean"
+                },
+                "retryAfterSeconds": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "if": {
+                "properties": {
+                  "retryAfterSeconds": true
+                },
+                "required": [
+                  "retryAfterSeconds"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "code": {
+                    "const": "PLANNER_BOOT_ADMISSION_REFUSED"
+                  }
                 }
               }
             }
