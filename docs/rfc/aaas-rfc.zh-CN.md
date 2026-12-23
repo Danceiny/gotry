@@ -173,7 +173,7 @@ lease record: { key: "<org_id>/<tenant_id>", owner: <replica_id>, epoch: <int>, 
 - **边界。** 一条新 ADR 为该层取代 C2：绑定内网地址、按组织的凭证、永不进公网 nginx、永不被浏览器触达（C16 不变）。若持久化介质需要 sidecar，同一条 ADR 一并修订 C1。
 - **边界 ADR 状态（2026-11-19 已接受）。** ADR-27，见 [ADR 展开](../adr-expansions.zh-CN.md) §8.27——两项 founder 决策均已落定：鉴权器形态为绑定请求摘要的短时效签名断言（实装以「BFF 能签发」事实为前置），Litestream 引入已确认（import 以事实 F-3 为前置）；边界的运营验收仍等 UAT 多副本演练。
 - **桥。** 同一租约模式按组织应用。落到任一副本的扩展长轮询都转发给该组织的桥 owner。job 匹配增加「组织相同」条件。
-- **可观测性。** 以 HMAC id 为键的按租户、按组织指标，租约与 epoch 事件，复制延迟，以及配额拒绝；不含 PII。导出器是 `MetricsSink`（`metrics-sink.ts`，run-all §107）：它订阅 run-all §103 的 `ObservabilityHub`，以 HMAC 租约键为键渲染 Prometheus 文本（text exposition 0.0.4），至多 `maxTenants` 个租户桶外加一个 `__overflow__` 桶，任何标签都不含原始 owner、路径、邮箱或 URL，标签值转义，相同计数逐字节相同地输出。在 `/metrics` 路由上暴露 `render()` 属于部署面，不属于本库。
+- **可观测性。** 以 HMAC id 为键的按租户、按组织指标，租约与 epoch 事件，复制延迟、配额拒绝，以及一个副本的 planner 启动准入（排队深度、等待、录取与拒绝，不带任何键）；不含 PII。导出器是 `MetricsSink`（`metrics-sink.ts`，run-all §107）：它订阅 run-all §103 的 `ObservabilityHub`，以 HMAC 租约键为键渲染 Prometheus 文本（text exposition 0.0.4），至多 `maxTenants` 个租户桶外加一个 `__overflow__` 桶，任何标签都不含原始 owner、路径、邮箱或 URL，标签值转义，相同计数逐字节相同地输出。在 `/metrics` 路由上暴露 `render()` 属于部署面，不属于本库。
 - **滚动发布。** 所有权只在 schema 与特性集兼容的副本之间移动，遵循 ADR-23 的交集规则。
 - **过渡备选（Q5）。** 保留按节点的回环实例，在 hotel-be 加租户粘滞路由，并共享持久存储。这样改动的边界更少，但扩容仍与 hotel-be 节点耦合。
 
@@ -209,6 +209,7 @@ lease record: { key: "<org_id>/<tenant_id>", owner: <replica_id>, epoch: <int>, 
 | 共用资源 | 威胁 | 控制措施 | 证据 |
 |---|---|---|---|
 | 副本的 CPU 与内存 | S-17 | 每棵 planner 进程树都在上限之下运行：V8 堆上限、按采样的整树 RSS 与 CPU 上限，以及对 worker 一直不换行的单行长度上限。越界的树被杀死，其轮次以不可重试的 `PLANNER_FAILED` 结束，绝不在新端口上重跑。连续十次采样都看不到的树，按它自己的一类越界处理，所以失明的采样器会失败即关闭 | run-all §96 |
+| 启动 planner 树 | S-17 | 启动准入闸门（`PlannerBootGate`）让一个副本同一时刻至多启动 `maxConcurrentBoots` 棵 planner 树；其余先到先得排队至多 `maxWaitMs`，届时仍未被服务的轮次以带类型、可重试的 `PLANNER_BOOT_ADMISSION_REFUSED` 结束，且什么都没启动。排队等待不占树自己的启动预算，所以真正起不来的树仍如实报启动超时 | run-all §109，[容量基线](../ops/aaas-capacity-baseline.zh-CN.md) |
 | 副本的文件描述符 | S-17 | `maxOpenTenants`：超过上限的租户在取租约或建任何文件之前就被拒绝（带类型的 503，不带重试提示）。一个已打开的租户约占三个描述符；只有交接或关闭路由器才会释放槽位 | run-all §96、[容量基线](../ops/aaas-capacity-baseline.zh-CN.md) |
 | LLM 凭证 | S-18 | 回环 broker 持有上游密钥与 base URL；每棵 planner 进程树拿到一张短期 ticket，它只对该 broker 有效，请求数有界，并随其端口一起失效；撤销 ticket 同时取消它正在进行的请求。broker 从不转发上游的错误体（子进程拿到状态码、封闭的错误码与类别和数字形式的重试提示），所以原样回显了所收到凭证的上游也不会把它交给子进程；交给子进程的端口还限制连接数，并丢弃一直不开始请求的连接。broker 同时度量用量，于是花费记到发起调用的租户头上，而不是按配置的最坏情形计 | run-all §97 |
 | 提供方的 prompt 缓存 | S-16 | 每租户一个 HMAC 标签，位于各租户共用的指令之后、任何由租户派生的字节之前，所以两个租户最多只能共享到它为止的缓存前缀 | run-all §98 |
