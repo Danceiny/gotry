@@ -25,7 +25,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -36,6 +36,14 @@ import { LeaseHeldError } from '../src/tenant-state/errors.ts'
 import { deriveLedgerTenantId, leaseKeyFor } from '../src/tenant-state/ids.ts'
 import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
+import {
+  acksIn as acksInLogs,
+  checkSampleBookkeeping,
+  gracefulEpochsOf,
+  readDrillLogs,
+  verifyTenant,
+  type DrillEntry,
+} from './tenant-drill-verdicts.ts'
 
 const TS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
 const WORKER = join(TS_DIR, 'scripts', 'tenant-state-drill-worker.ts')
@@ -136,65 +144,13 @@ interface Entry {
   flushed?: boolean
 }
 
+/** The verdicts are the shared ones of `tenant-drill-verdicts.ts`; these two keep the call sites of this suite. */
 function readLogs(): Entry[] {
-  const entries: Entry[] = []
-  for (const file of readdirSync(logDir)) {
-    for (const line of readFileSync(join(logDir, file), 'utf8').split('\n')) {
-      if (!line) continue
-      try {
-        entries.push(JSON.parse(line) as Entry)
-      } catch {
-        // A replica killed mid-write leaves one torn last line.
-      }
-    }
-  }
-  return entries.sort((a, b) => a.wall - b.wall)
+  return readDrillLogs(logDir)
 }
 
-const acksIn = (label: string, epoch: number): number => readLogs().filter(e => e.t === 'ack' && e.tenant === label && e.epoch === epoch).length
+const acksIn = (label: string, epoch: number): number => acksInLogs(readLogs(), label, epoch)
 const epochOf = async (key: string): Promise<number> => (await leases.read(key))?.epoch ?? 0
-
-/**
- * The `covered` sample of every snapshot of one tenant that was published, by epoch and sequence number.
- *
- * A sample belongs to the snapshot that was taken for it, and only the sequence number says which one that is. An
- * attempt that failed to publish leaves no number behind (the next attempt takes the number it would have had),
- * and the final flush of a handoff takes a number without a sample at all. A sample read by its position among
- * the attempts is therefore the sample of another snapshot as soon as one attempt fails in the middle of an epoch.
- */
-function coveredSamples(logs: readonly Entry[], label: string): Map<number, Map<number, number>> {
-  const samples = new Map<number, Map<number, number>>()
-  for (const entry of logs) {
-    if (entry.t !== 'snap' || entry.tenant !== label || entry.epoch === undefined || entry.seq === undefined || entry.covered === undefined) continue
-    const bySeq = samples.get(entry.epoch) ?? new Map<number, number>()
-    if (!bySeq.has(entry.seq)) bySeq.set(entry.seq, entry.covered)
-    samples.set(entry.epoch, bySeq)
-  }
-  return samples
-}
-
-/**
- * Pins the bookkeeping I4 reads the samples with, on the shape that turned main red on Node 22 (run 50967872886):
- * an attempt that failed to publish in the middle of an epoch, and a handoff flush that took the next number
- * without a sample of its own. Read by position, the flush was given the sample of the attempt before it.
- */
-function checkSampleBookkeeping(): void {
-  const probe: Entry[] = [
-    { t: 'snap-start', replica: 'w1', wall: 1, tenant: 'a', epoch: 3, covered: 20 },
-    { t: 'snap', replica: 'w1', wall: 2, tenant: 'a', epoch: 3, seq: 1, covered: 20 },
-    { t: 'snap-start', replica: 'w1', wall: 3, tenant: 'a', epoch: 3, covered: 40 },
-    { t: 'snap-failed', replica: 'w1', wall: 4, tenant: 'a', epoch: 3, code: 'GOTRY_TENANT_FENCED' },
-    { t: 'snap-start', replica: 'w1', wall: 5, tenant: 'a', epoch: 3, covered: 60 },
-    { t: 'snap', replica: 'w1', wall: 6, tenant: 'a', epoch: 3, seq: 2, covered: 60 },
-    { t: 'snap-start', replica: 'w2', wall: 7, tenant: 'b', epoch: 1, covered: 9 },
-    { t: 'snap', replica: 'w2', wall: 8, tenant: 'b', epoch: 1, seq: 1, covered: 9 },
-  ]
-  const a = coveredSamples(probe, 'a')
-  eq(a.get(3)?.get(1), 20, 'I4 a sample is read by the sequence number of the snapshot it was taken for')
-  eq(a.get(3)?.get(2), 60, 'I4 an attempt that failed to publish takes no number, so the next snapshot keeps its own sample')
-  eq(a.get(3)?.get(3), undefined, 'I4 the final flush of a handoff has no sample of its own and is given no other one')
-  eq(coveredSamples(probe, 'b').get(1)?.get(1), 9, 'I4 the samples of another tenant are not read')
-}
 
 async function crash(replica: Replica): Promise<void> {
   replica.child.kill('SIGKILL')
@@ -268,19 +224,14 @@ try {
 
   // ---- verification --------------------------------------------------------------------------------------
   console.log('-- verification: a fresh replica takes each tenant over and the ledger is compared with the logs')
-  checkSampleBookkeeping()
+  checkSampleBookkeeping({ ok, eq })
   const verifier = new TenantRouter({
     stateRoot: join(root, 'verifier'), replicaId: 'verifier', leases, durable, ttlMs: 1_500, marginMs: 400, autoRenew: true,
   })
   const logs = readLogs()
   eq(logs.filter(e => e.t === 'start').length, nextReplica - 1, 'every replica logged its start')
 
-  const gracefulEpochs = new Map<string, Set<number>>()
-  for (const entry of logs) {
-    if (entry.t === 'event' && entry.event === 'released' && entry.flushed === true && entry.key !== undefined && entry.epoch !== undefined) {
-      gracefulEpochs.set(entry.key, (gracefulEpochs.get(entry.key) ?? new Set<number>()).add(entry.epoch))
-    }
-  }
+  const gracefulEpochs = gracefulEpochsOf(logs)
 
   let totalAcks = 0
   let totalLost = 0
@@ -296,72 +247,23 @@ try {
       }
     }
 
-    // I1: consecutive epochs, one grant each.
-    const grants = leases.history(key).filter(entry => entry.op === 'acquire')
-    eq(grants.map(entry => entry.epoch), grants.map((_, index) => index + 1), `I1 tenant ${label}: lease epochs are consecutive`)
-    ok(grants.length >= (label === 'a' ? 5 : 3), `tenant ${label} changed hands at least ${label === 'a' ? 5 : 3} times (${grants.length} grants)`)
-    const grantedAt = new Map(grants.map(entry => [entry.epoch, entry.atMs]))
-
-    // I2 and I3: one writer per epoch, and no acknowledgement after the next owner took the lease.
-    const acks = logs.filter(e => e.t === 'ack' && e.tenant === label)
-    const writers = new Map<number, Set<string>>()
-    for (const ack of acks) writers.set(ack.epoch as number, (writers.get(ack.epoch as number) ?? new Set<string>()).add(ack.replica))
-    for (const [epoch, who] of writers) ok(who.size === 1, `I2 tenant ${label} epoch ${epoch}: written by ${[...who].join(', ')}`)
-    for (const ack of acks) {
-      const next = grantedAt.get((ack.epoch as number) + 1)
-      if (next !== undefined) ok((ack.at as number) < next, `I3 tenant ${label}: ack of epoch ${ack.epoch} #${ack.n} at ${ack.at} is before the next grant at ${next}`)
-    }
-
-    // I4: the lineage described by the durable copies, and the ledger equal to it.
-    const restored = handle.restoredFrom
-    assert.ok(restored, `tenant ${label} has a durable lineage to restore`)
-    const chain: Array<{ epoch: number; seq: number }> = []
-    for (let cursor: { epoch: number; seq: number } | null = restored; cursor !== null;) {
-      chain.unshift({ epoch: cursor.epoch, seq: cursor.seq })
-      const baseBytes = await durable.get(`${key}/e${String(cursor.epoch).padStart(8, '0')}/base.json`)
-      assert.ok(baseBytes, `epoch ${cursor.epoch} pinned its base`)
-      const base = JSON.parse(Buffer.from(baseBytes).toString('utf8')) as { from: { epoch: number; seq: number } | null }
-      cursor = base.from
-    }
-    const samples = coveredSamples(logs, label)
-    const expected = new Set<string>()
-    const writesInChain = new Map<number, number>()
-    let previousEvents = 0
-    for (const link of chain) {
-      const manifestBytes = await durable.get(`${key}/e${String(link.epoch).padStart(8, '0')}/snap-${String(link.seq).padStart(6, '0')}.json`)
-      assert.ok(manifestBytes, `the manifest of e${link.epoch}/snap-${link.seq} exists`)
-      const manifest = JSON.parse(Buffer.from(manifestBytes).toString('utf8')) as { events: number }
-      const written = manifest.events - previousEvents
-      previousEvents = manifest.events
-      writesInChain.set(link.epoch, written)
-      const covered = samples.get(link.epoch)?.get(link.seq)
-      // The final flush of a handoff has no sample: it is taken by the router, after the drain, and I5 holds it to
-      // every acknowledged write of its epoch instead.
-      if (covered !== undefined) {
-        eq(written, covered, `I4 tenant ${label}: e${link.epoch}/snap-${link.seq} holds exactly the ${covered} writes acknowledged before it began`)
-        checkedLinks += 1
-      }
-      for (let n = 1; n <= written; n += 1) expected.add(`${label}:${link.epoch}:${n}`)
-    }
-    const present = handle.run(ledger => (ledger.db.prepare("SELECT idem_key FROM events WHERE kind = 'tenant-state.drill'").all() as Array<{ idem_key: string }>).map(row => row.idem_key))
-    eq(new Set(present), expected, `I4/I6 tenant ${label}: the ledger holds exactly the lineage, no write of another epoch, replica or tenant`)
-    eq(present.length, expected.size, `I4 tenant ${label}: no event twice`)
-
-    // I5: graceful epochs lose nothing; crashed epochs lose only the tail after their last pinned snapshot.
-    for (const epoch of gracefulEpochs.get(key) ?? []) {
-      eq(writesInChain.get(epoch) ?? 0, acksIn(label, epoch), `I5 tenant ${label}: graceful epoch ${epoch} lost no acknowledged write`)
-    }
-    let lost = 0
-    for (const [epoch, who] of writers) {
-      void who
-      const tail = acksIn(label, epoch) - (writesInChain.get(epoch) ?? 0)
-      ok(tail >= 0, `I5 tenant ${label} epoch ${epoch}: the lineage holds no more than was acknowledged`)
-      ok(tail <= 400, `I5 tenant ${label} epoch ${epoch}: the lost tail (${tail}) stays within a few snapshot intervals`)
-      lost += tail
-    }
-    totalAcks += acks.length
-    totalLost += lost
-    console.log(`  ok - tenant ${label}: ${grants.length} epochs, ${acks.length} acknowledged writes, lineage of ${chain.length} snapshots with ${expected.size} events, ${lost} acknowledged writes in crashed tails`)
+    // I1-I6, by the verdicts this drill shares with the container drill of `aaas-uat-drill.ts`.
+    const verdict = await verifyTenant({
+      label,
+      key,
+      handle,
+      durable,
+      grants: leases.history(key).filter(entry => entry.op === 'acquire'),
+      logs,
+      gracefulEpochs: gracefulEpochs.get(key),
+      minGrants: label === 'a' ? 5 : 3,
+      maxLostTail: 400,
+      assertions: { ok, eq },
+    })
+    checkedLinks += verdict.checkedLinks
+    totalAcks += verdict.acks
+    totalLost += verdict.lost
+    console.log(`  ok - tenant ${label}: ${verdict.grants} epochs, ${verdict.acks} acknowledged writes, lineage of ${verdict.chain} snapshots with ${verdict.events} events, ${verdict.lost} acknowledged writes in crashed tails`)
   }
   await verifier.close()
 

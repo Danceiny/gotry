@@ -210,6 +210,7 @@ Readability is not polish; it is a usability metric of documentation. Rules:
 | [ops/security.md](ops/security.md) | Security policy and vulnerability disclosure: reporting channel, triage discipline, append-only security event log |
 | [ops/ledger-tenant-repair.md](ops/ledger-tenant-repair.md) | #254 ledger tenant repair owner-gate checklist (dry-run → authorize → apply → private receipt) |
 | [ops/aaas-capacity-baseline.md](ops/aaas-capacity-baseline.md) | AaaS capacity baseline (measured, living): cost per open tenant, per takeover and per booted planner, and which numbers still need a real-node probe |
+| [ops/aaas-uat-drill.md](ops/aaas-uat-drill.md) | AaaS UAT drill (living): the container topology, the five faults and their named assertions, how to run it, and why a run on this host is not ADR-27 acceptance evidence |
 
 ### assets/ and superpowers/
 
