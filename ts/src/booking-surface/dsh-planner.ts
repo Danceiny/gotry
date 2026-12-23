@@ -1812,6 +1812,9 @@ class PlannerTurnDeadlineExceeded extends Error {
 /** Observed floor for one converged planner provider run; below this a retry cannot plausibly finish. */
 const PLANNER_MIN_VIABLE_RUN_MS = 12_000
 
+/** Total wall-clock budget of one planner turn when `turnTimeoutMs` says nothing. The composition root names the same number. */
+export const PLANNER_TURN_TIMEOUT_MS = 12_000
+
 /**
  * Budget for our own initialize handshake. The SDK default (10s) is a
  * model-side fallback applied to a local process start; measured against this
@@ -1976,7 +1979,7 @@ export async function createDshEmbeddedBookingPlanner(
 ): Promise<DshEmbeddedBookingPlannerHandle> {
   if (options.runPort && options.runPortFactory) throw new Error('booking_planner_run_port_ambiguous')
   if (options.cachePartition !== undefined) assertPromptCachePartition(options.cachePartition)
-  const turnTimeoutMs = options.turnTimeoutMs ?? 12_000
+  const turnTimeoutMs = options.turnTimeoutMs ?? PLANNER_TURN_TIMEOUT_MS
   if (!Number.isSafeInteger(turnTimeoutMs) || turnTimeoutMs < 1 || turnTimeoutMs > 120_000) {
     throw new Error('booking_planner_turn_timeout_invalid')
   }

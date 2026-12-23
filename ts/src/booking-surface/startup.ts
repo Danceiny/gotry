@@ -8,14 +8,19 @@ import { ensureLedger, type StateLedger } from '../state-ledger.ts'
 import {
   buildDshPlannerEnvironment,
   createDshEmbeddedBookingPlanner,
+  PLANNER_TURN_TIMEOUT_MS,
+  resolveBookingCopilotWarmupMode,
   type DshEmbeddedBookingPlannerHandle,
   type DshEmbeddedBookingPlannerOptions,
+  type DshPlannerTurnMetric,
 } from './dsh-planner.ts'
 import { BookingCopilotTaskRuntime } from './runtime.ts'
 import { BOOKING_COPILOT_INGRESS_MODES, type BookingCopilotIngressMode, type BookingIngressBinding, type BookingIngressPrincipal } from './contracts.ts'
 import type { BookingTenancy, TenantPlannerProvider } from './tenancy.ts'
 import { assertManagedDshLimitsEnforceable, type ManagedDshResourceLimits } from './managed-dsh-run-port.ts'
+import { PlannerBootGate } from '../tenant-seam/boot-admission.ts'
 import type { LlmTicketIssuer, LlmTicketOptions, LlmUsageReport } from '../tenant-seam/llm-broker.ts'
+import type { ObservabilityHub } from '../tenant-state/observability.ts'
 import {
   startBookingCopilotServer,
   type BookingCopilotServerHandle,
@@ -148,6 +153,99 @@ export const DEFAULT_TENANT_PLANNER_RESOURCE_LIMITS: ManagedDshResourceLimits = 
   maxLineChars: 8 * 1024 * 1024,
 })
 
+/** What the multi-tenant composition root reads beside the planner options themselves. Suites inject both. */
+export interface TenantPlannerProviderOptions {
+  /** Where the boot gate's configuration comes from. Defaults to `process.env`. */
+  readonly env?: Record<string, string | undefined>
+  /** Where the boot gate's events go, and through that hub to a `MetricsSink`. Absent: the gate still works and reports to no one. */
+  readonly hub?: ObservabilityHub
+}
+
+/** Trees this replica starts at the same instant when the environment says nothing (docs/ops/aaas-capacity-baseline.md §3). */
+const DEFAULT_BOOT_ADMISSION_MAX_CONCURRENT_BOOTS = 4
+/** Longest a turn queues for a boot slot when the environment says nothing: inside the planner's own 12 s turn deadline. */
+const DEFAULT_BOOT_ADMISSION_MAX_WAIT_MS = 8_000
+
+/** A positive integer from the environment, or the fallback when the variable is unset or empty; anything else is the named error. */
+function parseBootAdmissionInteger(error: string, raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(error)
+  return value
+}
+
+/**
+ * The replica's boot admission gate: the caller's own when it brought one in `base.bootAdmission`, otherwise one built
+ * from the environment unless the environment turned it off. Every value is read here, at construction, so a typo is a
+ * named error before any child process exists — a knob that only failed at a turn's first port would read as a boot
+ * timeout to whoever found it.
+ *
+ * A gate that could never admit a port's two trees is refused here as well, under the name the planner itself uses
+ * (`booking_planner_boot_admission_too_small`): the effective warm-up mode is resolved exactly as the planner resolves
+ * it, so both places agree on what a port is going to ask the gate for. The startup line names the effective numbers,
+ * including whether the wait budget reaches the turn deadline — not an error, since a short queue is still served, but
+ * a number an operator has to be able to see.
+ */
+function resolveTenantBootAdmission(
+  base: Omit<DshEmbeddedBookingPlannerOptions, 'stateRoot'>,
+  options: TenantPlannerProviderOptions,
+): PlannerBootGate | undefined {
+  const env = options.env ?? process.env
+  const rawMode = env.GOTRY_BOOKING_COPILOT_BOOT_ADMISSION
+  if (rawMode !== undefined && rawMode !== '' && rawMode !== 'on' && rawMode !== 'off') {
+    throw new Error('booking_copilot_boot_admission_mode_invalid')
+  }
+  const maxConcurrentBoots = parseBootAdmissionInteger(
+    'booking_copilot_boot_admission_max_concurrent_boots_invalid',
+    env.GOTRY_BOOKING_COPILOT_BOOT_ADMISSION_MAX_CONCURRENT_BOOTS,
+    DEFAULT_BOOT_ADMISSION_MAX_CONCURRENT_BOOTS,
+  )
+  const maxWaitMs = parseBootAdmissionInteger(
+    'booking_copilot_boot_admission_max_wait_ms_invalid',
+    env.GOTRY_BOOKING_COPILOT_BOOT_ADMISSION_MAX_WAIT_MS,
+    DEFAULT_BOOT_ADMISSION_MAX_WAIT_MS,
+  )
+  const gate = base.bootAdmission ?? (rawMode === 'off' ? undefined : new PlannerBootGate({
+    maxConcurrentBoots,
+    maxWaitMs,
+    ...(options.hub ? { onEvent: options.hub.onBootAdmission } : {}),
+  }))
+  if (gate === undefined) return undefined
+  if (gate.maxConcurrentBoots < 2 && resolveBookingCopilotWarmupMode(base.warmup) !== 'off') {
+    throw new Error(`booking_planner_boot_admission_too_small: a gate that starts ${gate.maxConcurrentBoots} tree at a time cannot admit the two trees a warming port starts; set GOTRY_BOOKING_COPILOT_BOOT_ADMISSION_MAX_CONCURRENT_BOOTS to 2 or more, or turn the warm-up off`)
+  }
+  const turnTimeoutMs = base.turnTimeoutMs ?? PLANNER_TURN_TIMEOUT_MS
+  process.stderr.write(`[gotry-booking-copilot] planner boot admission: ${JSON.stringify({
+    maxConcurrentBoots: gate.maxConcurrentBoots,
+    maxWaitMs: gate.maxWaitMs,
+    turnTimeoutMs,
+    maxWaitCoversTurnDeadline: gate.maxWaitMs >= turnTimeoutMs,
+    source: base.bootAdmission ? 'caller' : 'env',
+  })}\n`)
+  return gate
+}
+
+/**
+ * The turn metric of a gated planner, as the composition root needs it. A planner handed an `onMetric` stops writing
+ * its own `[booking-copilot] planner metric:` line, so the real planner's ports get that same line written here, and
+ * every metric — the caller's own hook included — also reaches the tenancy, whose meter decides what an invocation
+ * that reported nothing is charged. Telemetry never changes the boundary: nothing here throws out.
+ */
+function turnMetricReporter(
+  base: Omit<DshEmbeddedBookingPlannerOptions, 'stateRoot'>,
+  context: Parameters<TenantPlannerProvider['forTenant']>[0],
+  realPlanner: boolean,
+): (metric: DshPlannerTurnMetric) => void {
+  const writesItsOwnLine = realPlanner && !base.runPort && !base.runPortFactory
+  return (metric) => {
+    try {
+      context.reportTurnMetric?.(metric)
+      if (base.onMetric) base.onMetric(metric)
+      else if (writesItsOwnLine) console.info('[booking-copilot] planner metric:', JSON.stringify(metric))
+    } catch { /* telemetry must never affect the booking boundary */ }
+  }
+}
+
 /**
  * The sampler is the only thing between a runaway planner child and the replica. If it cannot see the process table, the
  * limits would silently govern nothing, so this fails first, with a name, before any child starts. Limits that need no
@@ -160,10 +258,15 @@ export const assertPlannerLimitsEnforceable: (limits: ManagedDshResourceLimits) 
  * beside another tenant's. Planners are created lazily by the dsh adapter (no process starts until a session needs one).
  * The dsh adapter does not report token usage yet, so until it does every invocation is charged the quota policy's
  * worst case (`TenantQuotas.chargeUnprovenInvocation`).
+ *
+ * One call is one replica, so this is also where the replica's boot admission gate is built: every tenant's planner of
+ * this replica shares one `PlannerBootGate` (docs/ops/aaas-capacity-baseline.md §3), configured from the environment,
+ * unless the caller brought its own in `base.bootAdmission` or turned the default off.
  */
 export function createDshTenantPlannerProvider(
   base: Omit<DshEmbeddedBookingPlannerOptions, 'stateRoot'>,
   createPlanner: (options: DshEmbeddedBookingPlannerOptions) => Promise<DshEmbeddedBookingPlannerHandle> = createDshEmbeddedBookingPlanner,
+  options: TenantPlannerProviderOptions = {},
 ): TenantPlannerProvider {
   // The real dsh planner of the tenant form never holds the deployment's LLM credential (docs/rfc/aaas-rfc.md §4.8, S-18):
   // it is built with a broker that gives each planner process tree a ticket. A planner factory injected by a suite is
@@ -171,6 +274,7 @@ export function createDshTenantPlannerProvider(
   if (createPlanner === createDshEmbeddedBookingPlanner && base.llmTickets === undefined) {
     throw new Error('tenant_planner_credential_broker_required')
   }
+  const gate = resolveTenantBootAdmission(base, options)
   const handles: DshEmbeddedBookingPlannerHandle[] = []
   const realPlanner = createPlanner === createDshEmbeddedBookingPlanner
   let governable = false
@@ -193,6 +297,7 @@ export function createDshTenantPlannerProvider(
       const handle = await createPlanner({
         ...base,
         ...(llmTickets ? { llmTickets } : {}),
+        ...(gate ? { bootAdmission: gate, onMetric: turnMetricReporter(base, context, realPlanner) } : {}),
         resourceLimits: base.resourceLimits ?? DEFAULT_TENANT_PLANNER_RESOURCE_LIMITS,
         // Both come from the tenant, never from the deployment-wide base: a shared label or root would defeat the point.
         cachePartition: context.cachePartition,
@@ -209,6 +314,7 @@ export function createDshTenantPlannerProvider(
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'booking_copilot_planner_shutdown_failed')
     },
+    snapshot: () => gate?.snapshot() ?? null,
   }
 }
 

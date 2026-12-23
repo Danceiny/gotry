@@ -12,7 +12,9 @@
  * the nightly evidence uses), bridge job rate, and ledger size. Windows are rolling, driven by an injected
  * monotonic clock. The LLM budget is checked before a turn and charged after it, so it can be overshot by the
  * turns in flight: a soft cap, by design. A planner invocation that reports no usage (or zero tokens) is charged the
- * configured worst case instead of nothing, so a silent or zero-answering feed cannot make the budget unreachable.
+ * configured worst case instead of nothing, so a silent or zero-answering feed cannot make the budget unreachable;
+ * the one exception is an invocation the replica's boot gate turned away before it started anything, which the
+ * metering seam (`tenancy.ts`) never charges here.
  *
  * State is per replica. Tenant-affine routing gives a tenant one owner, so tenant quotas hold fleet-wide; an
  * organization's quota is per replica until a shared counter is chosen (A3).
@@ -86,9 +88,11 @@ export interface QuotaPolicy {
 }
 
 /**
- * Starting values, not a decision: they are conservative and unreviewed, and a deployment sets its own.
- * Each tenant cap sits below its organization's, and each organization's below the global one, so that no single
- * tenant can fill an organization and no single organization can fill the service.
+ * Starting values, not a decision: a deployment sets its own. The two concurrency caps are the measured ones
+ * (docs/ops/aaas-capacity-baseline.md §3): a node of that class cannot serve 64 turns inside a planner turn's
+ * deadline, and an organization takes half of what the node serves. Each tenant cap sits below its organization's,
+ * and each organization's below the global one, so that no single tenant can fill an organization and no single
+ * organization can fill the service. The rest are unreviewed and conservative.
  */
 export const DEFAULT_QUOTA_POLICY: QuotaPolicy = Object.freeze({
   tenant: {
@@ -99,13 +103,13 @@ export const DEFAULT_QUOTA_POLICY: QuotaPolicy = Object.freeze({
     ledgerBytes: 64 * 1024 * 1024,
   },
   organization: {
-    concurrentTurns: 16,
+    concurrentTurns: 8,
     turns: { limit: 600, windowMs: 60_000 },
     llm: { tokens: 20_000_000, costUsd: 100, windowMs: 3_600_000 },
     bridgeJobs: { limit: 120, windowMs: 60_000 },
     ledgerBytes: 8 * 1024 * 1024 * 1024,
   },
-  globalConcurrentTurns: 64,
+  globalConcurrentTurns: 16,
   unprovenInvocation: { tokens: 50_000, costUsd: 0.25 },
 })
 

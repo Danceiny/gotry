@@ -14,12 +14,14 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { MeasuredLlmUsage } from '../llm-price-table.ts'
+import type { BootAdmissionSnapshot } from '../tenant-seam/boot-admission.ts'
 import { assertSeamTenant, deriveSeamTenant, InvalidPrincipalError, SeamError, seamTenantKey, UnknownOrganizationError, type AuthenticatedCaller, type CallerAuthenticator, type CallerRequest, type OrganizationKeyring, type SeamTenant } from '../tenant-seam/seam.ts'
 import { QuotaExceededError, type TenantQuotas } from '../tenant-seam/quotas.ts'
 import { InvalidTenantIdError, ReplicaAtCapacityError, RouterClosedError, TenantDrainingError, TenantStateError } from '../tenant-state/errors.ts'
 import { derivePromptCachePartition } from '../tenant-state/ids.ts'
 import type { TenantHandle, TenantRouter } from '../tenant-state/tenant-router.ts'
 import type { BookingCopilotIngressMode, BookingIngressBinding, BookingIngressPrincipal } from './contracts.ts'
+import type { DshPlannerTurnMetric } from './dsh-planner.ts'
 import { BookingCopilotTaskRuntime, type BookingCopilotRuntimeOptions, type BookingPlannerSession, type BookingPlannerSessionFactory } from './runtime.ts'
 
 /** What a deployment gives the planner for one tenant. */
@@ -36,12 +38,20 @@ export interface TenantPlannerContext {
    * outside an invocation of this tenant is dropped, never charged to anyone else.
    */
   reportUsage(model: string, usage: MeasuredLlmUsage): void
+  /**
+   * Reports what the planner's own turn metric says about the invocation in progress, as it ends. Optional: a provider
+   * whose planner reports nothing leaves every invocation unproven, which is charged the worst case. A report from
+   * outside an invocation of this tenant is dropped, like a usage report.
+   */
+  reportTurnMetric?(metric: DshPlannerTurnMetric): void
 }
 
 export interface TenantPlannerProvider {
   /** The planner session factory of one tenant. Called once per tenant and cached. */
   forTenant(context: TenantPlannerContext): Promise<BookingPlannerSessionFactory>
   close(): Promise<void>
+  /** The replica's planner boot gate as an operator reads it right now; `null` when this provider gates nothing. */
+  snapshot?(): BootAdmissionSnapshot | null
 }
 
 /** One planner shared by every tenant. Sessions are still keyed by tenant here, but the planner's own files are shared: for fixtures. */
@@ -89,9 +99,22 @@ export class TenantBindingError extends SeamError {
 interface InvocationMeter {
   readonly tenantKey: string
   reported: boolean
+  /** The replica's boot gate turned this invocation away before it started anything: no tree, no provider call, nothing to charge. */
+  refusedBeforeStart: boolean
 }
 
 const invocations = new AsyncLocalStorage<InvocationMeter>()
+
+/**
+ * Whether a turn metric says the gate refused this invocation before it started anything. The planner's own facts for
+ * the turn, not a guess from an error code: `boot_refused` with no harness run and no model step is a turn whose first
+ * port was turned away at the gate, before a scratch directory, a ticket or a process existed. A refusal that came
+ * after an earlier attempt of the same turn (the gate turned away the *retry's* fresh port) still counts at least one
+ * harness run, and is charged like any other invocation that reported nothing.
+ */
+function refusedBeforeAnythingStarted(metric: DshPlannerTurnMetric): boolean {
+  return metric.outcome === 'boot_refused' && metric.harnessRunCount === 0 && metric.modelStepCount === 0
+}
 
 function ledgerBytes(handle: TenantHandle): number {
   return handle.run((ledger) => {
@@ -192,6 +215,11 @@ export class BookingTenancy {
             // An unpriced model or malformed counts leave the invocation unproven: it is charged the worst case below.
           }
         },
+        reportTurnMetric: (metric) => {
+          const meter = invocations.getStore()
+          if (!meter || meter.tenantKey !== key) return
+          if (refusedBeforeAnythingStarted(metric)) meter.refusedBeforeStart = true
+        },
       }).then((inner) => (task) => this.metered(inner(task), seam, key))
       planner.catch(() => this.planners.delete(key))
       this.planners.set(key, planner)
@@ -199,16 +227,20 @@ export class BookingTenancy {
     return planner
   }
 
-  /** Wraps a planner session so that every invocation is charged: what it reported, or the worst case if it reported nothing. */
+  /**
+   * Wraps a planner session so that every invocation is charged: what it reported, or the worst case if it reported
+   * nothing — except an invocation the replica's boot gate turned away before it started anything, which cost the
+   * replica no tree and no provider call, and is charged nothing at all.
+   */
   private metered(session: BookingPlannerSession, tenant: SeamTenant, key: string): BookingPlannerSession {
     const { quotas } = this.options
     return {
       next: async (input) => {
-        const meter: InvocationMeter = { tenantKey: key, reported: false }
+        const meter: InvocationMeter = { tenantKey: key, reported: false, refusedBeforeStart: false }
         try {
           return await invocations.run(meter, () => session.next(input))
         } finally {
-          if (!meter.reported) quotas.chargeUnprovenInvocation(tenant)
+          if (!meter.reported && !meter.refusedBeforeStart) quotas.chargeUnprovenInvocation(tenant)
         }
       },
       ...(session.close ? { close: () => session.close!() } : {}),
