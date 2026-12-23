@@ -9,7 +9,8 @@
  *   R  render: text exposition 0.0.4 grammar (metric names, labels, numbers), HELP/TYPE for every family,
  *      fixed family order, sorted series and byte-identical output for the same counts in any insertion order.
  *   C  counts: router events by type, fences by reason, quota refusals by scope and dimension, the open-slot
- *      gauge, and publish count, failures and last/max lag equal the hub's `snapshot()`.
+ *      gauge, publish count, failures and last/max lag, and the boot gate's admissions, refusals, queue depth,
+ *      trees and last/max wait equal the hub's `snapshot()`.
  *   T  tenants: series are split by lease key (organization id + HMAC tenant id); no personal identifier
  *      reaches the text, and a key that is not a lease key folds into `__overflow__`.
  *   O  overflow: `maxTenants` is validated before subscribing; tenants beyond it share `__overflow__`; a flood
@@ -111,6 +112,12 @@ const FAMILY_TYPES: Readonly<Record<string, 'counter' | 'gauge'>> = {
   gotry_aaas_snapshot_publish_failed_total: 'counter',
   gotry_aaas_snapshot_publish_last_lag_ms: 'gauge',
   gotry_aaas_snapshot_publish_max_lag_ms: 'gauge',
+  gotry_aaas_planner_boot_admissions_total: 'counter',
+  gotry_aaas_planner_boot_refusals_total: 'counter',
+  gotry_aaas_planner_boot_queue_depth: 'gauge',
+  gotry_aaas_planner_boot_trees: 'gauge',
+  gotry_aaas_planner_boot_wait_last_ms: 'gauge',
+  gotry_aaas_planner_boot_wait_max_ms: 'gauge',
 }
 const FAMILY_ORDER = Object.keys(FAMILY_TYPES)
 
@@ -271,6 +278,12 @@ function assertMatchesHubSnapshot(families: readonly Family[], snapshot: Observa
   assert.equal(singleValue(families, 'gotry_aaas_snapshot_publish_failed_total'), snapshot.publish.failed, 'publish failed matches snapshot')
   assert.equal(singleValue(families, 'gotry_aaas_snapshot_publish_last_lag_ms'), snapshot.publish.lastLagMs ?? 0, 'publish last lag matches snapshot')
   assert.equal(singleValue(families, 'gotry_aaas_snapshot_publish_max_lag_ms'), snapshot.publish.maxLagMs, 'publish max lag matches snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_admissions_total'), snapshot.bootAdmission.admitted, 'boot admissions match snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_refusals_total'), snapshot.bootAdmission.refused, 'boot refusals match snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_queue_depth'), snapshot.bootAdmission.queueDepth, 'boot queue depth matches snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_trees'), snapshot.bootAdmission.booting, 'booting trees match snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_wait_last_ms'), snapshot.bootAdmission.lastWaitMs, 'boot last wait matches snapshot')
+  assert.equal(singleValue(families, 'gotry_aaas_planner_boot_wait_max_ms'), snapshot.bootAdmission.maxWaitMs, 'boot max wait matches snapshot')
 }
 
 function routerEventOf(type: (typeof ROUTER_EVENT_TYPES)[number], key: string = KEY_A): RouterEvent {
@@ -483,6 +496,29 @@ try {
     assert.equal(valueAt(families, 'gotry_aaas_quota_refusals_total', { scope: 'organization', dimension: 'concurrent_turns' }), undefined)
   })
 
+  await check('C4 the boot gate\'s records render as unlabelled replica counters and gauges: the gauges follow every record, the waits only the admissions', () => {
+    const hub = new ObservabilityHub()
+    const sink = new MetricsSink({ hub, maxTenants: 2 })
+    hub.onBootAdmission({ outcome: 'queued', waitedMs: 0, queueDepth: 2, booting: 1, retryAfterMs: null, reason: null })
+    let families = parseExposition(sink.render())
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_queue_depth'), 2, 'the queue depth gauge follows a queueing')
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_trees'), 1)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_admissions_total'), 0)
+    hub.onBootAdmission({ outcome: 'admitted', waitedMs: 120, queueDepth: 1, booting: 2, retryAfterMs: null, reason: null })
+    hub.onBootAdmission({ outcome: 'admitted', waitedMs: 40, queueDepth: 0, booting: 3, retryAfterMs: null, reason: null })
+    hub.onBootAdmission({ outcome: 'released', waitedMs: 0, queueDepth: 0, booting: 2, retryAfterMs: null, reason: null })
+    hub.onBootAdmission({ outcome: 'refused', waitedMs: 1_000, queueDepth: 0, booting: 2, retryAfterMs: 500, reason: 'wait_budget' })
+    families = parseExposition(sink.render())
+    assertMatchesHubSnapshot(families, hub.snapshot())
+    assert.deepEqual(hub.snapshot().bootAdmission, { admitted: 2, refused: 1, queueDepth: 0, booting: 2, lastWaitMs: 40, maxWaitMs: 120 })
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_admissions_total'), 2)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_refusals_total'), 1)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_queue_depth'), 0)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_trees'), 2)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_wait_last_ms'), 40, 'a refusal is not an admission: its wait does not become the last one')
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_wait_max_ms'), 120)
+  })
+
   // ---- T: tenants and privacy -----------------------------------------------------------------
   console.log('-- T tenants and privacy')
   await check('T1 two tenants split into separate series keyed by the lease key; the text names neither subject nor issuer', () => {
@@ -663,6 +699,7 @@ try {
       handler({ kind: 'router_event', event: { type: 'evil"} 7 # HELP injected', key: KEY_A, epoch: 1 } } as unknown as ObservabilityRecord)
       handler({ kind: 'fence', fence: { key: KEY_A, epoch: 1, reason: 'evil_reason' } } as unknown as ObservabilityRecord)
       handler({ kind: 'quota_refusal', refusal: { scope: 'evil_scope', dimension: 'turn_rate', limit: 1, retryAfterMs: 1 } } as unknown as ObservabilityRecord)
+      handler({ kind: 'boot_admission', event: { outcome: 'admitted', waitedMs: 'evil', queueDepth: 'evil', booting: 1, retryAfterMs: null, reason: null } } as unknown as ObservabilityRecord)
       handler({ kind: 'unknown_kind', payload: 'x' } as unknown as ObservabilityRecord)
     })
     const output = sink.render()
@@ -670,6 +707,8 @@ try {
     assert.equal(samplesOf(families, 'gotry_aaas_router_events_total').length, 0)
     assert.equal(samplesOf(families, 'gotry_aaas_fences_total').length, 0)
     assert.equal(samplesOf(families, 'gotry_aaas_quota_refusals_total').length, 0)
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_admissions_total'), 0, 'a boot record whose numbers are not numbers counts nothing')
+    assert.equal(singleValue(families, 'gotry_aaas_planner_boot_queue_depth'), 0)
     assert.ok(!output.includes('evil') && !output.includes('injected'))
   })
 

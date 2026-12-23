@@ -91,6 +91,12 @@ export interface ManagedDshRunPortOptions {
    * the serving process log surface these markers were missing from.
    */
   bootLog?: (line: string) => void
+  /**
+   * Called with each completed initialize handshake as its checkpoint arrives, ahead of the terminal reply of the
+   * request that performed it. A port that waits for the reply would hold whatever it holds for the whole run that
+   * follows; this is the earliest point at which the tree is known to be up. A throw is contained.
+   */
+  onBoot?: (observation: DshBootObservation) => void
   [key: string]: unknown
 }
 
@@ -130,7 +136,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
   constructor(options: ManagedDshRunPortOptions = {}) {
     const defaultWorker = join(dirname(fileURLToPath(import.meta.url)), 'dsh-worker.js')
     const workerPath = options.workerPath ?? (existsSync(defaultWorker) ? defaultWorker : defaultWorker.replace(/\.js$/, '.ts'))
-    const { workerPath: _worker, graceMs = 500, cleanupRole, env, groupObserver, bootLog, limits, ...harnessOptions } = options
+    const { workerPath: _worker, graceMs = 500, cleanupRole, env, groupObserver, bootLog, onBoot, limits, ...harnessOptions } = options
     assertPositiveLimit('heapMb', limits?.heapMb)
     assertPositiveLimit('maxRssBytes', limits?.maxRssBytes)
     assertPositiveLimit('maxCpuSeconds', limits?.maxCpuSeconds)
@@ -141,6 +147,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
     this.graceMs = graceMs
     this.groupObserver = groupObserver ?? snapshotManagedDshGroup
     this.bootLog = bootLog ?? ((line: string) => { process.stderr.write(`${line}\n`) })
+    this.onBoot = onBoot
     this.constructedAtMs = Date.now()
     this.runtime = new LocalSubprocessRuntime(new Context())
     this.handle = this.runtime.spawn({
@@ -187,6 +194,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
   private readonly cleanupDeadlineMs: number
   private readonly groupObserver: typeof snapshotManagedDshGroup
   private readonly bootLog: (line: string) => void
+  private readonly onBoot: ((observation: DshBootObservation) => void) | undefined
   private readonly constructedAtMs: number
   private booted: DshBootObservation | undefined
 
@@ -305,6 +313,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
           if (message.boot.mode === 'started') {
             this.emitBootLog(`HARNESS_BOOT_STAGE ${JSON.stringify({ role: this.cleanupRole, initializeMs: message.boot.initializeMs, mode: 'started' })}`)
           }
+          try { this.onBoot?.(message.boot) } catch { /* an observer must never break the worker protocol */ }
           if (message.ok === undefined) continue
         }
         const waiter = this.pending.get(message.id); if (!waiter) continue

@@ -3,7 +3,7 @@
  *
  * `ObservabilityHub` keeps counters in the process and hands every record to its subscribers; this sink is the
  * exporter the skeleton's header left out. It subscribes to the hub, aggregates each record by tenant key and
- * event dimension, and renders the result in the Prometheus text exposition format 0.0.4: `# HELP` and `# TYPE`
+ * event dimension (and the boot gate's records by their own replica-level facts), and renders the result in the Prometheus text exposition format 0.0.4: `# HELP` and `# TYPE`
  * for every metric family, then the sample lines, with label values escaped (`\\`, `\"`, `\n`) and every family
  * stably sorted so the same counts always render to the same bytes.
  *
@@ -139,6 +139,12 @@ export class MetricsSink {
   private publishFailed = 0
   private publishLastLagMs = 0
   private publishMaxLagMs = 0
+  private bootAdmitted = 0
+  private bootRefused = 0
+  private bootQueueDepth = 0
+  private bootTrees = 0
+  private bootWaitLastMs = 0
+  private bootWaitMaxMs = 0
   private readonly off: () => void
 
   constructor(options: MetricsSinkOptions) {
@@ -183,6 +189,22 @@ export class MetricsSink {
       case 'open_slots':
         this.openSlots = record.count
         return
+      case 'boot_admission': {
+        // The gate's record carries no label at all: only counts and gauges of this replica. A record whose
+        // numbers are not numbers changes nothing.
+        const { outcome, waitedMs, queueDepth, booting } = record.event
+        if (!Number.isFinite(queueDepth) || !Number.isFinite(booting)) return
+        this.bootQueueDepth = queueDepth
+        this.bootTrees = booting
+        if (outcome === 'admitted' && Number.isFinite(waitedMs)) {
+          this.bootAdmitted += 1
+          this.bootWaitLastMs = waitedMs
+          if (waitedMs > this.bootWaitMaxMs) this.bootWaitMaxMs = waitedMs
+        } else if (outcome === 'refused') {
+          this.bootRefused += 1
+        }
+        return
+      }
       case 'snapshot_publish': {
         const { seq, lagMs } = record.sample
         this.publishCount += 1
@@ -239,6 +261,12 @@ export class MetricsSink {
     appendFamily(lines, 'gotry_aaas_snapshot_publish_failed_total', 'counter', 'Durable-copy publish measurements whose publish failed.', [{ labels: [], value: this.publishFailed }])
     appendFamily(lines, 'gotry_aaas_snapshot_publish_last_lag_ms', 'gauge', 'Lag of the most recent durable-copy publish in milliseconds; 0 before the first.', [{ labels: [], value: this.publishLastLagMs }])
     appendFamily(lines, 'gotry_aaas_snapshot_publish_max_lag_ms', 'gauge', 'Largest durable-copy publish lag seen in milliseconds.', [{ labels: [], value: this.publishMaxLagMs }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_admissions_total', 'counter', 'Planner boot admissions this replica granted, one per caller.', [{ labels: [], value: this.bootAdmitted }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_refusals_total', 'counter', 'Planner boot admissions this replica turned away, one per caller.', [{ labels: [], value: this.bootRefused }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_queue_depth', 'gauge', 'Callers waiting for a planner boot slot on this replica, as last recorded.', [{ labels: [], value: this.bootQueueDepth }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_trees', 'gauge', 'Planner trees holding a boot slot on this replica, as last recorded.', [{ labels: [], value: this.bootTrees }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_wait_last_ms', 'gauge', 'Queue wait of the most recent granted planner boot admission in milliseconds; 0 before the first.', [{ labels: [], value: this.bootWaitLastMs }])
+    appendFamily(lines, 'gotry_aaas_planner_boot_wait_max_ms', 'gauge', 'Longest queue wait of any granted planner boot admission in milliseconds.', [{ labels: [], value: this.bootWaitMaxMs }])
     return `${lines.join('\n')}\n`
   }
 

@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url'
 import { BOOKING_READ_ACTION_KINDS, type ActionReceipt, type BookingCopilotTurn, type BookingReadAction, type SearchCriteriaPatch } from './contracts.ts'
 import { buildTimeAnchor } from '../time-anchor.ts'
 import { assertPromptCachePartition } from '../tenant-state/ids.ts'
+import { PlannerBootAdmissionRefused, type BootLease, type PlannerBootGate } from '../tenant-seam/boot-admission.ts'
 import type { LlmTicketIssuer } from '../tenant-seam/llm-broker.ts'
 export { formatUtcOffsetLabel } from '../time-anchor.ts'
 import {
@@ -107,7 +108,7 @@ export interface DshPlannerRunPort {
 export type DshPlannerClock = Date | (() => Date)
 
 export interface DshPlannerTurnMetric {
-  outcome: 'operation' | 'terminal' | 'provider_error' | 'timeout' | 'boot_timeout' | 'typed_decision_required' | 'failed' | 'resource_limit'
+  outcome: 'operation' | 'terminal' | 'provider_error' | 'timeout' | 'boot_timeout' | 'boot_refused' | 'typed_decision_required' | 'failed' | 'resource_limit'
   decisionSource: 'runtime' | 'model'
   elapsedMs: number
   /** Calls across the Harness run/session seam; one run can contain repairs. */
@@ -128,6 +129,9 @@ export interface DshPlannerTurnMetric {
    */
   bootMs?: number
   bootMode?: DshBootObservation['mode']
+  /** A turn the replica's boot gate would not admit: how long it waited, and how long to wait before asking again. */
+  bootWaitMs?: number
+  retryAfterMs?: number
   actionKind?: BookingReadAction['kind']
 }
 
@@ -179,6 +183,17 @@ export interface DshEmbeddedBookingPlannerOptions {
    * the turn ends as a non-retryable `PLANNER_FAILED`; it is never retried on a fresh port. Absent: none, as before.
    */
   resourceLimits?: ManagedDshResourceLimits
+  /**
+   * The replica's boot admission gate (AaaS, docs/rfc/aaas-rfc.md §4.8; docs/ops/aaas-capacity-baseline.md). With a
+   * gate, no planner process tree of this planner starts until the gate admits it: at most `maxConcurrentBoots`
+   * trees are starting at any instant, the rest wait first-come-first-served for at most `maxWaitMs`, and a turn
+   * that is not served in time ends as a typed, retryable `PLANNER_BOOT_ADMISSION_REFUSED` that started nothing.
+   * A tree that is admitted and then cannot come up still reports its own `PLANNER_BOOT_TIMEOUT`. One gate per
+   * replica, shared by every tenant's planner. It governs the real ports this planner creates; an injected
+   * `runPort` or `runPortFactory` is its caller's own. Absent: nothing is gated and every port starts its trees at
+   * once, exactly as before.
+   */
+  bootAdmission?: PlannerBootGate
 }
 
 export interface DshEmbeddedBookingPlannerHandle {
@@ -404,8 +419,20 @@ export function plannerChildEnvironment(
   return { ...resolved, ...tombstones, DEEPSEEK_API_KEY: ticket.token, DEEPSEEK_BASE_URL: ticket.baseUrl }
 }
 
-/** Shared by the planner and real-subprocess proofs; owns its scratch directory. */
-export async function createRealRunPort(options: DshEmbeddedBookingPlannerOptions): Promise<DshPlannerRunPort> {
+/** What one call to `createRealRunPort` is told about the turn it starts a port for. */
+export interface RealRunPortBoot {
+  /**
+   * Aborts a boot admission that is still waiting: a turn that no longer wants its trees (its own deadline passed,
+   * or the planner is closing) leaves the queue at once and starts nothing.
+   */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Shared by the planner and real-subprocess proofs; owns its scratch directory. With `options.bootAdmission` the
+ * port is asked for only once the gate admits its trees; without one, nothing about the call changes.
+ */
+export async function createRealRunPort(options: DshEmbeddedBookingPlannerOptions, boot: RealRunPortBoot = {}): Promise<DshPlannerRunPort> {
   const resolved = resolveRealRunPortConfig(options)
   const { provider, model, modelSource, reasoningEffort, maxTokens } = resolved
   // Every real port, not only the first one of a process, starts a child only where the tree limits can be enforced.
@@ -417,6 +444,29 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
     provider, model, modelSource, reasoningEffort: reasoningEffort ?? null, maxTokens,
   }))
 
+  // The gate is asked before anything exists, so a refused caller leaves no scratch directory, no ticket and no
+  // process behind. A port with the production warmer starts two trees at once, so it takes two slots at once and
+  // can never be holding one while it waits for the other.
+  const gate = options.bootAdmission
+  const warming = process.env.GOTRY_BOOKING_COPILOT_WARMUP !== '0'
+  const lease = gate ? await gate.acquire(warming ? 2 : 1, boot.signal) : undefined
+  try {
+    if (lease && boot.signal?.aborted) throw gate!.refuse('caller_aborted', lease.waitedMs)
+    return await startAdmittedRunPort(options, resolved, warming, lease)
+  } catch (error) {
+    lease?.release()
+    throw error
+  }
+}
+
+/** The port itself, once its trees hold their slots. Every failure from here on gives the slots back. */
+async function startAdmittedRunPort(
+  options: DshEmbeddedBookingPlannerOptions,
+  resolved: ResolvedRealRunPortConfig,
+  warming: boolean,
+  lease: BootLease | undefined,
+): Promise<DshPlannerRunPort> {
+  const { provider, model, reasoningEffort, maxTokens } = resolved
   const scratch = mkdtempSync(join(tmpdir(), 'gotry-booking-dsh-'))
   const dshHome = join(scratch, 'home')
   mkdirSync(dshHome, { recursive: true })
@@ -429,6 +479,15 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
   // after the steps above that can fail (a full disk, no descriptors), so none of them can leave a live ticket behind.
   const ticket = options.llmTickets?.issue()
   const childEnv = plannerChildEnvironment(resolved.childEnv, ticket)
+
+  // The task tree's slot is freed the moment its handshake is known to have settled — the boot checkpoint, a first
+  // request that failed, or the port being closed — and never for the provider run that follows.
+  let taskTreeSettled = false
+  const settleTaskTree = (): void => {
+    if (taskTreeSettled) return
+    taskTreeSettled = true
+    lease?.releaseTree()
+  }
 
   let managedPort: DshPlannerRunPort
   try {
@@ -458,6 +517,7 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
       disposeEofGraceMs: 500,
       disposeGraceMs: 500,
       env: childEnv,
+      ...(lease ? { onBoot: settleTaskTree } : {}),
       ...(options.resourceLimits ? { limits: options.resourceLimits } : {}),
       ...(options.dshBin ? { dshBin: options.dshBin } : {}),
     })
@@ -485,7 +545,7 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
   // not make the task port ready; its lifecycle is still part of this port,
   // so close must terminate both trees before removing the shared scratch
   // directory.
-  if (process.env.GOTRY_BOOKING_COPILOT_WARMUP !== '0') {
+  if (warming) {
     try {
       warmer = createManagedDshRunPort({
         cleanupRole: 'warmer',
@@ -518,14 +578,21 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
     }
     void warmer.warmup?.()
       .catch(() => undefined)
-      .finally(() => { void closeWarmer().catch(() => undefined) })
+      .finally(() => {
+        lease?.releaseTree()
+        void closeWarmer().catch(() => undefined)
+      })
   }
 
   let closePromise: Promise<void> | undefined
   return {
     async warmup() {
       if (closePromise) throw new Error('booking_planner_run_port_closed')
-      await managedPort.warmup?.()
+      try {
+        await managedPort.warmup?.()
+      } finally {
+        settleTaskTree()
+      }
     },
     // The wrapper must not hide the boot measurement: it is the only signal
     // that separates our own initialize cost from the provider budget.
@@ -534,11 +601,16 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
     },
     async run(prompt, runOptions) {
       if (closePromise) throw new Error('booking_planner_run_port_closed')
-      return managedPort.run(prompt, runOptions)
+      try {
+        return await managedPort.run(prompt, runOptions)
+      } finally {
+        settleTaskTree()
+      }
     },
     close() {
       if (closePromise) return closePromise
       closePromise = (async () => {
+        settleTaskTree()
         const results = await Promise.allSettled([managedPort.close(), closeWarmer()])
         // Whatever the cleanup did, the credential stops working with the port.
         ticket?.revoke()
@@ -1485,6 +1557,7 @@ type ProviderFailure = {
     | 'PLANNER_SCHEMA_SHAPE_INVALID'
     | 'PLANNER_PROVIDER_TIMEOUT'
     | 'PLANNER_BOOT_TIMEOUT'
+    | 'PLANNER_BOOT_ADMISSION_REFUSED'
     | 'PLANNER_CONFIGURATION_INVALID'
     | 'PLANNER_FAILED'
   retryable: boolean
@@ -1596,6 +1669,7 @@ function providerFailureMessage(code: ProviderFailure['code']): string {
     case 'PLANNER_SCHEMA_SHAPE_INVALID': return 'The planner produced a tool call whose arguments did not match the declared schema.'
     case 'PLANNER_PROVIDER_TIMEOUT': return 'The planner did not respond within the booking turn deadline.'
     case 'PLANNER_BOOT_TIMEOUT': return 'The planner runtime did not finish starting within its local boot budget.'
+    case 'PLANNER_BOOT_ADMISSION_REFUSED': return 'The planner runtime could not be started on this replica within the boot admission budget.'
     case 'PLANNER_CONFIGURATION_INVALID': return 'The planner provider configuration is invalid.'
     case 'PLANNER_FAILED': return 'The planner stopped unexpectedly before producing a usable action.'
   }
@@ -1673,6 +1747,40 @@ function logPlannerBootTimeout(port: DshPlannerRunPort | undefined): void {
     initializeMs: boot?.initializeMs ?? null,
     mode: boot?.mode ?? null,
   })}\n`)
+}
+
+/**
+ * One service-runtime line per turn the replica's boot gate would not admit: the same closed facts the typed refusal
+ * carries — why, how long it waited, how deep the queue was and the retry hint. No tenant, no task, nothing personal.
+ */
+function logPlannerBootAdmissionRefused(error: PlannerBootAdmissionRefused): void {
+  process.stderr.write(`PLANNER_BOOT_ADMISSION_REFUSED ${JSON.stringify({
+    reason: error.reason,
+    waitedMs: error.waitedMs,
+    maxWaitMs: error.maxWaitMs,
+    maxConcurrentBoots: error.maxConcurrentBoots,
+    queueDepth: error.queueDepth,
+    retryAfterMs: error.retryAfterMs,
+  })}\n`)
+}
+
+/**
+ * The signal that ends a gated turn's boot phase: its own deadline, or the planner closing. The timer is bounded by
+ * the turn timeout and cleared when the turn is over, and so is the listener.
+ */
+function turnBootSignal(ms: number, closed: AbortSignal): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController()
+  const timer = setTimeout(() => { controller.abort() }, ms)
+  const onClosed = (): void => { controller.abort() }
+  if (closed.aborted) controller.abort()
+  else closed.addEventListener('abort', onClosed, { once: true })
+  return {
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer)
+      closed.removeEventListener('abort', onClosed)
+    },
+  }
 }
 
 /**
@@ -1765,8 +1873,15 @@ export async function createDshEmbeddedBookingPlanner(
   // Preserve fail-fast startup configuration checks even though production
   // Harness processes are now created lazily and isolated per task.
   if (!options.runPort && !options.runPortFactory) resolveRealRunPortConfig(options)
+  // Real ports behind a boot gate: the gate's own typed refusal ends the boot phase, not a deadline race.
+  const gatedRealPorts = !options.runPort && !options.runPortFactory && options.bootAdmission !== undefined
+  // A gate that could never admit a port's two trees would fail every turn at its first one: say so at startup.
+  if (gatedRealPorts && process.env.GOTRY_BOOKING_COPILOT_WARMUP !== '0' && options.bootAdmission!.maxConcurrentBoots < 2) {
+    throw new Error('booking_planner_boot_admission_too_small')
+  }
 
   let closed = false
+  const closedController = new AbortController()
   let plannerClosePromise: Promise<void> | undefined
   const knownPorts = new Set<DshPlannerRunPort>()
   const closedPorts = new WeakSet<DshPlannerRunPort>()
@@ -1800,12 +1915,14 @@ export async function createDshEmbeddedBookingPlanner(
     let retirement: Promise<void> | undefined
     const ownsTaskPort = !options.runPort
 
-    const taskPort = async (): Promise<DshPlannerRunPort> => {
+    const taskPort = async (bootSignal?: AbortSignal): Promise<DshPlannerRunPort> => {
       if (retirement) await retirement
       if (!portPromise) {
         const created = options.runPort
           ? Promise.resolve(options.runPort)
-          : Promise.resolve(options.runPortFactory ? options.runPortFactory(taskId) : createRealRunPort(options))
+          : Promise.resolve(options.runPortFactory
+            ? options.runPortFactory(taskId)
+            : createRealRunPort(options, bootSignal ? { signal: bootSignal } : undefined))
         portPromise = created
         creatingPorts.add(created)
         void created.then((port) => {
@@ -1865,6 +1982,17 @@ export async function createDshEmbeddedBookingPlanner(
         let metricOutcome: DshPlannerTurnMetric['outcome'] = 'failed'
         let metricActionKind: BookingReadAction['kind'] | undefined
         let metricDecisionSource: DshPlannerTurnMetric['decisionSource'] = 'model'
+        let bootWaitMs: number | undefined
+        let retryAfterMs: number | undefined
+        // Behind a gate the turn's boot phase is bounded by this signal: an expiry while a turn waits for its slot
+        // is the gate's typed refusal (and starts nothing), where a deadline race would bill it as a provider stall.
+        const bootPhase = gatedRealPorts ? turnBootSignal(turnTimeoutMs, closedController.signal) : undefined
+        const bootSignal = bootPhase?.signal
+        let portRequestedAt = Date.now()
+        const portBeforeDeadline = (): Promise<DshPlannerRunPort> => {
+          portRequestedAt = Date.now()
+          return bootSignal ? taskPort(bootSignal) : beforePlannerDeadline(taskPort(), deadlineAt)
+        }
         try {
           const deterministicDecision = deterministicReceiptDecision(task)
           if (deterministicDecision) {
@@ -1873,7 +2001,7 @@ export async function createDshEmbeddedBookingPlanner(
             metricDecisionSource = 'runtime'
             return [deterministicDecision]
           }
-          runPort = await beforePlannerDeadline(taskPort(), deadlineAt)
+          runPort = await portBeforeDeadline()
           if (closed || sessionClosePromise) throw new Error(closed ? 'planner_closed' : 'planner_session_closed')
           // Every provider call, including a no-tool nudge, consumes one
           // bounded planner attempt. Any returned decision crosses the same
@@ -1974,7 +2102,7 @@ export async function createDshEmbeddedBookingPlanner(
                   attempt, softStallBudgetMs, remainingMs,
                 }))
                 retire(runPort)
-                const stallRetryPort = await beforePlannerDeadline(taskPort(), deadlineAt)
+                const stallRetryPort = await portBeforeDeadline()
                 if (closed || sessionClosePromise) throw new Error(closed ? 'planner_closed' : 'planner_session_closed')
                 if (isRetiredPort(stallRetryPort)) {
                   throw bootNeverCompleted(runPort) ? new PlannerBootTimeoutExceeded() : new PlannerTurnDeadlineExceeded()
@@ -2001,7 +2129,7 @@ export async function createDshEmbeddedBookingPlanner(
                   attempt, bootRemainingMs,
                 }))
                 retire(runPort)
-                const bootRetryPort = await beforePlannerDeadline(taskPort(), deadlineAt)
+                const bootRetryPort = await portBeforeDeadline()
                 if (closed || sessionClosePromise) throw new Error(closed ? 'planner_closed' : 'planner_session_closed')
                 if (isRetiredPort(bootRetryPort)) throw new PlannerBootTimeoutExceeded()
                 runPort = bootRetryPort
@@ -2010,8 +2138,14 @@ export async function createDshEmbeddedBookingPlanner(
               }
               if (error instanceof PlannerTurnDeadlineExceeded) {
                 // The turn deadline can expire while our own runtime is still
-                // starting; that phase is ours, not the provider's.
-                if (bootNeverCompleted(runPort)) throw new PlannerBootTimeoutExceeded()
+                // starting; that phase is ours, not the provider's. Behind a
+                // gate the turn spent that time waiting for a slot or was
+                // admitted too late to finish: the gate's refusal says so, and
+                // a boot timeout would blame a runtime that was never given
+                // its budget.
+                if (bootNeverCompleted(runPort)) {
+                  throw bootSignal?.aborted ? options.bootAdmission!.refuse('caller_aborted', Date.now() - portRequestedAt) : new PlannerBootTimeoutExceeded()
+                }
                 metricOutcome = 'timeout'
                 retire(runPort)
                 return [{ kind: 'error', error: { code: 'PLANNER_PROVIDER_TIMEOUT', message: providerFailureMessage('PLANNER_PROVIDER_TIMEOUT'), retryable: true } }]
@@ -2047,6 +2181,19 @@ export async function createDshEmbeddedBookingPlanner(
           retire(runPort)
           return [{ kind: 'error', error: { code: 'PLANNER_ATTEMPT_BUDGET_EXHAUSTED', message: 'GoTry exhausted the planner attempt budget without a decision.', retryable: true } }]
         } catch (error) {
+          // The replica's boot gate would not admit this turn. Nothing was
+          // started for it, so nothing is retired: the pending creation is
+          // dropped and a later turn asks again.
+          if (error instanceof PlannerBootAdmissionRefused) {
+            if (closed || sessionClosePromise) throw new Error(closed ? 'planner_closed' : 'planner_session_closed')
+            metricOutcome = 'boot_refused'
+            bootWaitMs = error.waitedMs
+            retryAfterMs = error.retryAfterMs
+            logPlannerBootAdmissionRefused(error)
+            portPromise = undefined
+            if (runPort) retire(runPort)
+            return [{ kind: 'error', error: { code: 'PLANNER_BOOT_ADMISSION_REFUSED', message: providerFailureMessage('PLANNER_BOOT_ADMISSION_REFUSED'), retryable: true } }]
+          }
           // A port that fails its own initialize (createManagedDshRunPort with
           // initializeTimeoutMs) rejects with the SDK's raw typed message,
           // never reaching the run loop; classify it as the boot timeout it is
@@ -2091,12 +2238,14 @@ export async function createDshEmbeddedBookingPlanner(
             proseNudgeRecovered: typed && harnessRunCount > 1,
             repairedValid: typed && (harnessRunCount > 1 || schemaRejectedCallCount > 0),
             ...(boot ? { bootMs: boot.initializeMs, bootMode: boot.mode } : {}),
+            ...(bootWaitMs === undefined ? {} : { bootWaitMs, retryAfterMs }),
             ...(metricActionKind ? { actionKind: metricActionKind } : {}),
           }
           try {
             if (options.onMetric) options.onMetric(metric)
             else if (!options.runPort && !options.runPortFactory) console.info('[booking-copilot] planner metric:', JSON.stringify(metric))
           } catch { /* telemetry must never affect the booking boundary */ }
+          bootPhase?.dispose()
           busy = false
         }
       },
@@ -2118,6 +2267,7 @@ export async function createDshEmbeddedBookingPlanner(
       if (plannerClosePromise) return plannerClosePromise
       closed = true
       plannerClosePromise = (async () => {
+        closedController.abort()
         await Promise.allSettled([...creatingPorts])
         const results = await Promise.allSettled([...knownPorts].map(closePort))
         const failures = results.flatMap((result) => result.status === 'rejected' ? [result.reason] : [])
