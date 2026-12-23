@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url'
 import { DirDurableStore } from '../src/tenant-state/durable-store.ts'
 import { LeaseHeldError } from '../src/tenant-state/errors.ts'
 import { deriveLedgerTenantId, leaseKeyFor } from '../src/tenant-state/ids.ts'
-import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
+import { SqliteLeaseStore, type LeaseRecord } from '../src/tenant-state/lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
 import {
   acksIn as acksInLogs,
@@ -165,6 +165,45 @@ async function takeover(label: string, key: string, previous: number): Promise<n
   return epoch
 }
 
+/**
+ * The replica that is serving tenant `label` now, with the lease record it holds: the record names one of our live
+ * replicas, and that replica has acknowledged writes in the epoch of the record.
+ *
+ * A replica serves both tenants, so a kill can take the owner of the other tenant with it, and the lease of a dead
+ * owner is not released: the record keeps naming it until the lease has expired and another replica acquires it. A
+ * caller that means to signal the owner of a tenant therefore has to wait for the tenant to be served again, not read
+ * the record and hope.
+ */
+async function liveOwner(label: string, key: string): Promise<{ replica: Replica; record: LeaseRecord; alreadyLive: boolean }> {
+  const probe = async (): Promise<{ record: LeaseRecord | null; replica: Replica | undefined; acks: number }> => {
+    const record = await leases.read(key)
+    return { record, replica: record === null ? undefined : replicas.get(record.owner), acks: record === null ? 0 : acksIn(label, record.epoch) }
+  }
+  const served = (value: { replica: Replica | undefined; acks: number }): boolean => value.replica !== undefined && value.acks >= 8
+  const first = await probe()
+  const found = served(first) ? first : await waitFor(`a live owner of tenant ${label} that acknowledges writes`, probe, served)
+  if (found.record === null || found.replica === undefined) throw new Error(`tenant ${label} has no live owner`)
+  return { replica: found.replica, record: found.record, alreadyLive: found === first }
+}
+
+/**
+ * Freezes the replica that is serving tenant `label`, and returns it with the record it held when the signal landed.
+ *
+ * The owner is read before the signal and again right after it: an epoch only ever moves forward, so the same owner
+ * and the same epoch on both sides mean that no other replica took the tenant in between, and the replica that was
+ * stopped was the owner at that moment. A record that changed under the signal belongs to a replica that is not the
+ * owner any more; it is resumed and the next owner is waited for.
+ */
+async function freezeLiveOwner(label: string, key: string): Promise<{ replica: Replica; record: LeaseRecord; alreadyLive: boolean }> {
+  for (;;) {
+    const candidate = await liveOwner(label, key)
+    candidate.replica.child.kill('SIGSTOP')
+    const after = await leases.read(key)
+    if (after !== null && after.owner === candidate.record.owner && after.epoch === candidate.record.epoch) return candidate
+    candidate.replica.child.kill('SIGCONT')
+  }
+}
+
 try {
   // ---- scenario ------------------------------------------------------------------------------------
   console.log('-- scenario: four replicas, two tenants, kills, a pause and a graceful handoff')
@@ -186,11 +225,12 @@ try {
   }
   console.log(`  ok - two SIGKILLs of the owner of tenant a: epoch now ${epochA}`)
 
-  const recordB = await leases.read(KEY_B)
-  const frozen = replicas.get(recordB?.owner ?? '')
-  assert.ok(frozen, 'the owner of tenant b is one of ours')
-  const frozenEpoch = recordB?.epoch ?? 0
-  frozen.child.kill('SIGSTOP')
+  // The owner of tenant b is frozen while it is serving: the two kills above may have taken b's owner with a's, and
+  // the record of a dead owner stands until its lease expires. `freezeLiveOwner` waits for b to be served by a live
+  // replica and makes sure the lease still names it when the signal lands.
+  const waitedForOwnerAt = Date.now()
+  const { replica: frozen, record: frozenRecord, alreadyLive } = await freezeLiveOwner('b', KEY_B)
+  const frozenEpoch = frozenRecord.epoch
   const takenAt = Date.now()
   const epochB = await takeover('b', KEY_B, frozenEpoch)
   await sleep(700)
@@ -199,11 +239,10 @@ try {
   await sleep(1_800)
   const afterResume = readLogs().filter(e => e.replica === frozen.id && e.wall >= resumedAt && (e.t === 'refused' || (e.t === 'event' && e.event === 'lost')))
   assert.ok(afterResume.length > 0, 'a frozen owner that wakes up past its lease is refused or told it lost the tenant, and the logs show it')
-  console.log(`  ok - owner of tenant b frozen past its lease (epoch ${frozenEpoch} -> ${epochB}), resumed after ${resumedAt - takenAt} ms: ${afterResume.length} refusals or losses logged after the resume`)
+  console.log(`  ok - owner of tenant b frozen past its lease (epoch ${frozenEpoch} -> ${epochB}), resumed after ${resumedAt - takenAt} ms: ${afterResume.length} refusals or losses logged after the resume (${alreadyLive ? 'its owner was live when the drill looked' : `waited ${takenAt - waitedForOwnerAt} ms for a live owner of tenant b`})`)
 
-  const gracefulOwner = replicas.get((await leases.read(KEY_A))?.owner ?? '')
-  assert.ok(gracefulOwner, 'the owner of tenant a is one of ours')
-  const gracefulEpoch = await epochOf(KEY_A)
+  const { replica: gracefulOwner, record: gracefulRecord } = await liveOwner('a', KEY_A)
+  const gracefulEpoch = gracefulRecord.epoch
   gracefulOwner.child.kill('SIGTERM')
   await gracefulOwner.exited
   replicas.delete(gracefulOwner.id)
