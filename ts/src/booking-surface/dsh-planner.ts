@@ -135,6 +135,78 @@ export interface DshPlannerTurnMetric {
   actionKind?: BookingReadAction['kind']
 }
 
+/**
+ * How a replica warms the cold-boot page cache of the Harness runtime (AaaS, docs/ops/aaas-capacity-baseline.md).
+ *
+ * The warm-up tree exists because a freshly deployed host pays for the profile, the patch and the plugins from a cold
+ * page cache inside the first user turn's soft-stall budget (commit 9c26651e). It starts *alongside* the task tree of
+ * the port that owns it, so it never speeds that port up: what it buys is the page cache every later port reads from.
+ * Warming once per replica process therefore keeps the benefit and drops the second tree from every port after the
+ * first; warming every port keeps paying for a page cache that is already warm.
+ *
+ * - `off`     no warm-up tree; a port starts one tree.
+ * - `once`    at most one warm-up tree per replica process, alongside the first real port that reaches it.
+ * - `always`  one warm-up tree alongside every real port: the behaviour before this mode existed.
+ */
+export type BookingCopilotWarmupMode = 'off' | 'once' | 'always'
+
+const WARMUP_MODES: readonly BookingCopilotWarmupMode[] = ['off', 'once', 'always']
+
+/**
+ * The warm-up mode of a port or a planner. An explicit option wins; `GOTRY_BOOKING_COPILOT_WARMUP` is only the default.
+ *
+ * `0` turns the warm-up off and `always` keeps one tree per port, both exactly as before. Unset is the production
+ * default, which is now `once`. `once` names the new default explicitly. Every other value a deployment may already
+ * have set keeps the behaviour it had before this mode existed — one warm-up tree per port — so no deployment that
+ * runs today changes under itself because of a value nobody documented.
+ *
+ * @throws Error `booking_planner_warmup_mode_invalid` for an explicit option that is not one of the three modes
+ */
+export function resolveBookingCopilotWarmupMode(
+  option?: BookingCopilotWarmupMode,
+  env: Record<string, string | undefined> = process.env,
+): BookingCopilotWarmupMode {
+  if (option !== undefined) {
+    if (!WARMUP_MODES.includes(option)) throw new Error('booking_planner_warmup_mode_invalid')
+    return option
+  }
+  const raw = env.GOTRY_BOOKING_COPILOT_WARMUP
+  if (raw === '0') return 'off'
+  if (raw === undefined || raw === 'once') return 'once'
+  return 'always'
+}
+
+/**
+ * The replica's single warm-up attempt. One service process is one replica, so this is process state, and it is spent
+ * the moment a port *attempts* to start its warm-up tree: a warm-up that failed does not make the next port pay for a
+ * second one, which is what would turn one broken warm-up into two trees on every port again. A port that never got
+ * as far as attempting one — the gate turned it away, its caller aborted, the scratch directory could not be made —
+ * gives the claim back, because nothing was attempted.
+ *
+ * The two functions below are the seam suites use to look at that state and to run a case from a clean replica.
+ */
+let replicaWarmupClaimed = false
+
+/** Whether this replica process has already claimed its one warm-up attempt. */
+export function replicaWarmupAttempted(): boolean {
+  return replicaWarmupClaimed
+}
+
+/** Forgets the replica's warm-up attempt, so the next port behaves like the first one of a fresh process. */
+export function resetReplicaWarmupAttempt(): void {
+  replicaWarmupClaimed = false
+}
+
+function claimReplicaWarmupAttempt(): boolean {
+  if (replicaWarmupClaimed) return false
+  replicaWarmupClaimed = true
+  return true
+}
+
+function releaseReplicaWarmupAttempt(): void {
+  replicaWarmupClaimed = false
+}
+
 export interface DshEmbeddedBookingPlannerOptions {
   /** Test/alternate transport injection at the real dsh SDK event boundary. */
   runPort?: DshPlannerRunPort
@@ -194,6 +266,19 @@ export interface DshEmbeddedBookingPlannerOptions {
    * once, exactly as before.
    */
   bootAdmission?: PlannerBootGate
+  /**
+   * How this planner warms the cold-boot page cache of the Harness runtime (AaaS, docs/ops/aaas-capacity-baseline.md).
+   * An explicit option wins; `GOTRY_BOOKING_COPILOT_WARMUP` is only the default when this is absent:
+   *
+   * - `off`: no warm-up tree at all. One tree per port.
+   * - `once`: at most one warm-up tree per replica *process*, started alongside the first real port that reaches it;
+   *   every later port starts its task tree only. This is the production default.
+   * - `always`: one warm-up tree alongside every real port, which is what the process did before this option existed.
+   *
+   * The warm-up tree starts at the same instant as the task tree it accompanies, so what it buys is the page cache the
+   * *later* ports read from: with `once` the first port still pays the cold cost and the ports after it do not.
+   */
+  warmup?: BookingCopilotWarmupMode
 }
 
 export interface DshEmbeddedBookingPlannerHandle {
@@ -429,6 +514,20 @@ export interface RealRunPortBoot {
 }
 
 /**
+ * The warm-up tree of one port, as this replica's single attempt is held for it: claimed before the gate is asked
+ * (so that exactly one port of a burst takes two slots and every other port takes one), spent when the tree is
+ * actually started.
+ */
+interface ReplicaWarmupAttempt {
+  /** Whether this port starts a warm-up tree alongside its task tree. */
+  readonly warming: boolean
+  /** Whether this port is the one holding the replica's single attempt; only `once` ever claims it. */
+  readonly claimed: boolean
+  /** True once this port has started, or tried to start, its warm-up tree. */
+  spent: boolean
+}
+
+/**
  * Shared by the planner and real-subprocess proofs; owns its scratch directory. With `options.bootAdmission` the
  * port is asked for only once the gate admits its trees; without one, nothing about the call changes.
  */
@@ -445,16 +544,22 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
   }))
 
   // The gate is asked before anything exists, so a refused caller leaves no scratch directory, no ticket and no
-  // process behind. A port with the production warmer starts two trees at once, so it takes two slots at once and
+  // process behind. A port that starts a warm-up tree starts two trees at once, so it takes two slots at once and
   // can never be holding one while it waits for the other.
   const gate = options.bootAdmission
-  const warming = process.env.GOTRY_BOOKING_COPILOT_WARMUP !== '0'
-  const lease = gate ? await gate.acquire(warming ? 2 : 1, boot.signal) : undefined
+  const warmupMode = resolveBookingCopilotWarmupMode(options.warmup)
+  const claimed = warmupMode === 'once' && claimReplicaWarmupAttempt()
+  const warmup: ReplicaWarmupAttempt = { warming: warmupMode === 'always' || claimed, claimed, spent: false }
+  let lease: BootLease | undefined
   try {
+    lease = gate ? await gate.acquire(warmup.warming ? 2 : 1, boot.signal) : undefined
     if (lease && boot.signal?.aborted) throw gate!.refuse('caller_aborted', lease.waitedMs)
-    return await startAdmittedRunPort(options, resolved, warming, lease)
+    return await startAdmittedRunPort(options, resolved, warmup, lease)
   } catch (error) {
     lease?.release()
+    // This port held the replica's one attempt and never got as far as starting a warm-up tree, so nothing was
+    // attempted and the next port may still take it. A port that warms under `always` never held it.
+    if (warmup.claimed && !warmup.spent) releaseReplicaWarmupAttempt()
     throw error
   }
 }
@@ -463,7 +568,7 @@ export async function createRealRunPort(options: DshEmbeddedBookingPlannerOption
 async function startAdmittedRunPort(
   options: DshEmbeddedBookingPlannerOptions,
   resolved: ResolvedRealRunPortConfig,
-  warming: boolean,
+  warmup: ReplicaWarmupAttempt,
   lease: BootLease | undefined,
 ): Promise<DshPlannerRunPort> {
   const { provider, model, reasoningEffort, maxTokens } = resolved
@@ -540,12 +645,17 @@ async function startAdmittedRunPort(
   // Cold-boot warmup: the first real initialize loads the profile, patches
   // and plugins from a cold page cache, which on a freshly deployed
   // host consumed the whole soft-stall budget of a newly created port's first
-  // user turn. One disposable worker starts alongside each real port — no
-  // provider call, own dshHome to avoid profile/state contention. This does
-  // not make the task port ready; its lifecycle is still part of this port,
-  // so close must terminate both trees before removing the shared scratch
-  // directory.
-  if (warming) {
+  // user turn. One disposable worker starts alongside the port — no provider
+  // call, own dshHome to avoid profile/state contention. This does not make
+  // the task port ready; its lifecycle is still part of this port, so close
+  // must terminate both trees before removing the shared scratch directory.
+  // It starts at the same instant as the task tree, so what it warms is the
+  // page cache the ports after this one read from: a replica warms once
+  // (`once`) and every later port starts its task tree alone.
+  if (warmup.warming) {
+    // From here on the replica's one attempt is spent: a warm-up that fails to start must not make the next port
+    // start a second one.
+    warmup.spent = true
     try {
       warmer = createManagedDshRunPort({
         cleanupRole: 'warmer',
@@ -1875,8 +1985,11 @@ export async function createDshEmbeddedBookingPlanner(
   if (!options.runPort && !options.runPortFactory) resolveRealRunPortConfig(options)
   // Real ports behind a boot gate: the gate's own typed refusal ends the boot phase, not a deadline race.
   const gatedRealPorts = !options.runPort && !options.runPortFactory && options.bootAdmission !== undefined
-  // A gate that could never admit a port's two trees would fail every turn at its first one: say so at startup.
-  if (gatedRealPorts && process.env.GOTRY_BOOKING_COPILOT_WARMUP !== '0' && options.bootAdmission!.maxConcurrentBoots < 2) {
+  // A gate that could never admit a port's two trees would fail every turn at its first one: say so at startup. The
+  // check is about the replica's configuration, not about the state of its process-wide warm-up claim: a planner is
+  // built per tenant, so a later one in the same process may still be the first to reach the replica's one warm-up
+  // attempt, and a planner that started fine and then failed at its first turn would be the worse answer.
+  if (gatedRealPorts && resolveBookingCopilotWarmupMode(options.warmup) !== 'off' && options.bootAdmission!.maxConcurrentBoots < 2) {
     throw new Error('booking_planner_boot_admission_too_small')
   }
 

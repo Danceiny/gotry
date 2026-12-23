@@ -1,13 +1,13 @@
 /**
  * The 32-port burst proof of the planner boot gate (AaaS, docs/rfc/aaas-capacity-baseline.md §2.3 and §3).
  *
- * The capacity baseline measured that a burst of 32 turns with the production warmer cannot start on this class of
- * host: every tree's start pays for every other tree's start, and the whole burst misses the planner's own 5 s boot
- * budget. This proof replays that burst in two states on the same host, with the real planner, no model call, and
- * the production default warmer on:
+ * The capacity baseline measured that a burst of 32 turns with a warm-up tree on every port cannot start on this class
+ * of host: every tree's start pays for every other tree's start, and the whole burst misses the planner's own 5 s boot
+ * budget. This proof replays that burst in two states on the same host, with the real planner and no model call:
  *
- *   ungated     the burst as it is today: every port starts its trees at once. Expected: at least one tree fails its
- *               boot budget (the worker reports HARNESS_BOOT_TIMEOUT) — the burst is real.
+ *   ungated     the burst with a warm-up tree on every port (`GOTRY_BOOKING_COPILOT_WARMUP=always`, what the
+ *               production default was before a replica warmed once): every port starts its trees at once. Expected:
+ *               at least one tree fails its boot budget (the worker reports HARNESS_BOOT_TIMEOUT) — the burst is real.
  *   gated       the same burst behind the gate (maxConcurrentBoots trees start at once, the rest queue first-come-
  *               first-served for at most maxWaitMs). Expected: every port either boots or is turned away by a typed,
  *               retryable refusal — not one reports a boot timeout.
@@ -121,9 +121,10 @@ async function runArm(name: 'ungated' | 'gated' | 'gated-tight'): Promise<number
       maxWaitMs,
       onEvent: (event) => { if (event.outcome === 'refused') console.log(`PROOF_REFUSAL ${JSON.stringify({ waitedMs: event.waitedMs, queueDepth: event.queueDepth, retryAfterMs: event.retryAfterMs, reason: event.reason })}`) },
     })
-  // The production default warmer is on (the configuration the baseline measured failing); nothing points at a
-  // listening provider, so no model call is made.
-  delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
+  // A warm-up tree on every port: the configuration the baseline measured failing, which is no longer the production
+  // default (`once` per replica, measured by planner-boot-warmup-proof.ts). Nothing points at a listening provider, so
+  // no model call is made.
+  process.env.GOTRY_BOOKING_COPILOT_WARMUP = 'always'
   const ENV = {
     PATH: process.env.PATH,
     DEEPSEEK_API_KEY: 'probe-key-not-used',
@@ -230,7 +231,7 @@ if (ARM !== undefined) {
 
 const arms = ['ungated', 'gated', 'gated-tight'].filter((arm) => ONLY === undefined || ONLY === arm)
 if (arms.length === 0) throw new RangeError(`--only takes ungated, gated or gated-tight, got ${ONLY}`)
-console.log(`planner boot admission proof: ${PORTS} ports per arm, production warmer on, no model call; gate maxConcurrentBoots=${MAX_CONCURRENT_BOOTS}, maxWaitMs=${MAX_WAIT_MS} (tight ${TIGHT_MAX_WAIT_MS} ms); memory floor ${MEMORY_FLOOR_MIB} MiB`)
+console.log(`planner boot admission proof: ${PORTS} ports per arm, a warm-up tree per port, no model call; gate maxConcurrentBoots=${MAX_CONCURRENT_BOOTS}, maxWaitMs=${MAX_WAIT_MS} (tight ${TIGHT_MAX_WAIT_MS} ms); memory floor ${MEMORY_FLOOR_MIB} MiB`)
 const reports: Array<Record<string, unknown>> = []
 let failed = false
 for (const arm of arms) {
