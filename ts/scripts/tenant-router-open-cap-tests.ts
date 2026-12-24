@@ -239,6 +239,36 @@ async function childRouterScenario(): Promise<void> {
   try { await victim.abandon() } catch (error) { abandonError = error }
   out({ step: 'abandon', freeBefore: freeBeforeAbandon, freeAfter: freeCount(), isOpen: victim.isOpen(), openCount: router.openCount(), error: abandonError === null ? null : describe(abandonError), fresh: await tryOpen(router, leases, 903) })
 
+  // ---- the shedding is not monotone: the descriptors a dropped tenant returns let a tenant whose lease is still
+  // valid renew through them, so a replica at the wall sheds only the tenants whose lease had already expired ----
+  squeeze()
+  release(held.length)
+  const shedCounts = { short: {} as Record<string, number>, long: {} as Record<string, number> }
+  const shortLease = childRouter('shed-short', leases, durable, shedCounts.short, { ttlMs: 1_500, marginMs: 1_000, renewEveryMs: 100 })
+  const longLease = childRouter('shed-long', leases, durable, shedCounts.long, { ttlMs: 4_000, marginMs: 1_000, renewEveryMs: 100 })
+  const shortHandle = await shortLease.openTenant(ORG, tenantIdOf(960))
+  const longHandle = await longLease.openTenant(ORG, tenantIdOf(961))
+  const wallAt = Date.now()
+  squeeze()
+  // The short lease runs 2.5 s ahead of the long one: by the time its tenant is dropped, the long one's lease is
+  // still valid, and its next tick spends one of the three descriptors the drop returned.
+  await sleep(3_000)
+  const longRecord = await leases.read(leaseKeyFor(ORG, tenantIdOf(961))).catch(() => null)
+  out({
+    step: 'not-monotone', sinceWallMs: Date.now() - wallAt, free: freeCount(),
+    shortOpen: shortHandle.isOpen(), longOpen: longHandle.isOpen(),
+    shortLost: shedCounts.short.lost ?? 0, longLost: shedCounts.long.lost ?? 0, longRenewed: shedCounts.long.renewed ?? 0,
+    longLeaseUntilMs: longRecord?.leaseUntilMs ?? null, now: Date.now(),
+    shortEvents: { ...shedCounts.short }, longEvents: { ...shedCounts.long },
+  })
+  // Held again, the long lease can no longer be renewed: it expires, and its tenant is dropped like the others.
+  squeeze()
+  const longBoundAt = (longRecord?.leaseUntilMs ?? Date.now()) + 100 + 2_000
+  while (longHandle.isOpen() && Date.now() < longBoundAt) await sleep(50)
+  out({ step: 'shed-long', sinceWallMs: Date.now() - wallAt, free: freeCount(), longOpen: longHandle.isOpen(), longLost: shedCounts.long.lost ?? 0, longEvents: { ...shedCounts.long } })
+  release(held.length)
+  for (const handle of [shortHandle, longHandle]) await handle.abandon().catch(() => undefined)
+
   // ---- a tenant that cannot renew fences itself; one that renews again serves again; one whose lease is gone is dropped ----
   squeeze()
   release(held.length)
@@ -274,6 +304,19 @@ async function childRouterScenario(): Promise<void> {
   out({ step: 'done', crashes })
 }
 
+/** What one tenant's renewals did, for the diagnostic a failed shed prints. */
+interface RenewLedgerEntry {
+  ok: number
+  failed: number
+  lastOkAt: number | null
+  /** The headroom measured right after the last successful renewal; `null` while the wall was not being watched. */
+  freeAfterLastOk: number | null
+  lastFailureAt: number | null
+  lastFailureCode: string | null
+  /** Renewals that succeeded with no descriptor to spare before or after them: the family of a lingering descriptor. */
+  okWhileZero: number
+}
+
 /** The HTTP scenario: the in-process multi-tenant server, driven by the parent over real loopback HTTP. */
 async function childHttpScenario(): Promise<void> {
   const crashes: string[] = []
@@ -290,12 +333,49 @@ async function childHttpScenario(): Promise<void> {
   const leases = new SqliteLeaseStore({ path: join(DIR, 'leases.db') })
   const durable = new DirDurableStore(join(DIR, 'durable'))
   const counts: Record<string, number> = {}
+  const HTTP_TTL_MS = 3_000
+  const HTTP_MARGIN_MS = 2_000
+  const HTTP_RENEW_EVERY_MS = 200
+  /** From a `squeeze` with `hold` on, the descriptors a dropped tenant returns are taken again inside that callback. */
+  let holdingWall = false
+  let retookAtDrops = 0
+  const renewLedger = new Map<string, RenewLedgerEntry>()
+  const ledgerOf = (key: string): RenewLedgerEntry => {
+    const existing = renewLedger.get(key)
+    if (existing) return existing
+    const entry: RenewLedgerEntry = { ok: 0, failed: 0, lastOkAt: null, freeAfterLastOk: null, lastFailureAt: null, lastFailureCode: null, okWhileZero: 0 }
+    renewLedger.set(key, entry)
+    return entry
+  }
   // A short lease with a wide margin, so that the fence a tenant earns when it cannot renew (1000 ms after its last
   // renewal) and the store's own expiry (3000 ms after it) are far apart, and both arrive inside a suite's patience.
   const router = new TenantRouter({
     stateRoot: join(DIR, 'nodes', 'http-replica'), replicaId: 'http-replica', leases, durable,
-    ttlMs: 3_000, marginMs: 2_000, renewEveryMs: 200,
-    onEvent: (event) => { counts[event.type] = (counts[event.type] ?? 0) + 1 },
+    ttlMs: HTTP_TTL_MS, marginMs: HTTP_MARGIN_MS, renewEveryMs: HTTP_RENEW_EVERY_MS,
+    onEvent: (event) => {
+      counts[event.type] = (counts[event.type] ?? 0) + 1
+      if (event.type === 'renewed' || event.type === 'renew_failed') {
+        const entry = ledgerOf(event.key)
+        if (event.type === 'renewed') {
+          entry.ok += 1
+          entry.lastOkAt = Date.now()
+          if (holdingWall) {
+            const freeAfter = freeCount()
+            entry.freeAfterLastOk = freeAfter
+            if (freeAfter === 0) entry.okWhileZero += 1
+          }
+        } else {
+          entry.failed += 1
+          entry.lastFailureAt = Date.now()
+          entry.lastFailureCode = event.code
+        }
+      }
+      if (event.type === 'lost' && holdingWall) {
+        // The drop has just given this tenant's descriptors back. Taking them again here, synchronously, keeps the
+        // wall: no renewal tick can run between the drop and the end of this callback.
+        retookAtDrops += squeeze()
+      }
+    },
   })
   const quotas = new TenantQuotas({ policy: ROOMY, priceTable: PRICE_TABLE, model: MODEL })
   const authenticator: CallerAuthenticator = {
@@ -314,7 +394,7 @@ async function childHttpScenario(): Promise<void> {
   // The parent keeps one connection open across the wait for a fence; a listener that closed it for being idle would
   // turn "the replica cannot accept a connection" into a different fact than the one being measured.
   server.server.keepAliveTimeout = 120_000
-  out({ step: 'ready', port: server.port, free: freeCount(), limit: LIMIT, reserved })
+  out({ step: 'ready', port: server.port, free: freeCount(), limit: LIMIT, reserved, lease: { ttlMs: HTTP_TTL_MS, marginMs: HTTP_MARGIN_MS, renewEveryMs: HTTP_RENEW_EVERY_MS } })
 
   const openHandles = (): TenantHandle[] => {
     const found: TenantHandle[] = []
@@ -329,11 +409,34 @@ async function childHttpScenario(): Promise<void> {
   const lines = createInterface({ input: process.stdin })
   for await (const line of lines) {
     if (line.trim() === '') continue
-    const command = JSON.parse(line) as { cmd: string; count?: number }
+    const command = JSON.parse(line) as { cmd: string; count?: number; hold?: boolean }
     if (command.cmd === 'state') {
-      out({ step: 'state', openCount: router.openCount(), free: freeCount(), held: held.length, events: { ...counts }, crashes })
+      const open: Array<{ key: string; handle: TenantHandle }> = []
+      for (let index = 0; index < 400; index += 1) {
+        const tenant = tenantOf(index)
+        const handle = router.handleOf(tenant.organization, tenant.ledgerTenant)
+        if (handle) open.push({ key: leaseKeyFor(tenant.organization, tenant.ledgerTenant), handle })
+      }
+      const now = Date.now()
+      const tenants = await Promise.all(open.map(async ({ key, handle }) => {
+        const record = await leases.read(key).catch(() => null)
+        return {
+          key,
+          epoch: handle.epoch,
+          isOpen: handle.isOpen(),
+          leaseUntilMs: record?.leaseUntilMs ?? null,
+          expired: record === null ? null : record.leaseUntilMs <= now,
+          ledger: renewLedger.get(key) ?? null,
+        }
+      }))
+      out({
+        step: 'state', openCount: router.openCount(), free: freeCount(), held: held.length, now,
+        maxLeaseUntilMs: tenants.reduce((most, tenant) => Math.max(most, tenant.leaseUntilMs ?? 0), 0),
+        tenants, retookAtDrops, holdingWall, events: { ...counts }, crashes,
+      })
     } else if (command.cmd === 'squeeze') {
-      out({ step: 'squeeze', taken: squeeze(), free: freeCount() })
+      if (command.hold === true) holdingWall = true
+      out({ step: 'squeeze', taken: squeeze(), free: freeCount(), holdingWall })
     } else if (command.cmd === 'release') {
       out({ step: 'release', given: release(command.count ?? 1), free: freeCount() })
     } else if (command.cmd === 'abandon') {
@@ -653,6 +756,19 @@ async function wallChecks(): Promise<void> {
     assert.equal(abandon.isOpen, false)
     assert.equal((abandon.fresh as Record<string, unknown>).opened, true, 'which is what a new tenant needs')
 
+    const notMonotone = await run.next()
+    assert.equal(notMonotone.step, 'not-monotone')
+    assert.equal(notMonotone.shortOpen, false, 'the tenant whose lease expired at the wall was dropped')
+    assert.equal(notMonotone.shortLost, 1)
+    assert.equal(notMonotone.longOpen, true, 'the tenant whose lease was still valid renewed through the descriptors the drop returned, and stayed open')
+    assert.ok((notMonotone.longRenewed as number) >= 1, `it renewed after the wall ${String(notMonotone.longRenewed)} times`)
+    assert.ok((notMonotone.longLeaseUntilMs as number) > (notMonotone.now as number), 'and its store lease reaches past the wall')
+
+    const shedLong = await run.next()
+    assert.equal(shedLong.step, 'shed-long')
+    assert.equal(shedLong.longOpen, false, 'with the wall held again it expires and is dropped like the others')
+    assert.equal(shedLong.longLost, 1)
+
     const fence = await run.next()
     assert.equal(fence.step, 'fence')
     const fenced = fence.tenant as Record<string, unknown>
@@ -758,28 +874,52 @@ async function httpChecks(): Promise<void> {
     assert.ok(zeroNewConnection.transport !== null, `the connection failed: ${String(zeroNewConnection.transport)}`)
 
     // Give the descriptors back, so that the renewals recover, and take them away again for longer than a fence takes.
+    // From here on the child holds the wall: a tenant it drops returns its descriptors, and those are taken again
+    // inside the callback that reports the drop, so no renewal tick can spend them (see `not-monotone` in R for what
+    // happens when they can).
     const givenBack = await run.send({ cmd: 'release', count: 1_000 })
     assert.equal(givenBack.step, 'release')
-    const squeezedAgain = await run.send({ cmd: 'squeeze' })
+    const squeezedAgain = await run.send({ cmd: 'squeeze', hold: true })
     assert.equal(squeezedAgain.free, 0)
     await sleep(1_700)
     const fenced = await ask(0, 'fenced', keepAlive)
     assert.equal(fenced.status, 503, 'an open tenant whose lease expired locally is a typed 503')
     assert.deepEqual(JSON.parse(fenced.body), { error: { code: 'tenant_unavailable' } })
     assert.equal(fenced.retryAfter, '1')
+    // Anything a finished response gave back goes before the shedding starts, so that the wait below measures the
+    // store's own expiry and nothing else.
+    await run.send({ cmd: 'squeeze', hold: true })
 
-    // Kept at the wall past the store's own expiry, the replica sheds every tenant it could not renew, and their
-    // descriptors come back: the renewal of an expired lease is refused before it has to write anything.
+    // Kept at the wall past the store's own expiry, every tenant whose lease expires is dropped and its descriptors
+    // come back: the renewal of an expired lease is refused before it has to write anything. The wait is derived from
+    // that mechanism — the last store expiry among the tenants still open, plus one renewal tick, plus explicit slack
+    // for one poll and runner jitter — and a failure says which tenants are still open, with what lease, and what
+    // their last renewal did.
+    const renewEveryMs = Number((ready.lease as Record<string, number>).renewEveryMs)
+    const SHED_SLACK_MS = 2_000
+    const SHED_HARD_CAP_MS = 45_000
+    const shedStart = Date.now()
     let shed: Record<string, unknown> | null = null
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline) {
+    for (;;) {
       shed = await run.send({ cmd: 'state' })
       if ((shed.openCount as number) === 0) break
+      const maxLeaseUntilMs = Number(shed.maxLeaseUntilMs) || Date.now()
+      const boundAt = maxLeaseUntilMs + renewEveryMs + SHED_SLACK_MS
+      if (Date.now() > boundAt || Date.now() > shedStart + SHED_HARD_CAP_MS) {
+        assert.fail([
+          `the replica did not shed every tenant at the wall: ${String(shed.openCount)} still open ${Math.round(Date.now() - shedStart)} ms after the wall`,
+          `past the mechanism bound (last store expiry ${String(maxLeaseUntilMs)} + one renewal tick ${String(renewEveryMs)} ms + slack ${String(SHED_SLACK_MS)} ms)`,
+          `still open: ${JSON.stringify(shed.tenants)}`,
+          `events: ${JSON.stringify(shed.events)}; free ${String(shed.free)}; held ${String(shed.held)}; descriptors taken back at drops ${String(shed.retookAtDrops)}; holding the wall: ${String(shed.holdingWall)}`,
+        ].join(' | '))
+      }
       await sleep(200)
     }
-    assert.ok(shed !== null && (shed.openCount as number) === 0, `the replica shed every tenant (still ${String(shed?.openCount)} open)`)
     assert.equal((shed.events as Record<string, number>).lost, firstRefused, 'one lost event per tenant it had opened')
-    assert.ok((shed.free as number) >= 3 * firstRefused, `their descriptors came back (${String(shed.free)} free)`)
+    const returned = await run.send({ cmd: 'release', count: 1_000 })
+    assert.equal(returned.step, 'release')
+    const afterShed = await run.send({ cmd: 'state' })
+    assert.ok((afterShed.free as number) >= 3 * firstRefused, `their descriptors came back (${String(afterShed.free)} free)`)
 
     const healed = await ask(902, 'after-shedding', keepAlive)
     assert.equal(healed.status, 200, 'with its descriptors back the replica answers a new tenant again')
