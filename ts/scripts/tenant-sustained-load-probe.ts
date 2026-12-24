@@ -1014,12 +1014,13 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
 
   // What this probe's own bookkeeping holds, measured by dropping it: what stays is the replica's. The turn records,
   // the lists built from them and the stub's own request records are the probe's, not the product's, and they are the
-  // only thing it keeps per turn.
+  // only thing it keeps per turn. `phases` is one of those lists — one object a served turn — and it was missing from
+  // this drop until the heap snapshot of a 900 s run showed one 72-byte object a turn still in the heap after it.
   const turnsRecorded = all.length
   collect?.()
   const heapUsedBeforeDropMiB = round(process.memoryUsage().heapUsed / MIB)
   records.clear()
-  for (const list of [all, measured, served, quotaRefused, unexpected, firstTurns, stub.requests, stub.refused, queuedLine]) list.length = 0
+  for (const list of [all, measured, served, quotaRefused, unexpected, firstTurns, phases, stub.requests, stub.refused, queuedLine]) list.length = 0
   const gcRan = typeof collect === 'function'
   collect?.()
   const heapUsedAfterDropMiB = round(process.memoryUsage().heapUsed / MIB)
