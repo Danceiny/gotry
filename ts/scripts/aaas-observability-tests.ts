@@ -175,7 +175,7 @@ try {
     const counts = node.hub.snapshot().events
     assert.deepEqual({ acquired: counts.acquired, restored: counts.restored, renewed: counts.renewed, snapshot: counts.snapshot, snapshot_failed: counts.snapshot_failed, released: counts.released }, { acquired: 1, restored: 1, renewed: 1, snapshot: 2, snapshot_failed: 1, released: 1 })
     assert.deepEqual([counts.lost, counts.renew_failed, counts.drain_timeout], [0, 0, 0], 'nothing else happened')
-    assert.deepEqual(Object.keys(counts).sort(), ['acquired', 'drain_timeout', 'lost', 'released', 'renew_failed', 'renewed', 'restored', 'snapshot', 'snapshot_failed'], 'a bucket for every router event type')
+    assert.deepEqual(Object.keys(counts).sort(), ['acquired', 'drain_timeout', 'lost', 'released', 'renew_failed', 'renewed', 'restored', 'snapshot', 'snapshot_failed', 'wall_shed', 'wall_shed_none'], 'a bucket for every router event type')
     const events = node.records.filter((record): record is Extract<ObservabilityRecord, { kind: 'router_event' }> => record.kind === 'router_event')
     assert.deepEqual(events.map(record => record.event.type), ['acquired', 'restored', 'snapshot', 'snapshot_failed', 'renewed', 'snapshot', 'released'])
     assert.deepEqual(extra.map(event => event.type), events.map(record => record.event.type), 'the deployment\'s own observer saw the same events')

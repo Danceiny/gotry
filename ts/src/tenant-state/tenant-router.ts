@@ -34,6 +34,16 @@ import { leaseKeyFor, tenantRootFor } from './ids.ts'
 import type { LeaseStore } from './lease-store.ts'
 import { resolveOpenTenantCap } from './open-tenant-cap.ts'
 import { systemMonotonicClock, TenantLease, type FenceEvent, type MonotonicClock } from './tenant-lease.ts'
+import {
+  DEFAULT_WALL_SHED_COOLDOWN_MS,
+  descriptorExhaustionCode,
+  descriptorsFor,
+  isAtDescriptorWall,
+  longestIdle,
+  systemDescriptorWallProbe,
+  type DescriptorWallProbe,
+  type WallOperation,
+} from './wall-shedding.ts'
 
 // ---- guarded views ----------------------------------------------------------------
 
@@ -165,6 +175,38 @@ export type RouterEvent =
   | { readonly type: 'lost'; readonly key: string; readonly epoch: number }
   | { readonly type: 'drain_timeout'; readonly key: string; readonly epoch: number; readonly inFlight: number }
   | { readonly type: 'released'; readonly key: string; readonly epoch: number; readonly flushed: boolean }
+  /**
+   * A tenant this replica shed at the descriptor wall to make an operation succeed (wall-shedding.ts). `key` is the
+   * tenant that was shed, `triggerKey` the tenant whose operation met the wall, `operation` what that operation was
+   * and `code` what the failure said. `lastActivityAtMs` is the monotonic moment of its last work and `idleMs` how
+   * long before the shed that was; `unsnapshottedEvents` is what the shed gave up — the events written since the
+   * newest durable copy — or `null` where the ledger could not be read for it.
+   */
+  | {
+      readonly type: 'wall_shed'
+      readonly key: string
+      readonly epoch: number
+      readonly reason: 'descriptor_wall'
+      readonly operation: WallOperation
+      readonly triggerKey: string
+      readonly code: string
+      readonly lastActivityAtMs: number
+      readonly idleMs: number
+      readonly unsnapshottedEvents: number | null
+    }
+  /**
+   * An operation met the wall and no tenant could be shed for it: every other tenant was busy, opening, handing off,
+   * already gone or inside its cooldown. `key` is the tenant whose operation failed and `epoch` its epoch, which is
+   * `null` for an open that never got one. Nothing was shed and nothing was lost.
+   */
+  | {
+      readonly type: 'wall_shed_none'
+      readonly key: string
+      readonly epoch: number | null
+      readonly operation: WallOperation
+      readonly code: string
+      readonly openTenants: number
+    }
 
 export interface TenantRouterOptions {
   readonly stateRoot: string
@@ -214,6 +256,22 @@ export interface TenantRouterOptions {
   readonly drainTimeoutMs?: number
   /** Tenants `close()` hands off at the same time, so that one stuck tenant does not hold the ones behind it. Default 8. */
   readonly closeConcurrency?: number
+  /**
+   * Shed tenants at the descriptor wall (wall-shedding.ts). When an open, a renewal or a flush fails because this
+   * process has no descriptor left, the replica sheds the tenant that has been idle longest and whose lease has not
+   * expired — never one with work in flight, one that is opening or handing off, or the tenant whose operation
+   * failed — and retries the operation, until it succeeds or no tenant can be shed. A shed tenant is abandoned: its
+   * three descriptors come back at once and the writes after its newest durable copy are given up. Default `true`;
+   * `false` leaves the replica exactly as it was, shedding only tenants whose lease has expired.
+   */
+  readonly wallShedding?: boolean
+  /** How long a tenant shed at the wall is not shed again. Default 60 s; zero lets a tenant be shed again at once. */
+  readonly wallShedCooldownMs?: number
+  /**
+   * How the replica tells that it is at the wall: what a failure looks like, and how many descriptors the process
+   * can still open. Injected by the suites, which must not depend on the machine they run on. Unset: the real one.
+   */
+  readonly wallProbe?: DescriptorWallProbe
   readonly onEvent?: (event: RouterEvent) => void
   /** Observes every refusal of a tenant's write gate, where the lease throws it. A broken observer never changes the outcome. */
   readonly onFence?: (fence: FenceEvent) => void
@@ -258,6 +316,12 @@ interface HandleDeps {
   detach(handle: TenantHandle): void
   /** Work the router waits for when it closes, though the handle has left its table: a forget that is under way. */
   retain(work: Promise<unknown>): void
+  /**
+   * Runs one lease or store operation of this tenant. At the descriptor wall the router sheds the longest-idle
+   * tenant it may shed — never this one, whose operation it is — and retries, until the operation succeeds
+   * (wall-shedding.ts). Away from the wall it is the operation itself, and nothing else happens.
+   */
+  relieve<T>(operation: WallOperation, attempt: () => Promise<T>): Promise<T>
 }
 
 /** A refused renewal, or a lease that was released or lost, ends the tenure for good. A merely expired local deadline does not: a renewal can resume it. */
@@ -294,6 +358,8 @@ class OpenTenant implements TenantHandle {
   private lastActivityAt = 0
   private snapshotTail: Promise<unknown> = Promise.resolve()
   private snapshotQueued = 0
+  /** The highest event sequence that is in a durable copy: where this tenure started, or the newest image it published. */
+  private durableEventSeq: number
 
   constructor(deps: HandleDeps) {
     this.deps = deps
@@ -302,6 +368,7 @@ class OpenTenant implements TenantHandle {
     this.epoch = deps.lease.epoch
     this.restoredFrom = deps.restored.restoredFrom
     this.raw = deps.restored.ledger
+    this.durableEventSeq = deps.restored.facts?.maxEventSeq ?? 0
     // Work that began before a handoff may finish and new work is refused at `run`; the view itself stays open while
     // the drain waits, so writes made in that time are in the final image, and closes when the image is taken.
     this.ledger = guardedLedger(this.raw, () => this.assertViewUsable())
@@ -372,7 +439,7 @@ class OpenTenant implements TenantHandle {
 
   async renew(): Promise<void> {
     try {
-      await this.deps.lease.renew()
+      await this.deps.relieve('renew', () => this.deps.lease.renew())
       this.emit({ type: 'renewed', key: this.deps.key, epoch: this.epoch })
     } catch (error) {
       if (endsTenure(error)) this.markLost()
@@ -381,8 +448,13 @@ class OpenTenant implements TenantHandle {
   }
 
   snapshot(): Promise<SnapshotManifest> {
+    return this.flush(true)
+  }
+
+  /** One image of the ledger, behind the ones already queued. A handoff's own final image is not relieved by shedding: the replica is going away, and abandoning one tenant to flush another would lose the first for nothing. */
+  private flush(relieved: boolean): Promise<SnapshotManifest> {
     this.snapshotQueued += 1
-    const run = this.snapshotTail.then(() => this.publishNow(), () => this.publishNow())
+    const run = this.snapshotTail.then(() => this.publishNow(relieved), () => this.publishNow(relieved))
     this.snapshotTail = run.catch(() => undefined).finally(() => { this.snapshotQueued -= 1 })
     return run
   }
@@ -404,7 +476,7 @@ class OpenTenant implements TenantHandle {
       // Closed meanwhile (abandoned, forgotten, lease lost): there is nothing left to flush, and a closed handle stays closed.
       if (this.phaseNow() !== 'draining') throw new TenantDrainingError(this.deps.key)
       this.setState('flushing')
-      await this.snapshot()
+      await this.flush(false)
       // The same if it happened while the image was uploading. A forget deletes what this flush uploaded and needs the lease
       // to finish; an abandon or a lost lease has ended the tenure. Releasing now, and reporting a flush, would be false.
       if (this.phaseNow() !== 'flushing') throw new TenantDrainingError(this.deps.key)
@@ -489,11 +561,13 @@ class OpenTenant implements TenantHandle {
     }
   }
 
-  private async publishNow(): Promise<SnapshotManifest> {
+  private async publishNow(relieved: boolean): Promise<SnapshotManifest> {
     // A snapshot queued before a forget, an abandon or a lost lease must not start after it.
     if (this.state === 'closed' || this.state === 'forgetting') throw new TenantDrainingError(this.deps.key)
+    const publish = (): Promise<SnapshotManifest> => publishSnapshot(this.deps.context)
     try {
-      const manifest = await publishSnapshot(this.deps.context)
+      const manifest = await (relieved ? this.deps.relieve('snapshot', publish) : publish())
+      this.durableEventSeq = Math.max(this.durableEventSeq, manifest.maxEventSeq)
       this.emit({ type: 'snapshot', key: this.deps.key, epoch: this.epoch, seq: manifest.seq })
       return manifest
     } catch (error) {
@@ -579,6 +653,50 @@ class OpenTenant implements TenantHandle {
     this.lastActivityAt = this.deps.clock.nowMs()
   }
 
+  /** The same moment, for the router's choice of which tenant to shed at the wall. A background renewal is not work and never moves it. */
+  lastActivityAtMs(): number {
+    return this.lastActivityAt
+  }
+
+  /**
+   * Whether the router may shed this tenant right now: it is serving, no `runAsync` call is running, no image is
+   * being taken, and its lease is provably held. A tenant that is opening is not in the router's table yet; one
+   * that is draining, flushing, forgetting or closed is not serving; one whose lease is gone is dropped by the
+   * router on its own.
+   */
+  canShed(): boolean {
+    return this.state === 'serving' && this.inFlight === 0 && this.snapshotQueued === 0 && this.deps.lease.isHeld()
+  }
+
+  /**
+   * Sheds this tenant at the descriptor wall: an abandon, which gives its three descriptors back at once, hands the
+   * lease back and gives up the writes after its newest durable copy. The check and the abandon happen in one turn
+   * of the event loop, so no work can start on it in between. `null` says it could not be shed after all, and that
+   * nothing was given up.
+   */
+  async shedForWall(): Promise<{ readonly lastActivityAtMs: number; readonly unsnapshottedEvents: number | null } | null> {
+    if (!this.canShed()) return null
+    const facts = { lastActivityAtMs: this.lastActivityAt, unsnapshottedEvents: this.unsnapshottedEvents() }
+    try {
+      await this.abandon()
+    } catch {
+      // The ledger is closed and its descriptors are back; only the lease could not be handed back at once, because
+      // that write needs a descriptor of its own. It expires instead, and the `released` event has been emitted.
+    }
+    return facts
+  }
+
+  /** What an abandon would give up: the events written since the newest durable copy, read before the ledger closes. */
+  private unsnapshottedEvents(): number | null {
+    try {
+      const row = this.raw.db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM events').get() as { m: number }
+      return Math.max(0, row.m - this.durableEventSeq)
+    } catch {
+      // A ledger that cannot be read says nothing about what would be lost, and the event says so instead of guessing.
+      return null
+    }
+  }
+
   private scheduleIdleRelease(delayMs: number = this.deps.idleReleaseMs): void {
     if (this.deps.idleReleaseMs <= 0 || this.state === 'closed' || this.state === 'forgetting' || this.idleTimer) return
     this.idleTimer = setTimeout(() => { void this.idleTick() }, delayMs)
@@ -652,6 +770,13 @@ export class TenantRouter {
   private readonly forgets = new Set<Promise<unknown>>()
   /** What bounds this replica, resolved once: the caller's own number, the one derived from the descriptor limit, or nothing. */
   private readonly cap: number | null
+  private readonly wallShedding: boolean
+  private readonly wallShedCooldownMs: number
+  private readonly wallProbe: DescriptorWallProbe
+  /** When each tenant key was last shed at the wall, on the replica's own clock; the hysteresis against shedding it again at once. */
+  private readonly shedAt = new Map<string, number>()
+  /** One shed-and-retry episode at a time, so two operations at the wall cannot both start shedding. */
+  private wallQueue: Promise<unknown> = Promise.resolve()
   private closed = false
 
   constructor(options: TenantRouterOptions) {
@@ -661,8 +786,14 @@ export class TenantRouter {
     if (options.drainTimeoutMs !== undefined && (!Number.isSafeInteger(options.drainTimeoutMs) || options.drainTimeoutMs < 1 || options.drainTimeoutMs > MAX_TIMER_MS)) throw new RangeError(`drainTimeoutMs must be an integer within [1, ${MAX_TIMER_MS}]`)
     if (options.closeConcurrency !== undefined && (!Number.isSafeInteger(options.closeConcurrency) || options.closeConcurrency < 1)) throw new RangeError('closeConcurrency must be a positive integer')
     if (options.idleReleaseMs !== undefined && (!Number.isSafeInteger(options.idleReleaseMs) || options.idleReleaseMs < 0 || options.idleReleaseMs > MAX_TIMER_MS)) throw new RangeError(`idleReleaseMs must be an integer within [0, ${MAX_TIMER_MS}]`)
+    if (options.wallShedding !== undefined && typeof options.wallShedding !== 'boolean') throw new TypeError('wallShedding must be a boolean')
+    if (options.wallShedCooldownMs !== undefined && (!Number.isSafeInteger(options.wallShedCooldownMs) || options.wallShedCooldownMs < 0 || options.wallShedCooldownMs > MAX_TIMER_MS)) throw new RangeError(`wallShedCooldownMs must be an integer within [0, ${MAX_TIMER_MS}]`)
+    if (options.wallProbe !== undefined && (typeof options.wallProbe !== 'object' || options.wallProbe === null || typeof options.wallProbe.isExhaustion !== 'function' || typeof options.wallProbe.freeDescriptors !== 'function')) throw new TypeError('wallProbe must be a DescriptorWallProbe')
     this.options = options
     this.clock = options.clock ?? systemMonotonicClock
+    this.wallShedding = options.wallShedding ?? true
+    this.wallShedCooldownMs = options.wallShedCooldownMs ?? DEFAULT_WALL_SHED_COOLDOWN_MS
+    this.wallProbe = options.wallProbe ?? systemDescriptorWallProbe
     const cap = resolveOpenTenantCap(options)
     this.cap = cap.limit
     // One line an operator can find: what bounds this replica, and where that came from. A log line that cannot be
@@ -698,9 +829,123 @@ export class TenantRouter {
     const cap = this.cap
     // A tenant being opened already holds a slot, and so does one being handed off: both still hold their descriptors.
     if (cap !== null && new Set([...this.handles.keys(), ...this.opening.keys()]).size >= cap) return Promise.reject(new ReplicaAtCapacityError(cap))
-    const attempt = this.open(organization, ledgerTenant, key).finally(() => { this.opening.delete(key) })
+    const attempt = this.relieve('open', key, () => this.open(organization, ledgerTenant, key)).finally(() => { this.opening.delete(key) })
     this.opening.set(key, attempt)
     return attempt
+  }
+
+  /** One record on the event channel, and — for the wall only — the same facts as the one structured line an operator can find. */
+  private reportWall(event: RouterEvent): void {
+    this.emit(event)
+    try {
+      process.stderr.write(`${JSON.stringify({ event: `tenant_router_${event.type}`, replicaId: this.options.replicaId, ...event })}\n`)
+    } catch {
+      // A line that cannot be written must not keep a replica from healing.
+    }
+  }
+
+  /** Whether this failure is this replica at the descriptor wall. Off, closing, a failure of another shape, or a probe that cannot tell: not the wall, and nothing is shed. */
+  private atWall(operation: WallOperation, error: unknown): boolean {
+    if (!this.wallShedding || this.closed) return false
+    try {
+      return isAtDescriptorWall(this.wallProbe, operation, error)
+    } catch {
+      // A probe that throws says nothing about the wall; shedding would be a guess.
+      return false
+    }
+  }
+
+  /**
+   * Runs one operation of one tenant. Away from the wall it is the operation. At the wall, the relief loop takes
+   * over: it retries the operation first — another relief may already have freed the descriptors it needs — and
+   * then sheds one tenant at a time and retries after each, until the operation succeeds or no tenant can be shed.
+   */
+  private async relieve<T>(operation: WallOperation, subjectKey: string, attempt: () => Promise<T>): Promise<T> {
+    try {
+      return await attempt()
+    } catch (error) {
+      if (!this.atWall(operation, error)) throw error
+      return this.enqueueRelief(operation, subjectKey, attempt)
+    }
+  }
+
+  private enqueueRelief<T>(operation: WallOperation, subjectKey: string, attempt: () => Promise<T>): Promise<T> {
+    const run = this.wallQueue.then(() => this.relieveNow(operation, subjectKey, attempt), () => this.relieveNow(operation, subjectKey, attempt))
+    this.wallQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async relieveNow<T>(operation: WallOperation, subjectKey: string, attempt: () => Promise<T>): Promise<T> {
+    for (;;) {
+      let error: unknown
+      try {
+        return await attempt()
+      } catch (thrown) {
+        error = thrown
+      }
+      if (!this.atWall(operation, error)) throw error
+      // One shed, one retry: the least a wall that one tenant can relieve costs. The most is every tenant it may
+      // shed, once each inside the cooldown window — and then the failure the caller sees is the wall's.
+      const shed = await this.shedOneFor(operation, subjectKey, error)
+      if (!shed) throw error
+    }
+  }
+
+  /**
+   * Sheds the one tenant that has been idle longest among those this replica may shed for this operation, and says
+   * whether it did. The tenant whose operation met the wall is never the one shed for it — after its own removal
+   * the operation has no subject. A tenant that turned out not to be sheddable is passed over, and when nothing is
+   * left the replica does nothing and says so, instead of giving up work that is under way.
+   */
+  private async shedOneFor(operation: WallOperation, subjectKey: string, error: unknown): Promise<boolean> {
+    const now = this.clock.nowMs()
+    for (const [key, at] of this.shedAt) {
+      if (now - at >= this.wallShedCooldownMs) this.shedAt.delete(key)
+    }
+    const pool: Array<{ key: string; handle: OpenTenant; lastActivityAtMs: number }> = []
+    for (const [key, handle] of this.handles) {
+      if (key === subjectKey || !handle.canShed()) continue
+      const at = this.shedAt.get(key)
+      if (at !== undefined && now - at < this.wallShedCooldownMs) continue
+      pool.push({ key, handle, lastActivityAtMs: handle.lastActivityAtMs() })
+    }
+    while (pool.length > 0) {
+      const chosen = longestIdle(pool)!
+      pool.splice(pool.indexOf(chosen), 1)
+      const facts = await chosen.handle.shedForWall()
+      if (facts === null) continue
+      this.shedAt.set(chosen.key, this.clock.nowMs())
+      this.reportWall({
+        type: 'wall_shed',
+        key: chosen.key,
+        epoch: chosen.handle.epoch,
+        reason: 'descriptor_wall',
+        operation,
+        triggerKey: subjectKey,
+        code: descriptorExhaustionCode(error) ?? 'unknown',
+        lastActivityAtMs: facts.lastActivityAtMs,
+        idleMs: Math.max(0, this.clock.nowMs() - facts.lastActivityAtMs),
+        unsnapshottedEvents: facts.unsnapshottedEvents,
+      })
+      return true
+    }
+    this.reportWall({
+      type: 'wall_shed_none',
+      key: subjectKey,
+      epoch: this.handles.get(subjectKey)?.epoch ?? null,
+      operation,
+      code: descriptorExhaustionCode(error) ?? 'unknown',
+      openTenants: this.openCount(),
+    })
+    return false
+  }
+
+  private emit(event: RouterEvent): void {
+    try {
+      this.options.onEvent?.(event)
+    } catch {
+      // A broken observer must never change the outcome.
+    }
   }
 
   /** The open handle of a tenant, if this replica currently serves it. */
@@ -764,14 +1009,7 @@ export class TenantRouter {
 
   private async open(organization: string, ledgerTenant: string, key: string): Promise<TenantHandle> {
     const { options } = this
-    // A broken observer must never leave a lease held and unrenewed: it is told what happened, and nothing it throws matters.
-    const emit = (event: RouterEvent): void => {
-      try {
-        options.onEvent?.(event)
-      } catch {
-        // Ignored on purpose.
-      }
-    }
+    const emit = (event: RouterEvent): void => this.emit(event)
     const lease = await TenantLease.acquire({
       store: options.leases,
       key,
@@ -822,6 +1060,7 @@ export class TenantRouter {
         this.forgets.add(work)
         void work.then(() => { this.forgets.delete(work) })
       },
+      relieve: (operation, attempt) => this.relieve(operation, key, attempt),
     })
     this.handles.set(key, handle)
     handle.begin()

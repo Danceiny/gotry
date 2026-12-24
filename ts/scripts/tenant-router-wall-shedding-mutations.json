@@ -1,0 +1,104 @@
+{
+  "suite": "scripts/tenant-router-wall-shedding-tests.ts",
+  "timeoutMs": 180000,
+  "mutations": [
+    {
+      "id": "WS1",
+      "file": "src/tenant-state/wall-shedding.ts",
+      "note": "the order is shortest idle first",
+      "find": "    if (candidate.lastActivityAtMs < chosen.lastActivityAtMs) { chosen = candidate; continue }",
+      "replace": "    if (candidate.lastActivityAtMs > chosen.lastActivityAtMs) { chosen = candidate; continue }"
+    },
+    {
+      "id": "WS2",
+      "file": "src/tenant-state/wall-shedding.ts",
+      "note": "the headroom half of the wall signal is dropped: the error shape alone sheds",
+      "find": "  return free !== null && free < needed",
+      "replace": "  return free !== null"
+    },
+    {
+      "id": "WS3",
+      "file": "src/tenant-state/wall-shedding.ts",
+      "note": "a flush failure that carries no code is no longer read out of its message",
+      "find": "    if (TOO_MANY_OPEN_FILES.test(messageOf(current))) return 'EMFILE'",
+      "replace": "    if (false) return 'EMFILE'"
+    },
+    {
+      "id": "WS4",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "a tenant with a call running may be shed",
+      "find": "    return this.state === 'serving' && this.inFlight === 0 && this.snapshotQueued === 0 && this.deps.lease.isHeld()",
+      "replace": "    return this.state === 'serving' && this.snapshotQueued === 0 && this.deps.lease.isHeld()"
+    },
+    {
+      "id": "WS5",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "a tenant whose image is being taken may be shed",
+      "find": "    return this.state === 'serving' && this.inFlight === 0 && this.snapshotQueued === 0 && this.deps.lease.isHeld()",
+      "replace": "    return this.state === 'serving' && this.inFlight === 0 && this.deps.lease.isHeld()"
+    },
+    {
+      "id": "WS6",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the tenant whose own operation failed may be shed for it",
+      "find": "      if (key === subjectKey || !handle.canShed()) continue",
+      "replace": "      if (!handle.canShed()) continue"
+    },
+    {
+      "id": "WS7",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the cooldown is gone",
+      "find": "      if (at !== undefined && now - at < this.wallShedCooldownMs) continue",
+      "replace": "      if (false) continue"
+    },
+    {
+      "id": "WS8",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the off switch is ignored",
+      "find": "    if (!this.wallShedding || this.closed) return false",
+      "replace": "    if (this.closed) return false"
+    },
+    {
+      "id": "WS9",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the default is off",
+      "find": "    this.wallShedding = options.wallShedding ?? true",
+      "replace": "    this.wallShedding = options.wallShedding ?? false"
+    },
+    {
+      "id": "WS10",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the event says nothing was given up",
+      "find": "      return Math.max(0, row.m - this.durableEventSeq)",
+      "replace": "      return 0"
+    },
+    {
+      "id": "WS11",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "a handoff is relieved by shedding",
+      "find": "      await this.flush(false)",
+      "replace": "      await this.flush(true)"
+    },
+    {
+      "id": "WS12",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the event blames the shed tenant instead of the one that met the wall",
+      "find": "        triggerKey: subjectKey,",
+      "replace": "        triggerKey: chosen.key,"
+    },
+    {
+      "id": "WS13",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "two tenants are shed before the operation is retried",
+      "find": "      const shed = await this.shedOneFor(operation, subjectKey, error)\n      if (!shed) throw error",
+      "replace": "      const shed = await this.shedOneFor(operation, subjectKey, error)\n      if (!shed) throw error\n      await this.shedOneFor(operation, subjectKey, error)"
+    },
+    {
+      "id": "WS14",
+      "file": "src/tenant-state/tenant-router.ts",
+      "note": "the none event does not say what was open",
+      "find": "      openTenants: this.openCount(),",
+      "replace": "      openTenants: 0,"
+    }
+  ]
+}
