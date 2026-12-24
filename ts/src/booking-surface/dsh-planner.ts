@@ -2001,7 +2001,11 @@ export async function createDshEmbeddedBookingPlanner(
   let plannerClosePromise: Promise<void> | undefined
   const knownPorts = new Set<DshPlannerRunPort>()
   const closedPorts = new WeakSet<DshPlannerRunPort>()
-  const closingPorts = new Map<DshPlannerRunPort, Promise<void>>()
+  // Every port this planner ever closed, and the sticky promise of that close. Weak on the port: a closed port that
+  // nothing else still reaches must be collectable, because what a closed port holds (its managed worker handle and
+  // that handle's buffers) is the bulk of what a long-lived replica retains per turn. A port that is still reachable
+  // answers `has` exactly as before, and the promise it maps to no longer references the port once it has settled.
+  const closingPorts = new WeakMap<DshPlannerRunPort, Promise<void>>()
   const creatingPorts = new Set<Promise<DshPlannerRunPort>>()
 
   const closePort = (port: DshPlannerRunPort): Promise<void> => {

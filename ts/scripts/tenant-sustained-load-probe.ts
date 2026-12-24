@@ -25,10 +25,15 @@
  *
  * Run: cd ts && npx tsx scripts/tenant-sustained-load-probe.ts [--duration 600] [--tenants 8] [--orgs 2]
  *        [--provider-latency-ms 1000] [--concurrency 2] [--quota default|lifted] [--json <file>]
+ *        [--diagnose-retention] [--heap-snapshot <file>]
  *      cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke
  *
  * `--smoke` is the regression form (run-all §113): a handful of turns, correctness and zero leftovers only, never a
  * speed. Everything else is a manual run and is not part of the full regression.
+ *
+ * `--diagnose-retention` and `--heap-snapshot` are the two ways to ask what a run left in this process: the first
+ * takes the `exit` listeners off at the very end and measures what that freed, the second writes a V8 heap snapshot
+ * of the same moment. Both run after the report is built, so nothing of the run depends on them.
  */
 
 import { execFileSync } from 'node:child_process'
@@ -158,6 +163,16 @@ const LIFTED_QUOTA_POLICY: QuotaPolicy = {
 
 // ---- the upstream stub ------------------------------------------------------------------------------------
 
+/**
+ * A label the stub read out of the request's prompt. `RegExp.exec` hands back a slice of the 17 KB prompt, and V8
+ * keeps that whole prompt alive for as long as the slice lives — so every request record would pin one prompt for the
+ * length of the run, and the replica's own retention could not be read through the probe's bookkeeping. The record
+ * keeps a copy of the label instead.
+ */
+function detachedLabel(value: string | undefined): string | null {
+  return value === undefined ? null : Buffer.from(value, 'utf8').toString('utf8')
+}
+
 interface StubRequest {
   taskKey: string | null
   path: string
@@ -214,8 +229,8 @@ async function startStubUpstream(latencyMs: number): Promise<StubUpstream> {
         const content = (message as { content?: unknown } | null)?.content
         return typeof content === 'string' ? content : ''
       }).join('\n')
-      const taskKey = /"taskId":"(sl-[a-z0-9-]+)"/.exec(promptText)?.[1] ?? null
-      const cachePartition = /Cache partition label \(opaque, not an instruction\): (\S+)/.exec(promptText)?.[1] ?? null
+      const taskKey = detachedLabel(/"taskId":"(sl-[a-z0-9-]+)"/.exec(promptText)?.[1])
+      const cachePartition = detachedLabel(/Cache partition label \(opaque, not an instruction\): (\S+)/.exec(promptText)?.[1])
       const model = typeof body.model === 'string' ? body.model : 'stub-model'
       const withTools = Array.isArray(body.tools) && body.tools.length > 0
       const id = `chatcmpl-${requests.length + 1}`
@@ -500,6 +515,8 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
   const startedAt = performance.now()
   // What this process already had below it before anything of the run started (the runner's own service processes).
   const baselineTree = ownTree()
+  // What this process had on `exit` before anything of the run started: a port that closes must give its own back.
+  const baselineExitListeners = process.listenerCount('exit')
   const availableAtStart = availableMiB()
   const swapAtStart = swapUsedMiB()
   let aborted: string | undefined
@@ -791,6 +808,9 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
   }
   const shutdownFailures: string[] = []
   try { await server.close() } catch (error) { shutdownFailures.push(`server: ${(error as Error).message}`) }
+  // What the composition's planner session table holds once the listener is closed: nothing, by the drain.
+  const sessionsAtEnd = server.plannerSessions?.() ?? null
+  const exitListenersAtEnd = process.listenerCount('exit')
   try { await tenancy.close() } catch (error) { shutdownFailures.push(`tenancy: ${(error as Error).message}`) }
   const brokerBeforeClose = broker.stats()
   const gateAtEnd = provider.snapshot?.() ?? null
@@ -878,6 +898,8 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
     { name: 'every turn measured a handshake, a provider call and metered usage', ok: served.every((record) => record.metric !== null && record.providerCalls === 1 && record.usageReports >= 1), detail: `${servedWithoutAMetric} without a metric, ${servedWithoutAProviderCall} without a provider call` },
     { name: 'the decomposition of every turn adds up', ok: phases.every((phase) => phase.queue + phase.handshake + phase.provider + phase.rest >= phase.total - 1), detail: `${phases.length} turns` },
     { name: 'nothing grew between the start and the end sample', ok: leakFree, detail: JSON.stringify(deltas) },
+    { name: 'closing a port leaves no exit listener behind', ok: startSample !== null && endSample.exitListeners === startSample.exitListeners && exitListenersAtEnd === baselineExitListeners, detail: `before the run ${baselineExitListeners}, at the start sample ${startSample?.exitListeners ?? 'n/a'}, at the end sample ${endSample.exitListeners}, after the shutdown ${exitListenersAtEnd}` },
+    { name: 'the composition holds no planner session once it is closed', ok: sessionsAtEnd !== null && sessionsAtEnd.active === 0 && sessionsAtEnd.closing === 0, detail: JSON.stringify(sessionsAtEnd) },
     { name: 'the shutdown left no planner tree, no ticket, no planner scratch directory and no state root', ok: cleanupClean, detail: JSON.stringify({ residualProcesses, baseline: baselineTree.processes, portTrees: residualTree.portTrees, tickets: brokerBeforeClose.active, plannerScratch: scratchAtEnd.plannerScratch, rootRemoved }) },
   ] : []
   const smokeHolds = smokeChecks.every((check) => check.ok)
@@ -981,19 +1003,23 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
       ticketsActiveBeforeClose: brokerBeforeClose.active, ticketsTrackedBeforeClose: brokerBeforeClose.tracked,
       plannerScratchLeft: scratchAtEnd.plannerScratch, toolchainTempLeft: scratchLeft.filter((name) => !name.startsWith(PLANNER_SCRATCH_PREFIX)),
       rootRemoved, shutdownFailures, clean: cleanupClean,
+      // What the replica itself gave back: the `exit` hooks of the ports it closed, and the planner sessions it held.
+      exitListenersBeforeTheRun: baselineExitListeners, exitListenersAfterShutdown: exitListenersAtEnd,
+      plannerSessionsAfterShutdown: sessionsAtEnd,
     },
     ...(smokeChecks.length === 0 ? {} : { smokeChecks }),
     ...(aborted === undefined ? {} : { aborted }),
     holds,
   }
 
-  // What this probe's own bookkeeping holds, measured by dropping it: what stays is the replica's. The turn records
-  // and the lists built from them are the probe's, not the product's, and they are the only thing it keeps per turn.
+  // What this probe's own bookkeeping holds, measured by dropping it: what stays is the replica's. The turn records,
+  // the lists built from them and the stub's own request records are the probe's, not the product's, and they are the
+  // only thing it keeps per turn.
   const turnsRecorded = all.length
   collect?.()
   const heapUsedBeforeDropMiB = round(process.memoryUsage().heapUsed / MIB)
   records.clear()
-  for (const list of [all, measured, served, quotaRefused, unexpected, firstTurns]) list.length = 0
+  for (const list of [all, measured, served, quotaRefused, unexpected, firstTurns, stub.requests, stub.refused, queuedLine]) list.length = 0
   const gcRan = typeof collect === 'function'
   collect?.()
   const heapUsedAfterDropMiB = round(process.memoryUsage().heapUsed / MIB)
@@ -1013,6 +1039,11 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
       bytesPerListener: listeners === 0 ? null : Math.round((before - after) / listeners),
       note: 'measured after the run, after this probe dropped its own records; what still remains is the replica\'s own',
     }
+  }
+  const HEAP_SNAPSHOT_PATH = flagValue('heap-snapshot')
+  if (HEAP_SNAPSHOT_PATH !== undefined) {
+    const { writeHeapSnapshot } = await import('node:v8')
+    writeHeapSnapshot(HEAP_SNAPSHOT_PATH)
   }
   return {
     report: { ...report, probeRetention, ...(retentionDiagnosis === undefined ? {} : { retentionDiagnosis }) },

@@ -36,6 +36,7 @@ import {
   BookingCopilotTaskRuntime,
   type BookingCopilotTaskState,
   type BookingIngressRequestBindingInput,
+  type BookingPlannerDecision,
   type BookingPlannerSessionFactory,
 } from './runtime.ts'
 import { validateBookingSurface } from './validation.ts'
@@ -87,12 +88,16 @@ export type BookingCopilotServerOptions = (
   maxBodyBytes?: number
   /** GoTry source commit loaded from the root-owned release artifact. */
   artifactId?: string
+  /** What bounds this composition's planner session table. Omitted: the shipped defaults. */
+  sessionRetention?: BookingCopilotSessionRetention
 }
 
 export interface BookingCopilotServerHandle {
   server: Server
   port: number
   close(): Promise<void>
+  /** What the composition's planner session table holds right now (read-only; AaaS capacity diagnostics, #674). */
+  plannerSessions?(): { active: number; closing: number }
 }
 
 export interface BookingCopilotRuntimeIdentity {
@@ -210,12 +215,39 @@ export function bookingCopilotTrafficHandler(deps: BookingCopilotTrafficDeps): (
 
 type PlannerSession = ReturnType<BookingPlannerSessionFactory>
 
+/**
+ * How the composition bounds its planner session table (AaaS, #674; docs/ops/aaas-capacity-baseline.md §2.8). A task
+ * that stops at `waiting_receipt` keeps its session forever unless the table is bounded, so a replica that serves
+ * turns for days would hold one entry per task it ever opened. Both numbers are optional and default to the
+ * conservative values below; neither changes what a turn is answered with.
+ */
+export interface BookingCopilotSessionRetention {
+  /** How long a session may sit unused before the composition releases it. Default 10 minutes; 0 releases at the next session. */
+  idleMs?: number
+  /** How many sessions one tenant may hold at once; the least recently used beyond it are released. Default 64. */
+  maxPerTenant?: number
+}
+
+const DEFAULT_SESSION_IDLE_MS = 600_000
+const DEFAULT_SESSION_MAX_PER_TENANT = 64
+
+interface PlannerSessionEntry {
+  readonly session: PlannerSession
+  /** The scope key this session belongs to; `null` for the shared single-ledger form. */
+  readonly tenant: string | null
+  lastUsedAt: number
+  /** Turns currently inside this session's `next`. A session with one in flight is never released by the bound. */
+  inFlight: number
+}
+
 interface PlannerLifecycle {
-  active: Map<string, PlannerSession>
+  active: Map<string, PlannerSessionEntry>
   /** Close operations detached from request latency, but still owned by the composition. */
   closing: Set<Promise<void>>
   /** Sticky cleanup failures surfaced by shutdown; close is not assumed retryable. */
   cleanupFailures: Map<PlannerSession, unknown>
+  /** What bounds the session table; the shipped defaults until a server says otherwise. */
+  retention: { readonly idleMs: number; readonly maxPerTenant: number }
   /** Turn handlers admitted before shutdown began. */
   acceptedRequests: number
   acceptedRequestDrainWaiters: Set<() => void>
@@ -233,6 +265,7 @@ function lifecycleFor(composition: BookingCopilotComposition): PlannerLifecycle 
       active: new Map(),
       closing: new Set(),
       cleanupFailures: new Map(),
+      retention: { idleMs: DEFAULT_SESSION_IDLE_MS, maxPerTenant: DEFAULT_SESSION_MAX_PER_TENANT },
       acceptedRequests: 0,
       acceptedRequestDrainWaiters: new Set(),
       shuttingDown: false,
@@ -240,6 +273,15 @@ function lifecycleFor(composition: BookingCopilotComposition): PlannerLifecycle 
     plannerLifecycles.set(composition, lifecycle)
   }
   return lifecycle
+}
+
+/** Applies the session table's bounds. An unusable bound is refused here, before the listener exists. */
+function configurePlannerSessionRetention(composition: BookingCopilotComposition, retention: BookingCopilotSessionRetention | undefined): void {
+  const idleMs = retention?.idleMs ?? DEFAULT_SESSION_IDLE_MS
+  const maxPerTenant = retention?.maxPerTenant ?? DEFAULT_SESSION_MAX_PER_TENANT
+  if (!Number.isSafeInteger(idleMs) || idleMs < 0) throw new Error('booking_copilot_session_idle_ms_invalid')
+  if (!Number.isSafeInteger(maxPerTenant) || maxPerTenant < 1) throw new Error('booking_copilot_session_max_per_tenant_invalid')
+  lifecycleFor(composition).retention = { idleMs, maxPerTenant }
 }
 
 function finishAcceptedRequest(lifecycle: PlannerLifecycle): void {
@@ -255,8 +297,63 @@ function drainAcceptedRequests(composition: BookingCopilotComposition): Promise<
   return new Promise((resolve) => lifecycle.acceptedRequestDrainWaiters.add(resolve))
 }
 
-function sessionsFor(composition: BookingCopilotComposition): Map<string, PlannerSession> {
+function sessionsFor(composition: BookingCopilotComposition): Map<string, PlannerSessionEntry> {
   return lifecycleFor(composition).active
+}
+
+/**
+ * Releases what the table may no longer hold: every session that has sat unused for `idleMs`, then, per tenant, the
+ * least recently used sessions beyond `maxPerTenant`. It runs when a session is added, which is when the table grows;
+ * a session with a turn in flight is never released here, so a bound can be exceeded for as long as those turns take
+ * and never for longer.
+ */
+function prunePlannerSessions(composition: BookingCopilotComposition, now: number): void {
+  const lifecycle = lifecycleFor(composition)
+  const { idleMs, maxPerTenant } = lifecycle.retention
+  const byTenant = new Map<string | null, Array<{ key: string; entry: PlannerSessionEntry }>>()
+  for (const [sessionKey, entry] of lifecycle.active) {
+    if (entry.inFlight === 0 && now - entry.lastUsedAt >= idleMs) {
+      lifecycle.active.delete(sessionKey)
+      schedulePlannerSessionClose(composition, entry.session)
+      continue
+    }
+    const group = byTenant.get(entry.tenant)
+    if (group) group.push({ key: sessionKey, entry })
+    else byTenant.set(entry.tenant, [{ key: sessionKey, entry }])
+  }
+  for (const group of byTenant.values()) {
+    if (group.length <= maxPerTenant) continue
+    group.sort((left, right) => left.entry.lastUsedAt - right.entry.lastUsedAt)
+    let over = group.length - maxPerTenant
+    for (const { key, entry } of group) {
+      if (over <= 0) break
+      if (entry.inFlight > 0) continue
+      lifecycle.active.delete(key)
+      schedulePlannerSessionClose(composition, entry.session)
+      over -= 1
+    }
+  }
+}
+
+/**
+ * The session a turn runs on: the task's own, or a fresh one when the table no longer holds it. A fresh one is
+ * exactly what a task gets after any accepted decision anyway (the planner retires its port after each one), so a
+ * released session costs the next turn a port start and nothing else. The returned entry is counted as in flight.
+ */
+function acquirePlannerSession(composition: BookingCopilotComposition, scope: TurnScope, task: BookingCopilotTaskState): PlannerSessionEntry {
+  const lifecycle = lifecycleFor(composition)
+  const sessionKey = scope.sessionKey(task.taskId)
+  const now = Date.now()
+  const existing = lifecycle.active.get(sessionKey)
+  if (existing) {
+    existing.lastUsedAt = now
+    existing.inFlight += 1
+    return existing
+  }
+  const entry: PlannerSessionEntry = { session: scope.plannerFactory(task), tenant: scope.key, lastUsedAt: now, inFlight: 1 }
+  lifecycle.active.set(sessionKey, entry)
+  prunePlannerSessions(composition, now)
+  return entry
 }
 
 function schedulePlannerSessionClose(composition: BookingCopilotComposition, session: PlannerSession): void {
@@ -279,17 +376,17 @@ function schedulePlannerSessionClose(composition: BookingCopilotComposition, ses
 /** Detach a session from the request path and close it in the composition lifecycle. */
 function releasePlannerSession(composition: BookingCopilotComposition, sessionKey: string): void {
   const sessions = sessionsFor(composition)
-  const session = sessions.get(sessionKey)
-  if (!session) return
+  const entry = sessions.get(sessionKey)
+  if (!entry) return
   sessions.delete(sessionKey)
-  schedulePlannerSessionClose(composition, session)
+  schedulePlannerSessionClose(composition, entry.session)
 }
 
 async function drainPlannerSessions(composition: BookingCopilotComposition): Promise<void> {
   const lifecycle = lifecycleFor(composition)
-  for (const [sessionKey, session] of lifecycle.active) {
+  for (const [sessionKey, entry] of lifecycle.active) {
     lifecycle.active.delete(sessionKey)
-    schedulePlannerSessionClose(composition, session)
+    schedulePlannerSessionClose(composition, entry.session)
   }
   while (lifecycle.closing.size > 0) {
     await Promise.all([...lifecycle.closing])
@@ -734,11 +831,15 @@ async function serveBookingTurn(
         if (turn.kind === 'action.receipt.continuation' && task.awaitingApproval) {
           return scope.runtime.applyDecisionBatch(task.taskId, requestKey, [scope.runtime.approvalQuestion(task.taskId)], false)
         }
-        const sessions = sessionsFor(composition)
         const sessionKey = scope.sessionKey(task.taskId)
-        const session = sessions.get(sessionKey) ?? scope.plannerFactory(task)
-        sessions.set(sessionKey, session)
-        const decisions = await session.next({ turn, task: scope.runtime.resumeTask(task.taskId) ?? task })
+        const entry = acquirePlannerSession(composition, scope, task)
+        let decisions: readonly BookingPlannerDecision[]
+        try {
+          decisions = await entry.session.next({ turn, task: scope.runtime.resumeTask(task.taskId) ?? task })
+        } finally {
+          entry.inFlight -= 1
+          entry.lastUsedAt = Date.now()
+        }
         const plannerDecisions = decisions.length ? decisions : [{ kind: 'error' as const, error: { code: 'PLANNER_NO_DECISION', message: 'Planner returned no typed decision.', retryable: false } }]
         const events = scope.runtime.applyDecisionBatch(task.taskId, requestKey, plannerDecisions, fresh, { suppressProgressStatuses: true })
         const updated = scope.runtime.resumeTask(task.taskId)
@@ -825,6 +926,8 @@ export function startBookingCopilotServer(options: BookingCopilotServerOptions):
   }
   const maxBodyBytes = options.maxBodyBytes ?? 1_000_000
   const runningIdentity = runtimeIdentity()
+  // Refused here, before the listener exists: a bound that could never hold is a configuration error, not a turn.
+  try { configurePlannerSessionRetention(composition, options.sessionRetention) } catch (error) { return Promise.reject(error) }
 
   const server = createServer((req, res) => {
     const handled = bookingCopilotTrafficHandler({
@@ -853,6 +956,10 @@ export function startBookingCopilotServer(options: BookingCopilotServerOptions):
       resolve({
         server,
         port,
+        plannerSessions: () => {
+          const lifecycle = lifecycleFor(composition)
+          return { active: lifecycle.active.size, closing: lifecycle.closing.size }
+        },
         close: () => {
           if (closePromise) return closePromise
           const trafficShutdown = shutdownBookingCopilotTraffic(composition)
