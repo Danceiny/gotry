@@ -9,7 +9,8 @@
  * - the planner must not keep a port it has closed (`closingPorts` is weak on the port; a port nothing else reaches
  *   is collectable, and a port that is still reachable still answers `isRetiredPort`);
  * - a closed port must give its `exit` listener back, and a port that was never closed must keep it — that hook is
- *   what still terminates the worker tree when the process exits abnormally;
+ *   what still terminates the worker tree when the process exits abnormally — and a constructor that throws must not
+ *   leave one behind either, because nothing will ever close the port it was building;
  * - the server's planner session table must be bounded: a session that sits unused past the idle threshold, or beyond
  *   its tenant's cap, is released, a task whose receipt comes back inside the threshold still gets its own session,
  *   and a released task is served by a fresh session on its next turn with no other effect.
@@ -55,6 +56,17 @@ async function collected(ref: WeakRef<object>): Promise<boolean> {
     if (ref.deref() === undefined) return true
   }
   return false
+}
+
+/** Waits, bounded, for the `exit` listeners to come back to `expected`: a teardown started inside a constructor is the
+ *  context's own async work and settles on its own. */
+async function exitListenersSettledAt(expected: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (process.listenerCount('exit') === expected) return true
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return process.listenerCount('exit') === expected
 }
 
 // ---- 1. the planner does not keep a port it closed ----------------------------------------------------------
@@ -190,6 +202,19 @@ const unclosedPort = new ManagedDshRunPort({ workerPath, graceMs: 50 })
 assert.equal(process.listenerCount('exit'), baselineExitListeners + 1, 'a port that was never closed keeps its exit listener')
 await unclosedPort.close()
 assert.equal(process.listenerCount('exit'), baselineExitListeners, 'and gives it back when it is closed')
+
+// A constructor that throws hands back no port, so nobody will ever close it and its own runtime context would keep
+// this process's `exit` hook for the rest of the process's life. `graceMs: 0` is refused by the installed subprocess
+// runtime's own spec validation (`validateSubprocessSpec`), which throws synchronously — after the port has already
+// built its context and its runtime. Nothing is faked here: the real runtime, the real port, the real validation.
+{
+  const before = process.listenerCount('exit')
+  assert.throws(() => new ManagedDshRunPort({ workerPath, graceMs: 0 }), /graceMs/, 'a port that cannot start still throws the error it always threw')
+  // The teardown a constructor starts is async and cannot be awaited there, so the hook is still on at this instant —
+  // which is also what proves this construction got as far as building its own context.
+  assert.equal(process.listenerCount('exit'), before + 1, 'the failed construction did hold an exit listener')
+  assert.ok(await exitListenersSettledAt(before, 2_000), 'and the constructor that threw left none behind')
+}
 
 // ---- 3. the server's planner session table is bounded ------------------------------------------------------
 

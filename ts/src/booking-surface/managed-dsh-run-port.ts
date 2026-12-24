@@ -152,41 +152,50 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
     this.constructedAtMs = Date.now()
     this.runtimeContext = new Context()
     this.runtime = new LocalSubprocessRuntime(this.runtimeContext)
-    this.handle = this.runtime.spawn({
-      argv: workerLaunch(workerPath, limits?.heapMb),
-      cwd: options.cwd ?? process.cwd(),
-      // Provider diagnostics may contain request fragments. Keep a bounded
-      // private tail for ownership without inheriting it into service logs.
-      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
-      graceMs,
-      env: limitedEnvironment(env, limits?.heapMb),
-    })
-    this.handle.stdout!.setEncoding('utf8')
-    this.handle.stdout!.on('data', (chunk: string) => this.consume(chunk))
-    if (limits && (limits.maxRssBytes !== undefined || limits.maxCpuSeconds !== undefined)) {
-      const deadlineMs = limits.attachDeadlineMs ?? 10_000
-      this.attachTimer = setTimeout(() => {
-        this.emitBootLog(`RESOURCE_GOVERNOR_UNATTACHED ${JSON.stringify({ role: this.cleanupRole, afterMs: deadlineMs })}`)
-      }, deadlineMs)
-      this.attachTimer.unref()
+    try {
+      this.handle = this.runtime.spawn({
+        argv: workerLaunch(workerPath, limits?.heapMb),
+        cwd: options.cwd ?? process.cwd(),
+        // Provider diagnostics may contain request fragments. Keep a bounded
+        // private tail for ownership without inheriting it into service logs.
+        stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
+        graceMs,
+        env: limitedEnvironment(env, limits?.heapMb),
+      })
+      this.handle.stdout!.setEncoding('utf8')
+      this.handle.stdout!.on('data', (chunk: string) => this.consume(chunk))
+      if (limits && (limits.maxRssBytes !== undefined || limits.maxCpuSeconds !== undefined)) {
+        const deadlineMs = limits.attachDeadlineMs ?? 10_000
+        this.attachTimer = setTimeout(() => {
+          this.emitBootLog(`RESOURCE_GOVERNOR_UNATTACHED ${JSON.stringify({ role: this.cleanupRole, afterMs: deadlineMs })}`)
+        }, deadlineMs)
+        this.attachTimer.unref()
+      }
+      this.handle.done.then(
+        (outcome) => {
+          this.stopWatching()
+          this.workerOutcome = { state: 'exited', exitCode: outcome.exitCode, signal: outcome.signal }
+          this.noteHeapExhaustion()
+          this.markTerminal('managed DSH worker exited')
+        },
+        () => {
+          this.stopWatching()
+          this.workerOutcome = { state: 'failed' }
+          this.markTerminal('managed DSH worker failed')
+        },
+      )
+      // Credentials are already in the managed worker environment. Never copy
+      // them into the JSON-lines protocol or a thrown worker error.
+      this.harnessOptions = harnessOptions
+      this.cleanupDeadlineMs = Math.max(1_000, graceMs * 4)
+    } catch (error) {
+      // A constructor that throws hands back no port, so nobody will ever close it — and its own runtime context would
+      // then keep this process's `exit` hook (and any tree that did start) for the rest of the process's life. Take the
+      // context down before the caller sees the failure; the failure itself is unchanged. The teardown is the context's
+      // own async work and cannot be awaited in a constructor, so the hook comes off as it settles.
+      void this.runtimeContext.fiber.dispose().catch(() => undefined)
+      throw error
     }
-    this.handle.done.then(
-      (outcome) => {
-        this.stopWatching()
-        this.workerOutcome = { state: 'exited', exitCode: outcome.exitCode, signal: outcome.signal }
-        this.noteHeapExhaustion()
-        this.markTerminal('managed DSH worker exited')
-      },
-      () => {
-        this.stopWatching()
-        this.workerOutcome = { state: 'failed' }
-        this.markTerminal('managed DSH worker failed')
-      },
-    )
-    // Credentials are already in the managed worker environment. Never copy
-    // them into the JSON-lines protocol or a thrown worker error.
-    this.harnessOptions = harnessOptions
-    this.cleanupDeadlineMs = Math.max(1_000, graceMs * 4)
   }
 
   private readonly limits: ManagedDshResourceLimits | undefined
