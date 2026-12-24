@@ -32,6 +32,7 @@ import {
 import { DrainTimeoutError, FencedError, LeaseLostError, ReplicaAtCapacityError, RouterClosedError, TenantDrainingError } from './errors.ts'
 import { leaseKeyFor, tenantRootFor } from './ids.ts'
 import type { LeaseStore } from './lease-store.ts'
+import { resolveOpenTenantCap } from './open-tenant-cap.ts'
 import { systemMonotonicClock, TenantLease, type FenceEvent, type MonotonicClock } from './tenant-lease.ts'
 
 // ---- guarded views ----------------------------------------------------------------
@@ -182,10 +183,17 @@ export interface TenantRouterOptions {
   /**
    * The most tenants this replica holds at once, counting those still opening and those draining. A tenant over it is
    * refused with `ReplicaAtCapacityError` before its lease or any file is touched. Each open tenant holds about three file
-   * descriptors (docs/ops/aaas-capacity-baseline.md), so a deployment sets this from its descriptor limit; unset, as
-   * before, there is no cap and the limit is whatever the process runs out of first.
+   * descriptors (docs/ops/aaas-capacity-baseline.md). Unset, the cap is derived once at construction from this process's
+   * soft descriptor limit — `floor((limit - 256) / 3)` — and stays unset where that limit cannot be read or is too small
+   * for the formula to mean anything (open-tenant-cap.ts). A value given here always wins, and nothing is read for it.
    */
   readonly maxOpenTenants?: number
+  /**
+   * The soft descriptor limit the default cap is derived from, for a caller that already knows it and for suites, which
+   * must not depend on the machine they run on. Undefined: the router reads this process's own limit once, synchronously,
+   * at construction. `null`: the limit is unknown, and no cap is derived.
+   */
+  readonly descriptorSoftLimit?: number | null
   /**
    * Releases a tenant that has had no activity for this long, by handing it off the ordinary way (drain, final
    * snapshot, lease released), so its slot frees for a new tenant (docs/rfc/aaas-rfc.md §4.8(g): until idle release
@@ -642,16 +650,28 @@ export class TenantRouter {
   private readonly handles = new Map<string, OpenTenant>()
   private readonly opening = new Map<string, Promise<TenantHandle>>()
   private readonly forgets = new Set<Promise<unknown>>()
+  /** What bounds this replica, resolved once: the caller's own number, the one derived from the descriptor limit, or nothing. */
+  private readonly cap: number | null
   private closed = false
 
   constructor(options: TenantRouterOptions) {
     if (typeof options.replicaId !== 'string' || options.replicaId.length === 0) throw new RangeError('replicaId must be a non-empty string')
     if (options.maxOpenTenants !== undefined && (!Number.isSafeInteger(options.maxOpenTenants) || options.maxOpenTenants < 1)) throw new RangeError('maxOpenTenants must be a positive integer')
+    if (options.descriptorSoftLimit !== undefined && options.descriptorSoftLimit !== null && (!Number.isSafeInteger(options.descriptorSoftLimit) || options.descriptorSoftLimit < 1)) throw new RangeError('descriptorSoftLimit must be a positive integer or null')
     if (options.drainTimeoutMs !== undefined && (!Number.isSafeInteger(options.drainTimeoutMs) || options.drainTimeoutMs < 1 || options.drainTimeoutMs > MAX_TIMER_MS)) throw new RangeError(`drainTimeoutMs must be an integer within [1, ${MAX_TIMER_MS}]`)
     if (options.closeConcurrency !== undefined && (!Number.isSafeInteger(options.closeConcurrency) || options.closeConcurrency < 1)) throw new RangeError('closeConcurrency must be a positive integer')
     if (options.idleReleaseMs !== undefined && (!Number.isSafeInteger(options.idleReleaseMs) || options.idleReleaseMs < 0 || options.idleReleaseMs > MAX_TIMER_MS)) throw new RangeError(`idleReleaseMs must be an integer within [0, ${MAX_TIMER_MS}]`)
     this.options = options
     this.clock = options.clock ?? systemMonotonicClock
+    const cap = resolveOpenTenantCap(options)
+    this.cap = cap.limit
+    // One line an operator can find: what bounds this replica, and where that came from. A log line that cannot be
+    // written must not keep a replica from starting.
+    try {
+      process.stderr.write(`${JSON.stringify({ event: 'tenant_router_open_cap', replicaId: options.replicaId, maxOpenTenants: cap.limit, source: cap.source, softDescriptorLimit: cap.softDescriptorLimit })}\n`)
+    } catch {
+      // Ignored on purpose.
+    }
   }
 
   /**
@@ -675,9 +695,9 @@ export class TenantRouter {
     if (existing?.isDraining()) return Promise.reject(new TenantDrainingError(key))
     const pending = this.opening.get(key)
     if (pending) return pending
-    const cap = this.options.maxOpenTenants
+    const cap = this.cap
     // A tenant being opened already holds a slot, and so does one being handed off: both still hold their descriptors.
-    if (cap !== undefined && new Set([...this.handles.keys(), ...this.opening.keys()]).size >= cap) return Promise.reject(new ReplicaAtCapacityError(cap))
+    if (cap !== null && new Set([...this.handles.keys(), ...this.opening.keys()]).size >= cap) return Promise.reject(new ReplicaAtCapacityError(cap))
     const attempt = this.open(organization, ledgerTenant, key).finally(() => { this.opening.delete(key) })
     this.opening.set(key, attempt)
     return attempt

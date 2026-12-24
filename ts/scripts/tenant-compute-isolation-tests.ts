@@ -695,13 +695,14 @@ const ORG_KEY = Buffer.alloc(32, 0x42)
 const tenantNumber = (n: number): string => deriveLedgerTenantId(ORG_KEY, 'https://idp.acme.example', `capacity-user-${n}`)
 const routerCleanups: Array<() => void | Promise<void>> = []
 
-function capacityFleet(name: string, maxOpenTenants?: number) {
+function capacityFleet(name: string, maxOpenTenants?: number, descriptorSoftLimit?: number | null) {
   const dir = join(scratch, name)
   const leases = new SqliteLeaseStore({ path: join(dir, 'leases.db') })
   routerCleanups.push(() => leases.close())
   const router = new TenantRouter({
     stateRoot: join(dir, 'node'), replicaId: `replica-${name}`, leases, durable: new DirDurableStore(join(dir, 'durable')),
     ttlMs: 60_000, marginMs: 2_000, autoRenew: false, ...(maxOpenTenants === undefined ? {} : { maxOpenTenants }),
+    ...(descriptorSoftLimit === undefined ? {} : { descriptorSoftLimit }),
   })
   routerCleanups.push(() => router.close().then(() => undefined))
   return { router, leases }
@@ -734,8 +735,10 @@ await check('R2 the cap counts tenants still opening, so a burst cannot overshoo
   assert.ok(same.every((handle) => handle === same[0]), 'concurrent opens of one tenant still share one acquisition')
 })
 
-await check('R3 without a cap nothing changes, and a cap that is not a positive integer is refused at construction', async () => {
-  const { router } = capacityFleet('r3')
+await check('R3 with no cap in effect (the descriptor limit declared unknown) nothing changes, and a cap that is not a positive integer is refused at construction', async () => {
+  // Unset, a router derives a cap from the process's soft descriptor limit (open-tenant-cap.ts); this check is about
+  // the replica that has none, so it says so instead of leaving that to the machine the suite runs on.
+  const { router } = capacityFleet('r3', undefined, null)
   for (let i = 0; i < 25; i += 1) await router.openTenant(ORG, tenantNumber(200 + i))
   assert.equal(router.openCount(), 25)
   for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
