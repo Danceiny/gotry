@@ -26,7 +26,7 @@ import type { RouterEvent } from './tenant-router.ts'
 
 type RouterEventType = RouterEvent['type']
 
-const ROUTER_EVENT_TYPES: readonly RouterEventType[] = ['acquired', 'restored', 'renewed', 'renew_failed', 'snapshot', 'snapshot_failed', 'lost', 'drain_timeout', 'released']
+const ROUTER_EVENT_TYPES: readonly RouterEventType[] = ['acquired', 'restored', 'renewed', 'renew_failed', 'snapshot', 'snapshot_failed', 'lost', 'drain_timeout', 'released', 'wall_shed', 'wall_shed_none']
 const FENCE_REASONS: readonly FenceReason[] = ['lease_released', 'lease_lost', 'lease_expired_locally']
 const QUOTA_SCOPES: readonly QuotaScope[] = ['tenant', 'organization', 'global']
 
