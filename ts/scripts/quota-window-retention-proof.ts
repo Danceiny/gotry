@@ -11,8 +11,8 @@
  * `heap-snapshot-diff.ts --retained object:TenantQuotas --split object:Array` can count what each window holds.
  *
  * The policy is the probe's lifted one, which raises limits and leaves every window length as shipped; what a run
- * costs is therefore set by `--turns-per-minute` alone, and a rate the shipped quota allows (about 29 turns a tenant
- * an hour) is run by passing that rate.
+ * costs is therefore set by `--turns-per-minute` alone, and a rate the shipped quota allows (about 287 turns a tenant
+ * an hour at the shipped 4,000,000 tokens) is run by passing that rate.
  *
  * Nothing here starts a server, a port or a planner, and nothing leaves the process: no model call, no cloud call, no
  * request, no state root, no credential. It is a manual instrument like the probe's full form and is not part of

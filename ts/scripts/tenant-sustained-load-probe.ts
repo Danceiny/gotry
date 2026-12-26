@@ -144,8 +144,10 @@ const CONFIG: ProbeConfig = SMOKE
 /**
  * The measurement configuration that lifts only what a node's own capacity cannot be read through. The concurrency
  * caps (16 / 8 / 2), the ledger ceilings and the boot gate stay exactly as shipped; the rolling turn-rate and LLM
- * budgets are raised, because at the shipped numbers a tenant is refused after about 28 turns an hour (§2.8) and the
- * node's own ceiling is never reached. This is a measurement configuration, not a recommendation.
+ * budgets are raised, because at the default a tenant's 30 turns a minute caps eight tenants at about 240 a minute —
+ * under the node's own 285 — and a tenant that holds that rate spends the shipped 4,000,000 tokens an hour in about
+ * ten minutes (§2.8), so the node's own ceiling cannot be read through the default. This is a measurement
+ * configuration, not a recommendation.
  */
 const LIFTED_QUOTA_POLICY: QuotaPolicy = {
   ...DEFAULT_QUOTA_POLICY,
