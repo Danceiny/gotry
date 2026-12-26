@@ -179,6 +179,7 @@
 
 | 文档 | 关注点 |
 |---|---|
+| [evaluation/context-trial.zh-CN.md](evaluation/context-trial.zh-CN.md) | 合并不再逐次问负责人的实测：前后对照、七天试行的做法、判定与停止条件 |
 | [evaluation/parallel-search-perf-report.zh-CN.md](evaluation/parallel-search-perf-report.zh-CN.md) | 真实安装入口的搜索并行实测与 #519 验收缺口 |
 | [evaluation/flyai-supplier-acceptance-report.zh-CN.md](evaluation/flyai-supplier-acceptance-report.zh-CN.md) | FlyAI 安装后产品端到端、官方响应观测与验收边界 |
 | [evaluation/flyai-process-report.zh-CN.md](evaluation/flyai-process-report.zh-CN.md) | FlyAI 本地进程终止：原始 exit -1 失败边界、误分类修复与回归锁定（#514） |
