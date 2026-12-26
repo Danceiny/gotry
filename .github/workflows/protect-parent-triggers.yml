@@ -17,6 +17,39 @@ name: protect-parent-triggers
 #  - existing repository actions pinning is preserved (actions/checkout@v4 only
 #    for trusted-base clone of this repo's default_branch; no third-party SDK
 #    added).
+#
+# Required repository policy (Settings -> Actions -> Policies):
+#  GitHub's default event policy blocks `pull_request_target` in public
+#  repositories. Without a repository Actions policy that allows the event for
+#  this file, every run of this workflow fails to START: the run is created and
+#  immediately concludes `startup_failure` with zero jobs, the jobs API returns
+#  an empty list, and the reason ("GitHub restricts `pull_request_target` on
+#  public repositories by default. To allow the event trigger, configure an
+#  Actions policy.") is visible only as the annotation on the run's web page.
+#  The policy that allows it, scoped to this workflow file alone:
+#
+#    POST /repos/Danceiny/gotry/actions/policies
+#    {
+#      "name": "allow pull_request_target for protect-parent-triggers",
+#      "enforcement": "active",
+#      "conditions": {
+#        "workflow_path": {
+#          "include": [".github/workflows/protect-parent-triggers.yml"],
+#          "exclude": []
+#        }
+#      },
+#      "rules": [
+#        {
+#          "type": "restrict_action_events",
+#          "parameters": { "allowed_events": ["pull_request_target"] }
+#        }
+#      ]
+#    }
+#
+#  That policy decides only whether this file may run at all; it grants nothing
+#  to PR head code. The checkout below still takes the default branch, and
+#  actions/checkout's own fork-ref protection stays on (this workflow never
+#  sets `allow-unsafe-pr-checkout`).
 
 on:
   pull_request_target:
