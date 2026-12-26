@@ -4,7 +4,7 @@
 
 > 角色：用 gotry 的真实 PR 检验一件事：合并前不再逐次请示，改成看证据、事后看清单，会更快，质量会不会变差。
 > 状态：前两段的数据已取（截至 2026-12-26）；第三段等负责人放行，放行那一刻开始计时，七天后结束。
-> 上游：harness 的方法[「何时给信息，何时控制」](https://github.com/Danceiny/harness/blob/main/docs/context.zh-CN.md)，和它的两次重放实验：给席位项目背景（[CTX-01](https://github.com/Danceiny/harness/tree/main/experiments/ctx-01)）、给负责人过去的决定（[CTX-02](https://github.com/Danceiny/harness/tree/main/experiments/ctx-02)），都没有让它更像负责人那样选。所以这里不靠多喂资料。
+> 上游：harness 的方法[「何时给信息，何时控制」](https://github.com/Danceiny/harness/blob/main/docs/context.zh-CN.md)，和它的两次重放实验：给席位项目背景（[CTX-01](https://github.com/Danceiny/harness/tree/main/experiments/ctx-01)）、给负责人过去的决定（[CTX-02](https://github.com/Danceiny/harness/tree/main/experiments/ctx-02)），提升都没到事先定的线。所以这里不靠多喂资料。
 > 下游：[`scripts/context-trial.mjs`](../../scripts/context-trial.mjs)、[`context-trial-data.json`](context-trial-data.json)。
 
 **证据边界**：数字来自 GitHub 的公开记录和本机 harness 台账。GitHub 的部分逐条列出，谁都能重算；台账是私有的，只留每段的次数，不含任何原文、标题或消息时间。这些数字能说明等了多久、问了几次、主干红没红；不能说明每次合并的决定好不好，那一项由负责人在结束时看清单来判断。所有合并都记在负责人的账号下，分不出是谁点的。
@@ -32,7 +32,7 @@
 负责人放行后的七天里：
 
 - **席位自己合并**，条件是：要合并的那个提交上全量回归是绿的，GitHub 检查是绿的，另一个席位独立看过。
-- **每个任务写明为什么做**：缺了，harness 会在简报和派工单里点名，席位补上再动手。
+- **每个任务写明为什么做**：缺了，harness 会在简报和派工单里点名。负责人说过的，席位按原话补上；没说过的，席位写明自己的假设，接着做，同时去问。不许替负责人编理由。
 - **每个 PR 开头写三句**：为谁做、改变什么；替负责人做了哪些选择，没有就写「无」；怎么撤回。这一条已写进 [`AGENTS.md`](../../AGENTS.zh-CN.md)，席位开工时会读到，现在就生效。
 - **这些照旧先问**：发版和对外发布、花钱、给外人发消息、动创始人的真实数据、凭证和权限、改红线、改方向。
 - **结束时看一次清单**：负责人过一遍七天里合并的 PR 和各自开头那三句，标出「换我不会这么定」的。

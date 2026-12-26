@@ -4,7 +4,7 @@
 
 > Role: uses gotry's real pull requests to test one thing. If a merge no longer waits for a question, and evidence plus a list at the end take its place, it gets faster. Does it get worse?
 > Status: the data of the first two periods is in (up to 2026-12-26). The third starts the moment the owner permits it and ends seven days later.
-> Upstream: harness's method, ["When to inform, when to control"](https://github.com/Danceiny/harness/blob/main/docs/context.md), and its two replays: giving a seat the background of the project ([CTX-01](https://github.com/Danceiny/harness/tree/main/experiments/ctx-01)) and the earlier decisions of the owner ([CTX-02](https://github.com/Danceiny/harness/tree/main/experiments/ctx-02)). Neither made it choose more like the owner, so this trial does not rely on feeding it more.
+> Upstream: harness's method, ["When to inform, when to control"](https://github.com/Danceiny/harness/blob/main/docs/context.md), and its two replays: giving a seat the background of the project ([CTX-01](https://github.com/Danceiny/harness/tree/main/experiments/ctx-01)) and the earlier decisions of the owner ([CTX-02](https://github.com/Danceiny/harness/tree/main/experiments/ctx-02)). Neither reached the gain set before the run, so this trial does not rely on feeding it more.
 > Downstream: [`scripts/context-trial.mjs`](../../scripts/context-trial.mjs), [`context-trial-data.json`](context-trial-data.json).
 
 **Evidence boundary**: the numbers come from GitHub's public record and from the harness ledger on one computer. What GitHub shows is listed row by row, so anyone can redo it. The ledger is private: only a count for each period is kept, never a text, a title or the time of a message. The numbers show how long things waited, how often somebody was asked and whether main was red. They do not show whether a merge was a good decision; the owner judges that from the list at the end. Every merge is recorded under the owner's account, so who pressed the button cannot be told.
@@ -32,7 +32,7 @@ The wait became much longer. Whether quality changed cannot be read from this ta
 For seven days after the owner permits it:
 
 - **Seats merge by themselves**, provided that the full regression is green on the very commit that is merged, the GitHub checks are green, and another seat has looked at it independently.
-- **Every task says why it is done.** Where that is missing, harness names it in the brief and in the work order, and the seat fills it in before it starts.
+- **Every task says why it is done.** Where that is missing, harness names it in the brief and in the work order. What the owner said, the seat writes down in their words. What they never said, it states as its own assumption, goes on, and asks. It never makes up a reason for them.
 - **Every pull request opens with three sentences**: for whom it is and what it changes; which choices were made on the owner's behalf, or "none"; how to take it back. This is in [`AGENTS.md`](../../AGENTS.md), which seats read before they start, and holds from now on.
 - **These still ask first**: releases and anything published, spending, messages to outsiders, the founder's real data, credentials and permissions, a change to a red line, a change of direction.
 - **One look at a list at the end**: the owner goes through the pull requests merged in the seven days, with the three sentences each opens with, and marks what they would have decided otherwise.

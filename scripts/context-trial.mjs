@@ -58,7 +58,9 @@ async function collect(file) {
     .filter((task) => /(^|\/)gotry(\/|$)/.test(task.root))
     .map((task) => ({
       at: task.created,
-      reason: [task.goal, task.why_important, task.why_urgent, task.severity_evidence].some((text) => text?.trim()),
+      // As harness counts it: a goal that only repeats the title gives no reason.
+      reason: [task.goal, task.why_important, task.why_urgent, task.severity_evidence]
+        .some((text) => text?.trim() && text.trim() !== task.title.trim()),
     }));
   // The owner's messages are kept by the harness as one append-only file. Only when each was sent and what
   // kind it was filed under are read; the text stays where it is.
