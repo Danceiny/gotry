@@ -78,7 +78,7 @@ const KEY_C = leaseKeyFor(ORG, TENANT_C)
 const TTL = 10_000
 const MARGIN = 2_000
 
-const ROUTER_EVENT_TYPES = ['acquired', 'restored', 'renewed', 'renew_failed', 'snapshot', 'snapshot_failed', 'lost', 'drain_timeout', 'released'] as const
+const ROUTER_EVENT_TYPES = ['acquired', 'restored', 'renewed', 'renew_failed', 'snapshot', 'snapshot_failed', 'lost', 'drain_timeout', 'released', 'wall_shed', 'wall_shed_none'] as const
 const FENCE_REASONS = ['lease_released', 'lease_lost', 'lease_expired_locally'] as const
 const QUOTA_DIMENSIONS = ['concurrent_turns', 'turn_rate', 'llm_tokens', 'llm_cost', 'bridge_jobs', 'ledger_size'] as const
 const QUOTA_SCOPES = ['tenant', 'organization', 'global'] as const
@@ -303,6 +303,10 @@ function routerEventOf(type: (typeof ROUTER_EVENT_TYPES)[number], key: string = 
       return { type, key, epoch: 1, inFlight: 1 }
     case 'released':
       return { type, key, epoch: 1, flushed: true }
+    case 'wall_shed':
+      return { type, key, epoch: 1, reason: 'descriptor_wall', operation: 'open', triggerKey: KEY_B, code: 'SQLITE_CANTOPEN', lastActivityAtMs: 1_000, idleMs: 500, unsnapshottedEvents: 2 }
+    case 'wall_shed_none':
+      return { type, key, epoch: null, operation: 'renew', code: 'EMFILE', openTenants: 3 }
   }
 }
 
@@ -451,7 +455,7 @@ try {
     hub.recordOpenSlots(router.openCount())
     families = parseExposition(sink.render())
     const snapshot = hub.snapshot()
-    assert.deepEqual(snapshot.events, { acquired: 1, restored: 1, renewed: 2, renew_failed: 0, snapshot: 2, snapshot_failed: 1, lost: 0, drain_timeout: 0, released: 1 })
+    assert.deepEqual(snapshot.events, { acquired: 1, restored: 1, renewed: 2, renew_failed: 0, snapshot: 2, snapshot_failed: 1, lost: 0, drain_timeout: 0, released: 1, wall_shed: 0, wall_shed_none: 0 })
     assert.deepEqual(snapshot.fences, { lease_released: 0, lease_lost: 0, lease_expired_locally: 1 })
     assert.equal(snapshot.refusals.turn_rate, 1)
     assert.equal(snapshot.openSlots, 0)

@@ -12,6 +12,11 @@
  *      which operation needs how many free descriptors, what a refused open, renewal and flush throw, that a tenant
  *      which cannot renew fences itself and is dropped once its lease has expired, and that `close()` hands nothing
  *      back while `abandon()` hands a tenant's three descriptors back at once
+ *
+ * Every router here runs with `wallShedding: false`, and that is the point of this suite: these are the mechanism
+ * facts of the wall, kept as the control for the active-shedding policy that `tenant-router-wall-shedding-tests.ts`
+ * (run-all §116) pins with the policy on. A replica with the policy on sheds the longest idle tenant whose lease
+ * has not expired; a replica with it off is exactly what R and H measure.
  *   H  the same at the HTTP boundary of the in-process multi-tenant server: the status and body a new tenant's turn
  *      gets, that an established connection is still answered while a new one gets no status at all, and that the
  *      shedding of the tenants it could not renew gives the descriptors back and makes the replica answer again
@@ -188,7 +193,7 @@ async function childRouterScenario(): Promise<void> {
   const counts: Record<string, number> = {}
   // A lease far longer than this run and no background renewal, so that nothing but the step itself takes a descriptor
   // while the headroom is being counted.
-  const router = childRouter('wall-replica', leases, durable, counts, { ttlMs: 600_000, marginMs: 2_000, autoRenew: false })
+  const router = childRouter('wall-replica', leases, durable, counts, { ttlMs: 600_000, marginMs: 2_000, autoRenew: false, wallShedding: false })
   // A pool to give back one descriptor at a time, taken before the wall: at the wall itself there is nothing left to hold.
   const reserved = reserve(16)
   out({ step: 'start', free: freeCount(), limit: LIMIT, reserved })
@@ -244,8 +249,10 @@ async function childRouterScenario(): Promise<void> {
   squeeze()
   release(held.length)
   const shedCounts = { short: {} as Record<string, number>, long: {} as Record<string, number> }
-  const shortLease = childRouter('shed-short', leases, durable, shedCounts.short, { ttlMs: 1_500, marginMs: 1_000, renewEveryMs: 100 })
-  const longLease = childRouter('shed-long', leases, durable, shedCounts.long, { ttlMs: 4_000, marginMs: 1_000, renewEveryMs: 100 })
+  // The control for the policy: with active shedding off, a replica sheds only the tenants whose lease has expired,
+  // and the descriptors a drop returns let a tenant whose lease is still valid renew through them.
+  const shortLease = childRouter('shed-short', leases, durable, shedCounts.short, { ttlMs: 1_500, marginMs: 1_000, renewEveryMs: 100, wallShedding: false })
+  const longLease = childRouter('shed-long', leases, durable, shedCounts.long, { ttlMs: 4_000, marginMs: 1_000, renewEveryMs: 100, wallShedding: false })
   const shortHandle = await shortLease.openTenant(ORG, tenantIdOf(960))
   const longHandle = await longLease.openTenant(ORG, tenantIdOf(961))
   const wallAt = Date.now()
@@ -276,7 +283,7 @@ async function childRouterScenario(): Promise<void> {
   // A lease short enough for the fence to arrive inside a suite's patience, with a margin wide enough that the fence
   // (1000 ms after the last renewal) and the store's own expiry (3000 ms after it) are far apart, and a renewal
   // interval far below both. The mechanism is the product's own; only the numbers are smaller.
-  const fenced = childRouter('fence-replica', leases, durable, fenceCounts, { ttlMs: 3_000, marginMs: 2_000, renewEveryMs: 100 })
+  const fenced = childRouter('fence-replica', leases, durable, fenceCounts, { ttlMs: 3_000, marginMs: 2_000, renewEveryMs: 100, wallShedding: false })
   const fencedHandle = await fenced.openTenant(ORG, tenantIdOf(950))
   squeeze()
   await sleep(1_500)
@@ -351,7 +358,7 @@ async function childHttpScenario(): Promise<void> {
   // renewal) and the store's own expiry (3000 ms after it) are far apart, and both arrive inside a suite's patience.
   const router = new TenantRouter({
     stateRoot: join(DIR, 'nodes', 'http-replica'), replicaId: 'http-replica', leases, durable,
-    ttlMs: HTTP_TTL_MS, marginMs: HTTP_MARGIN_MS, renewEveryMs: HTTP_RENEW_EVERY_MS,
+    ttlMs: HTTP_TTL_MS, marginMs: HTTP_MARGIN_MS, renewEveryMs: HTTP_RENEW_EVERY_MS, wallShedding: false,
     onEvent: (event) => {
       counts[event.type] = (counts[event.type] ?? 0) + 1
       if (event.type === 'renewed' || event.type === 'renew_failed') {
