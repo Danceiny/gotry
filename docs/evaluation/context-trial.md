@@ -33,11 +33,11 @@ For seven days after the owner permits it:
 
 - **Seats merge by themselves**, provided that the full regression is green on the very commit that is merged, the GitHub checks are green, and another seat has looked at it independently.
 - **Every task says why it is done.** Where that is missing, harness names it in the brief and in the work order, and the seat fills it in before it starts.
-- **Every pull request opens with three sentences**: for whom it is and what it changes; which choices were made on the owner's behalf, or "none"; how to take it back.
+- **Every pull request opens with three sentences**: for whom it is and what it changes; which choices were made on the owner's behalf, or "none"; how to take it back. This is in [`AGENTS.md`](../../AGENTS.md), which seats read before they start, and holds from now on.
 - **These still ask first**: releases and anything published, spending, messages to outsiders, the founder's real data, credentials and permissions, a change to a red line, a change of direction.
 - **One look at a list at the end**: the owner goes through the pull requests merged in the seven days, with the three sentences each opens with, and marks what they would have decided otherwise.
 
-Only the owner can permit it, in their own terminal. The permission covers merges in this one repository and ends by itself after seven days:
+First harness has to be updated to a version that names a missing reason in the brief and the work order; 0.2.8 does not. Then only the owner can permit it, in their own terminal. The permission covers merges in this one repository and ends by itself after seven days:
 
 ```sh
 harness auth grant shared-change --scope pull-request-merge:danceiny/gotry --all-projects --expires 7d --note "gotry: merges without asking, seven days"
