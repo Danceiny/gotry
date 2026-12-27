@@ -1,31 +1,41 @@
 /**
  * The orchestrator of the UAT drill of the AaaS state layer (docs/ops/aaas-uat-drill.md, ADR-27 §8.27).
  *
- * It brings the topology of `ops/aaas-uat/docker-compose.yml` up — an S3-compatible server on this host included, its
- * bucket created by a signed request before any replica exists — waits until it serves, runs the five fault phases
- * (kill the owner, cut a replica off the network, stop the lease store, stop the object store, restart every
- * replica), stops the replicas gracefully, has the in-network verifier hold every tenant against its logs and its
- * durable lineage, tears the topology down and prints one JSON verdict. Its exit code is the verdict.
+ * With `--driver docker` (the default) it brings the topology of `ops/aaas-uat/docker-compose.yml` up — an
+ * S3-compatible server on this host included, its bucket created by a signed request before any replica exists —
+ * waits until it serves, runs the five fault phases (kill the owner, cut a replica off the network, stop the lease
+ * store, stop the object store, restart every replica), stops the replicas gracefully, has the in-network verifier
+ * hold every tenant against its logs and its durable lineage, tears the topology down and prints one JSON verdict.
+ * Its exit code is the verdict.
  *
- * It is a tool, not product code, and it is not registered in `scripts/run-all-tests.sh`: it needs Docker and takes
- * minutes. Every node operation goes through `HostDriver`, so the same phases can run against real nodes once a
- * driver for them exists; the phases themselves name no container, no volume and no `docker`.
+ * With `--driver ssh` the same phases run against real nodes through `SshHostDriver`: one replica process per host
+ * over ssh (or a process of this host for a node whose target is `local`), a forwarder on every node through which
+ * the replica reaches the lease store and the object store, and shared services that are either the environment's
+ * (`AAAS_UAT_SERVICES=external`, the default there: this driver only connects) or started on this host
+ * (`AAAS_UAT_SERVICES=local`, a rehearsal). The runbook is docs/ops/aaas-uat-drill.md §7.
  *
- *   cd ts && npx tsx scripts/aaas-uat-drill.ts [--rebuild-image] [--keep-on-failure]
+ * It is a tool, not product code, and it is not registered in `scripts/run-all-tests.sh`: it needs Docker or ssh and
+ * takes minutes. Every node operation goes through `HostDriver`, so the phases name no container, no volume and no
+ * `docker`.
  *
- * What a run here is not: the acceptance evidence of ADR-27. Containers of one host stand in for the nodes. The
- * sentence below is printed at the start of every run, is in the replica's own log, and is in the verdict.
+ *   cd ts && npx tsx scripts/aaas-uat-drill.ts [--driver docker|ssh] [--rebuild-image] [--keep-on-failure]
+ *
+ * What a run here is not: the acceptance evidence of ADR-27. Containers of one host stand in for the nodes, and on
+ * real nodes the network faults are forwarder cuts. The sentence below is printed at the start of every run, is in
+ * the replica's own log, and is in the verdict.
  */
 
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 import { deriveLedgerTenantId } from '../src/tenant-state/ids.ts'
-import { AAAS_UAT_EVIDENCE_BOUNDARY, storageFaultNote, type DurableKind } from './aaas-uat-boundary.ts'
+import { evidenceBoundary, storageFaultNote, type DurableKind } from './aaas-uat-boundary.ts'
 import { DockerHostDriver, type HostDriver } from './aaas-uat-host-driver.ts'
+import { SshHostDriver, nodeUpstreamsFromEnv, sshNodesFromEnv } from './aaas-uat-ssh-host-driver.ts'
 import type { DrillEntry } from './tenant-drill-verdicts.ts'
 
 const TS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -48,6 +58,29 @@ const NODES = ['mysql', 'r1', 'r2', 'r3'] as const
 const REPLICAS = NODES.filter(node => node !== 'mysql')
 const IMAGE = process.env.AAAS_UAT_IMAGE ?? 'aaas-uat-replica:local'
 
+/** Which machines the nodes are: containers of this host (the default) or processes on real hosts. */
+const DRIVER: 'docker' | 'ssh' = (() => {
+  const index = args.indexOf('--driver')
+  const raw = index >= 0 ? args[index + 1] : (process.env.AAAS_UAT_DRIVER ?? 'docker')
+  if (raw !== 'docker' && raw !== 'ssh') throw new Error(`--driver must be "docker" or "ssh", got ${JSON.stringify(raw)}`)
+  return raw
+})()
+
+/** Where the shared services of a real-node run come from: the environment's, or containers this run starts on this host. */
+const SERVICES: 'external' | 'local' = (() => {
+  if (DRIVER !== 'ssh') return 'local'
+  const raw = process.env.AAAS_UAT_SERVICES ?? 'external'
+  if (raw !== 'external' && raw !== 'local') throw new Error(`AAAS_UAT_SERVICES must be "external" or "local", got ${JSON.stringify(raw)}`)
+  return raw
+})()
+const EXTERNAL = DRIVER === 'ssh' && SERVICES === 'external'
+
+function required(name: string): string {
+  const value = process.env[name]
+  if (!value) throw new Error(`${name} is required with --driver ssh and external services`)
+  return value
+}
+
 // The lease of a replica and its local fence margin. The margin has to cover a round trip to MySQL and the scheduling
 // jitter of a container that may run emulated on this host; the fence closes `ttl - margin` after the last renewal.
 const TTL_MS = integer('AAAS_UAT_TTL_MS', 5_000)
@@ -60,10 +93,10 @@ const MAX_LOST_TAIL = integer('AAAS_UAT_MAX_LOST_TAIL', 800)
 /** Every tenant has to change hands at least once beyond its first owner, or the drill injected nothing. */
 const MIN_GRANTS = integer('AAAS_UAT_MIN_GRANTS', 2)
 
-const MYSQL_DATABASE = 'gotry_uat'
-const MYSQL_APP_USER = 'gotry_app'
-const MYSQL_APP_PASSWORD = `gotry-app-${randomBytes(6).toString('hex')}`
-const MYSQL_ROOT_PASSWORD = `gotry-root-${randomBytes(6).toString('hex')}`
+const MYSQL_DATABASE = EXTERNAL ? required('AAAS_UAT_MYSQL_DATABASE') : 'gotry_uat'
+const MYSQL_APP_USER = EXTERNAL ? required('AAAS_UAT_MYSQL_USER') : 'gotry_app'
+const MYSQL_APP_PASSWORD = EXTERNAL ? required('AAAS_UAT_MYSQL_PASSWORD') : `gotry-app-${randomBytes(6).toString('hex')}`
+const MYSQL_ROOT_PASSWORD = EXTERNAL ? '' : `gotry-root-${randomBytes(6).toString('hex')}`
 
 const runId = `aaas-uat-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`
 
@@ -79,12 +112,23 @@ const STORAGE_FAULT: 'freeze' | 'restart' = (() => {
   return raw
 })()
 const S3_REGION = process.env.AAAS_UAT_DURABLE_REGION ?? 'us-east-1'
-const S3_BUCKET = runId
-const S3_ACCESS_KEY_ID = `gotryuat${randomBytes(6).toString('hex')}`
-const S3_SECRET_ACCESS_KEY = randomBytes(16).toString('hex')
-const S3_ADDRESSING = 'path' as const
+const S3_BUCKET = EXTERNAL ? required('AAAS_UAT_DURABLE_BUCKET') : runId
+const S3_ACCESS_KEY_ID = EXTERNAL ? required('AAAS_UAT_DURABLE_ACCESS_KEY_ID') : `gotryuat${randomBytes(6).toString('hex')}`
+const S3_SECRET_ACCESS_KEY = EXTERNAL ? required('AAAS_UAT_DURABLE_SECRET_ACCESS_KEY') : randomBytes(16).toString('hex')
+const S3_ADDRESSING: 'path' | 'virtual-host' = (() => {
+  const raw = process.env.AAAS_UAT_DURABLE_ADDRESSING ?? 'path'
+  if (raw !== 'path' && raw !== 'virtual-host') throw new Error(`AAAS_UAT_DURABLE_ADDRESSING must be "path" or "virtual-host", got ${JSON.stringify(raw)}`)
+  return EXTERNAL ? raw : 'path'
+})()
 /** Every request of the binding has a deadline; an outage is felt as that deadline, not as a hang for ever. */
 const S3_TIMEOUT_MS = integer('AAAS_UAT_DURABLE_TIMEOUT_MS', 3_000)
+
+if (DRIVER === 'ssh') {
+  if (DURABLE_KIND !== 's3') throw new Error('--driver ssh runs against an object store: set AAAS_UAT_DURABLE_KIND=s3 or leave it unset')
+  if (process.env.AAAS_UAT_STORAGE_FAULT !== undefined && process.env.AAAS_UAT_STORAGE_FAULT !== '') {
+    throw new Error('AAAS_UAT_STORAGE_FAULT is a fault of the container topology (the server stops answering or restarts); the ssh driver always cuts the forwarder to the object store')
+  }
+}
 
 /** A port nothing listens on, so the object store of this run cannot collide with anything else on the host. */
 function freePort(): Promise<number> {
@@ -114,7 +158,7 @@ interface Markers {
   recovery?: { restartAt: number }
 }
 
-const markers: Markers = { nodes: [...NODES] }
+const markers: Markers = { nodes: DRIVER === 'docker' ? [...NODES] : [...REPLICAS] }
 
 function note(line: string): void {
   process.stderr.write(`[${runId}] ${line}\n`)
@@ -175,13 +219,36 @@ class Drill {
   }
 }
 
+/** How each fault is announced, and how the notes of the two drivers differ. */
+const faultText = DRIVER === 'docker'
+  ? {
+    up: `bringing the topology up: one MySQL, three replicas, a shared log volume and the durable store (${DURABLE_KIND})`,
+    kill: (owner: string, epoch: number) => `kill owner: docker kill ${owner}, which holds tenant a at epoch ${epoch}`,
+    partition: (owner: string, epoch: number) => `partition: ${owner} is disconnected from the drill network and from the durable store while it holds tenant b at epoch ${epoch}`,
+    leaseDown: 'lease store down: stopping MySQL',
+    leaseUp: 'lease store down: starting MySQL again',
+    durableDown: DURABLE_KIND === 's3' ? 'object store down: the S3-compatible server stops answering' : 'durable store down: every replica loses its mount point of the shared durable volume',
+    durableUp: 'object store down: the store answers again',
+    leftStanding: '--keep-on-failure: the topology is left standing for inspection; `docker compose -p <runId> down -v` removes it',
+  }
+  : {
+    up: `bringing the topology up: three replica processes (${DRIVER}), the lease store and the durable store (${DURABLE_KIND}) behind a forwarder on every node`,
+    kill: (owner: string, epoch: number) => `kill owner: SIGKILL to the replica process ${owner}, which holds tenant a at epoch ${epoch}`,
+    partition: (owner: string, epoch: number) => `partition: the forwarder of ${owner} to the lease store and to the object store is cut while it holds tenant b at epoch ${epoch}`,
+    leaseDown: 'lease store down: the forwarder to MySQL is cut on every node; the server itself keeps running',
+    leaseUp: 'lease store down: the forwarder to MySQL is connected again on every node',
+    durableDown: 'object store down: the forwarder to the object store is cut on every node; the store itself keeps running',
+    durableUp: 'object store down: the forwarder to the object store is connected again on every node',
+    leftStanding: '--keep-on-failure: the processes are left standing for inspection; stop the pids in <work dir>/<runId>/<node>/*.pid on every node and remove that directory',
+  }
+
 async function main(): Promise<number> {
-  note(AAAS_UAT_EVIDENCE_BOUNDARY)
-  note(storageFaultNote(DURABLE_KIND))
+  note(evidenceBoundary(DRIVER))
+  note(storageFaultNote(DURABLE_KIND, DRIVER))
 
   // The S3-compatible server runs on this host and the containers reach it by the host's Docker name; the bucket is
   // created through the loopback address by the driver, before any replica exists.
-  const s3Port = DURABLE_KIND === 's3' ? await freePort() : 0
+  const s3Port = DURABLE_KIND === 's3' && DRIVER === 'docker' ? await freePort() : 0
   const containerEndpoint = `http://host.docker.internal:${s3Port}`
   const hostEndpoint = `http://127.0.0.1:${s3Port}`
 
@@ -190,7 +257,9 @@ async function main(): Promise<number> {
     AAAS_UAT_TENANT_A: TENANT_A,
     AAAS_UAT_TENANT_B: TENANT_B,
     AAAS_UAT_DURABLE_KIND: DURABLE_KIND,
-    AAAS_UAT_DURABLE_ENDPOINT: containerEndpoint,
+    // The endpoint and the MySQL address a replica is given: the container topology's names, the environment's own
+    // services, or — for a rehearsal on real nodes — placeholders the ssh driver replaces with its forwarder's port.
+    AAAS_UAT_DURABLE_ENDPOINT: DRIVER === 'docker' ? containerEndpoint : (EXTERNAL ? required('AAAS_UAT_DURABLE_ENDPOINT') : 'http://127.0.0.1'),
     AAAS_UAT_DURABLE_BUCKET: S3_BUCKET,
     AAAS_UAT_DURABLE_REGION: S3_REGION,
     AAAS_UAT_DURABLE_ACCESS_KEY_ID: S3_ACCESS_KEY_ID,
@@ -204,46 +273,69 @@ async function main(): Promise<number> {
     AAAS_UAT_WRITE_PAUSE_MS: String(WRITE_PAUSE_MS),
     AAAS_UAT_MAX_LOST_TAIL: String(MAX_LOST_TAIL),
     AAAS_UAT_MIN_GRANTS: String(MIN_GRANTS),
-    AAAS_UAT_MYSQL_HOST: 'mysql',
-    AAAS_UAT_MYSQL_PORT: '3306',
+    AAAS_UAT_MYSQL_HOST: DRIVER === 'docker' ? 'mysql' : (EXTERNAL ? required('AAAS_UAT_MYSQL_HOST') : '127.0.0.1'),
+    AAAS_UAT_MYSQL_PORT: DRIVER === 'docker' ? '3306' : (EXTERNAL ? (process.env.AAAS_UAT_MYSQL_PORT ?? '3306') : '3306'),
     AAAS_UAT_MYSQL_USER: MYSQL_APP_USER,
     AAAS_UAT_MYSQL_PASSWORD: MYSQL_APP_PASSWORD,
     AAAS_UAT_MYSQL_DATABASE: MYSQL_DATABASE,
-    AAAS_UAT_MYSQL_DBA_USER: 'root',
-    AAAS_UAT_MYSQL_DBA_PASSWORD: MYSQL_ROOT_PASSWORD,
+    // The privileged role exists only where this run owns the MySQL: the container topology and a local rehearsal.
+    ...(EXTERNAL ? {} : { AAAS_UAT_MYSQL_DBA_USER: 'root', AAAS_UAT_MYSQL_DBA_PASSWORD: MYSQL_ROOT_PASSWORD }),
+    ...(EXTERNAL && process.env.AAAS_UAT_DURABLE_SESSION_TOKEN ? { AAAS_UAT_DURABLE_SESSION_TOKEN: process.env.AAAS_UAT_DURABLE_SESSION_TOKEN } : {}),
   }
 
-  const driver: HostDriver = new DockerHostDriver({
-    runId,
-    repoRoot: REPO_ROOT,
-    image: IMAGE,
-    nodes: NODES,
-    mysqlRootPassword: MYSQL_ROOT_PASSWORD,
-    mysqlAppUser: MYSQL_APP_USER,
-    mysqlAppPassword: MYSQL_APP_PASSWORD,
-    mysqlDatabase: MYSQL_DATABASE,
-    environment,
-    durableKind: DURABLE_KIND,
-    objectStore: DURABLE_KIND === 's3'
-      ? {
-        port: s3Port,
-        hostEndpoint,
-        containerEndpoint,
-        bucket: S3_BUCKET,
-        region: S3_REGION,
-        accessKeyId: S3_ACCESS_KEY_ID,
-        secretAccessKey: S3_SECRET_ACCESS_KEY,
-        addressing: S3_ADDRESSING,
-        timeoutMs: S3_TIMEOUT_MS,
-      }
-      : undefined,
-    storageFault: STORAGE_FAULT,
-    rebuildImage: args.includes('--rebuild-image'),
-    log: note,
-  })
+  const sshNodes = DRIVER === 'ssh' ? sshNodesFromEnv(process.env, REPO_ROOT) : []
+  if (DRIVER === 'ssh' && sshNodes.map(node => node.id).sort().join(',') !== [...REPLICAS].sort().join(',')) {
+    throw new Error(`AAAS_UAT_SSH_NODES must name the drill's three replicas (${REPLICAS.join(', ')}), got ${sshNodes.map(node => node.id).join(', ')}`)
+  }
+
+  const driver: HostDriver = DRIVER === 'ssh'
+    ? new SshHostDriver({
+      runId,
+      repoRoot: REPO_ROOT,
+      nodes: sshNodes,
+      workDir: process.env.AAAS_UAT_SSH_WORK_DIR ?? '/tmp/aaas-uat',
+      sshOptions: (process.env.AAAS_UAT_SSH_OPTIONS ?? '').split(/\s+/).filter(Boolean),
+      nodeBin: process.env.AAAS_UAT_SSH_NODE,
+      services: SERVICES,
+      localAddress: process.env.AAAS_UAT_LOCAL_SERVICES_ADDRESS,
+      mysqlImage: process.env.AAAS_UAT_MYSQL_IMAGE,
+      environment,
+      ...nodeUpstreamsFromEnv(process.env),
+      evidenceDir: process.env.AAAS_UAT_EVIDENCE_DIR ?? join(tmpdir(), `aaas-uat-evidence-${runId}`),
+      allowOtherCommit: process.env.AAAS_UAT_SSH_ALLOW_OTHER_COMMIT === '1',
+      log: note,
+    })
+    : new DockerHostDriver({
+      runId,
+      repoRoot: REPO_ROOT,
+      image: IMAGE,
+      nodes: NODES,
+      mysqlRootPassword: MYSQL_ROOT_PASSWORD,
+      mysqlAppUser: MYSQL_APP_USER,
+      mysqlAppPassword: MYSQL_APP_PASSWORD,
+      mysqlDatabase: MYSQL_DATABASE,
+      environment,
+      durableKind: DURABLE_KIND,
+      objectStore: DURABLE_KIND === 's3'
+        ? {
+          port: s3Port,
+          hostEndpoint,
+          containerEndpoint,
+          bucket: S3_BUCKET,
+          region: S3_REGION,
+          accessKeyId: S3_ACCESS_KEY_ID,
+          secretAccessKey: S3_SECRET_ACCESS_KEY,
+          addressing: S3_ADDRESSING,
+          timeoutMs: S3_TIMEOUT_MS,
+        }
+        : undefined,
+      storageFault: STORAGE_FAULT,
+      rebuildImage: args.includes('--rebuild-image'),
+      log: note,
+    })
   const drill = new Drill(driver)
   // The verifier reads the durable copies of the `dir` mode straight from the volume; an object store needs no path.
-  const helperEnv = { AAAS_UAT_DURABLE_ROOT: '/srv/shared/live' }
+  const helperEnv: Record<string, string> = DRIVER === 'docker' ? { AAAS_UAT_DURABLE_ROOT: '/srv/shared/live' } : {}
 
   let verdict: unknown = null
   let failure: string | null = null
@@ -252,7 +344,7 @@ async function main(): Promise<number> {
   let leftovers: { containers: string[]; volumes: string[]; processes: string[] } = { containers: [], volumes: [], processes: [] }
 
   try {
-    note(`bringing the topology up: one MySQL, three replicas, a shared log volume and the durable store (${DURABLE_KIND})`)
+    note(faultText.up)
     await driver.up()
 
     // ---- steady state ---------------------------------------------------------------------------
@@ -264,7 +356,7 @@ async function main(): Promise<number> {
     // ---- 1. kill the owner of tenant a ------------------------------------------------------------
     const beforeKill = (await drill.leases()).a as LeaseProbe
     markers.killOwner = { node: beforeKill.owner, label: 'a', epochBefore: beforeKill.epoch, at: Date.now() }
-    note(`kill owner: docker kill ${beforeKill.owner}, which holds tenant a at epoch ${beforeKill.epoch}`)
+    note(faultText.kill(beforeKill.owner, beforeKill.epoch))
     await driver.kill(await driver.nodeOf(beforeKill.owner))
     const afterKill = await drill.waitForOwner('a', beforeKill.epoch, beforeKill.owner)
     note(`kill owner: ${afterKill.owner} took tenant a over at epoch ${afterKill.epoch}`)
@@ -284,7 +376,7 @@ async function main(): Promise<number> {
     const cutOff = beforePartition.owner
     const cutOffNode = await driver.nodeOf(cutOff)
     markers.partition = { node: cutOff, label: 'b', epochBefore: beforePartition.epoch, at: Date.now(), reconnectAt: 0 }
-    note(`partition: ${cutOff} is disconnected from the drill network and from the durable store while it holds tenant b at epoch ${beforePartition.epoch}`)
+    note(faultText.partition(cutOff, beforePartition.epoch))
     await driver.disconnect(cutOffNode)
     // A node that is cut off the network cannot reach an object store either; only the shared volume of the `dir`
     // mode needs its mount point pointed away as well.
@@ -302,12 +394,12 @@ async function main(): Promise<number> {
 
     // ---- 3. stop the lease store ------------------------------------------------------------------
     markers.leaseStoreDown = { at: Date.now(), backAt: 0 }
-    note('lease store down: stopping MySQL')
+    note(faultText.leaseDown)
     await driver.stop('mysql', 5_000)
     await waitFor('writes to be refused while the lease store is down', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'refused' && (entry.wall ?? 0) >= (markers.leaseStoreDown?.at ?? 0)), 120_000)
     await sleep(3_000)
-    note('lease store down: starting MySQL again')
+    note(faultText.leaseUp)
     await driver.start('mysql')
     await waitFor('MySQL to answer again', async () => {
       try {
@@ -324,7 +416,7 @@ async function main(): Promise<number> {
 
     // ---- 4. make the durable store unreachable ----------------------------------------------------
     markers.durableStoreDown = { at: Date.now(), backAt: 0 }
-    note(DURABLE_KIND === 's3' ? 'object store down: the S3-compatible server stops answering' : 'durable store down: every replica loses its mount point of the shared durable volume')
+    note(faultText.durableDown)
     await driver.storeDown()
     await waitFor('a snapshot to fail with a typed code', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'snap-failed' && (entry.wall ?? 0) >= (markers.durableStoreDown?.at ?? 0)), 120_000)
@@ -333,7 +425,7 @@ async function main(): Promise<number> {
     await sleep(6_000)
     await driver.storeUp()
     ;(markers.durableStoreDown as { backAt: number }).backAt = Date.now()
-    note('object store down: the store answers again')
+    note(faultText.durableUp)
     await waitFor('publishing to resume', async () => drill.logs(),
       entries => entries.some(entry => entry.t === 'snap' && (entry.wall ?? 0) > (markers.durableStoreDown?.backAt ?? 0)), 120_000)
 
@@ -360,7 +452,7 @@ async function main(): Promise<number> {
     note(`the drill failed: ${failure}`)
   } finally {
     if (args.includes('--keep-on-failure') && !(ok && failure === null)) {
-      note('--keep-on-failure: the topology is left standing for inspection; `docker compose -p <runId> down -v` removes it')
+      note(faultText.leftStanding)
     } else {
       try {
         await driver.down()
@@ -379,18 +471,22 @@ async function main(): Promise<number> {
     tool: 'aaas-uat-drill',
     runId,
     ok: finalOk,
-    evidenceBoundary: AAAS_UAT_EVIDENCE_BOUNDARY,
-    storageFaultNote: storageFaultNote(DURABLE_KIND),
-    notEvidenceFor: 'ADR-27 §8.27 acceptance (multi-replica UAT on real nodes)',
-    topology: {
-      hostDriver: driver.kind,
-      nodes: NODES,
-      leaseStore: 'MySQL 8.4 in a container (application role; the schema is applied by the privileged role)',
-      durableStore: DURABLE_KIND === 's3'
-        ? { kind: 's3', binding: 'S3DurableStore', server: 'moto on this host', endpoint: containerEndpoint, bucket: S3_BUCKET, region: S3_REGION, addressing: S3_ADDRESSING, timeoutMs: S3_TIMEOUT_MS, fault: STORAGE_FAULT }
-        : { kind: 'dir', binding: 'DirDurableStore on a volume shared by the replicas' },
-      image: IMAGE,
-    },
+    evidenceBoundary: evidenceBoundary(DRIVER),
+    storageFaultNote: storageFaultNote(DURABLE_KIND, DRIVER),
+    notEvidenceFor: DRIVER === 'docker'
+      ? 'ADR-27 §8.27 acceptance (multi-replica UAT on real nodes)'
+      : 'ADR-27 §8.27 acceptance itself: facts F-3 (the deployment\'s object store) and the BFF assertion format are open, the network faults are forwarder cuts, and a node whose target is "local" is this host',
+    topology: DRIVER === 'docker'
+      ? {
+        hostDriver: driver.kind,
+        nodes: NODES,
+        leaseStore: 'MySQL 8.4 in a container (application role; the schema is applied by the privileged role)',
+        durableStore: DURABLE_KIND === 's3'
+          ? { kind: 's3', binding: 'S3DurableStore', server: 'moto on this host', endpoint: containerEndpoint, bucket: S3_BUCKET, region: S3_REGION, addressing: S3_ADDRESSING, timeoutMs: S3_TIMEOUT_MS, fault: STORAGE_FAULT }
+          : { kind: 'dir', binding: 'DirDurableStore on a volume shared by the replicas' },
+        image: IMAGE,
+      }
+      : driver.describe?.() ?? { hostDriver: driver.kind },
     phases: markers,
     verdict,
     failure,
