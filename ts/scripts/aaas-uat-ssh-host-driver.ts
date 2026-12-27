@@ -302,6 +302,9 @@ export class SshHostDriver implements HostDriver {
         }
         const removed = this.exec(ep, `rm -rf ${q(ep.dir)}`)
         if (removed.status !== 0) throw new Error(`removing ${ep.dir} failed: ${this.redact(removed.stderr.trim().slice(-300))}`)
+        // The run's directory itself, when this was the last endpoint on the host: `rmdir` only removes it if it is
+        // empty, so a host that still holds another endpoint's files keeps them.
+        this.exec(ep, `rmdir ${q(join(this.options.workDir, this.options.runId))} 2>/dev/null || true`)
       } catch (error) {
         failures.push(`${ep.id}: ${(error as Error).message}`)
       }
