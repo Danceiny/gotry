@@ -505,6 +505,8 @@ export class SshHostDriver implements HostDriver {
       const version = this.must(ep, `${q(ep.nodeBin)} -v`, `the node binary of ${ep.id} (set AAAS_UAT_SSH_NODE when a non-interactive ssh session has no node in its PATH)`).trim()
       const major = Number(/^v(\d+)\./.exec(version)?.[1] ?? 0)
       if (major < 20) throw new Error(`${ep.id} runs node ${version}; the drill needs node 20.6 or later`)
+      // A process is told apart from a recycled pid by its command line; a `ps` that cannot print one would make every stop a silent no-op.
+      this.must(ep, 'ps -o command= -p $$ | grep -q sh', `the process listing of ${ep.id} (a POSIX shell whose ps prints a command line)`)
       for (const entry of ['scripts/aaas-uat-replica.ts', 'scripts/aaas-uat-node-relay.ts', 'node_modules/tsx', 'node_modules/mysql2', 'node_modules/better-sqlite3']) {
         const path = join(ep.repo, 'ts', entry)
         if (this.exec(ep, `test -e ${q(path)}`).status !== 0) {
@@ -531,7 +533,10 @@ export class SshHostDriver implements HostDriver {
       `--lease ${q(`127.0.0.1:0=${upstream.lease.host}:${upstream.lease.port}`)}`,
       `--durable ${q(`127.0.0.1:0=${upstream.durable.host}:${upstream.durable.port}`)}`,
     ].join(' ')
-    this.must(ep, `umask 077 && mkdir -p ${q(ep.dir)}`, `creating ${ep.dir}`)
+    // A directory under a world-writable base is only this run's when this user owns every step of it and none is a
+    // link: otherwise someone else could have planted the path the replica's credentials are about to be written into.
+    const owned = (path: string): string => `{ [ -O ${q(path)} ] && [ ! -L ${q(path)} ] && chmod 700 ${q(path)}; } || { echo ${q(`${path} is not a directory this user owns`)} >&2; exit 1; }`
+    this.must(ep, `umask 077 && mkdir -p ${q(ep.dir)} && ${owned(this.options.workDir)} && ${owned(join(this.options.workDir, this.options.runId))} && ${owned(ep.dir)}`, `creating ${ep.dir}`)
     this.launch(ep, 'relay', `exec ${q(ep.nodeBin)} --import tsx scripts/aaas-uat-node-relay.ts ${args}`)
     const state = await this.waitFor(
       `the forwarder of ${ep.id} to listen`,
@@ -723,7 +728,9 @@ export class SshHostDriver implements HostDriver {
     }
     const probe = await this.helper(['probe'])
     if (probe.status !== 0) {
-      throw new Error(`the application role ${env.AAAS_UAT_MYSQL_USER} cannot read the lease table on ${this.selfLease.host}:${this.selfLease.port}/${env.AAAS_UAT_MYSQL_DATABASE}: ${probe.stderr.trim().slice(-400)} — fact F-4: a DBA or migration script owns the schema; in external mode this driver creates nothing`)
+      // The helper prints the error and its stack; the first line is the one that says what is wrong.
+      const reason = probe.stderr.trim().split('\n')[0] ?? ''
+      throw new Error(`the application role ${env.AAAS_UAT_MYSQL_USER} cannot read the lease table on ${this.selfLease.host}:${this.selfLease.port}/${env.AAAS_UAT_MYSQL_DATABASE}: ${reason} — fact F-4: a DBA or migration script owns the schema; in external mode this driver creates nothing`)
     }
     const leases = (JSON.parse(lastLine(probe.stdout)) as { leases: Record<string, { owner: string; epoch: number; leaseUntilMs: number } | null> }).leases
     for (const [label, lease] of Object.entries(leases)) {
