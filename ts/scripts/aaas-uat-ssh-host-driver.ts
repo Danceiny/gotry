@@ -736,8 +736,10 @@ export class SshHostDriver implements HostDriver {
     for (const [label, lease] of Object.entries(leases)) {
       if (!lease) continue
       const foreign = !lease.owner.startsWith(`${this.options.runId}-`)
-      if (foreign && lease.leaseUntilMs > Date.now() - 30_000) {
-        throw new Error(`tenant ${label} is held by ${lease.owner} (epoch ${lease.epoch}, lease until ${new Date(lease.leaseUntilMs).toISOString()}): a replica of another run is still alive against this database`)
+      // Only a lease that has not expired yet can belong to a live replica: a released or expired one is what the
+      // run before this one left behind, and the epochs simply continue. The two clocks are assumed to agree (NTP).
+      if (foreign && lease.leaseUntilMs > Date.now()) {
+        throw new Error(`tenant ${label} is held by ${lease.owner} (epoch ${lease.epoch}, lease until ${new Date(lease.leaseUntilMs).toISOString()}): that lease has not expired, so a replica of another run may still be alive against this database`)
       }
       this.note(`tenant ${label} continues at epoch ${lease.epoch} of a lease ${foreign ? `another run left behind (${lease.owner})` : 'this run wrote'}`)
     }

@@ -98,7 +98,7 @@ cd ts && npx tsx scripts/aaas-uat-drill.ts
 
 **编排器所在宿主。** 它经 ssh 触达每个节点，并直接触达租约存储与对象存储：助手（`aaas-uat-verifier.ts`）跑在这里，经它自己的转发器访问两者，于是租约存储被切断期间探针也会失败——与 MySQL 真的停掉时一样。`AAAS_UAT_SSH_OPTIONS` 携带额外的 `ssh` 参数。节点用别的地址访问这两项服务时，用 `AAAS_UAT_SSH_LEASE_UPSTREAM`（`host:port`）与 `AAAS_UAT_SSH_DURABLE_UPSTREAM`（`http://host:port`）写明。
 
-**共享服务。** `AAAS_UAT_SERVICES=external`（这里的默认值）从环境变量取端点、库名与凭据——`AAAS_UAT_MYSQL_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_DATABASE`，`AAAS_UAT_DURABLE_ENDPOINT` / `_BUCKET` / `_REGION` / `_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY`——只连不建：不建角色、不建表、不建桶。在任何副本启动之前，它检查桶存在且为空（副本会恢复它在那里找到的谱系，所以一次运行要有一个自己的桶）、应用角色能读到租约表（事实 F-4：schema 归 DBA）、以及没有别的运行的副本正持有演练的两个租户之一。库里留着此前某次运行的租约没关系：epoch 接着往下走——前提是那些行是存储自己写的；`lease_log` 是判定读取的审计轨迹，手工改过的租约行会让这一场失败。`AAAS_UAT_SERVICES=local` 则在编排器所在宿主上起一个 `mysql:8.4` 容器与 moto 供彩排，节点用哪个地址访问它由 `AAAS_UAT_LOCAL_SERVICES_ADDRESS` 指定。
+**共享服务。** `AAAS_UAT_SERVICES=external`（这里的默认值）从环境变量取端点、库名与凭据——`AAAS_UAT_MYSQL_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_DATABASE`，`AAAS_UAT_DURABLE_ENDPOINT` / `_BUCKET` / `_REGION` / `_ACCESS_KEY_ID` / `_SECRET_ACCESS_KEY`——只连不建：不建角色、不建表、不建桶。在任何副本启动之前，它检查桶存在且为空（副本会恢复它在那里找到的谱系，所以一次运行要有一个自己的桶）、应用角色能读到租约表（事实 F-4：schema 归 DBA）、以及演练的两个租户上没有被别的运行留下、尚未到期的租约。库里留着此前某次运行的租约没关系：epoch 接着往下走——前提是那些行是存储自己写的；`lease_log` 是判定读取的审计轨迹，手工改过的租约行会让这一场失败。`AAAS_UAT_SERVICES=local` 则在编排器所在宿主上起一个 `mysql:8.4` 容器与 moto 供彩排，节点用哪个地址访问它由 `AAAS_UAT_LOCAL_SERVICES_ADDRESS` 指定。
 
 **凭据。** 只来自环境变量，别处不来。副本的环境经 ssh 通道的 stdin 写进 `replica.env`（权限 0600，所在目录权限 0700），进程 source 这个文件，因此没有任何凭据是命令行的参数，`ps` 里读不到；这些文件随运行一起删除。同一用户仍能读到的是进程自己的环境（`ps -E`、`/proc/<pid>/environ`）——任何把凭据放在环境里的进程都有这层暴露。驱动知道自己持有的每一个值，都会从它记的日志、打印和抛出的信息里抹掉。
 
