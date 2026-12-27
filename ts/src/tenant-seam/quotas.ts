@@ -98,7 +98,7 @@ export const DEFAULT_QUOTA_POLICY: QuotaPolicy = Object.freeze({
   tenant: {
     concurrentTurns: 2,
     turns: { limit: 30, windowMs: 60_000 },
-    llm: { tokens: 400_000, costUsd: 2, windowMs: 3_600_000 },
+    llm: { tokens: 4_000_000, costUsd: 2, windowMs: 3_600_000 }, // 4,000,000 an hour: 287 turns at the measured 13,952-token prompt (docs/ops/aaas-capacity-baseline.md §2.8); the $2 cost cap binds after it and stays the backstop.
     bridgeJobs: { limit: 12, windowMs: 60_000 },
     ledgerBytes: 64 * 1024 * 1024,
   },
