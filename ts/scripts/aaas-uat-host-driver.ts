@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { resolveS3Target, signS3Request, type S3Addressing } from '../src/tenant-state/s3-durable-store.ts'
-import { redactSecrets, secretValuesOf } from './aaas-uat-redaction.ts'
+import { redactJsonLines, redactSecrets, secretValuesOf } from './aaas-uat-redaction.ts'
 
 export interface HostDriver {
   readonly kind: string
@@ -53,7 +53,11 @@ export interface HostDriver {
   /** Takes the durable store away from every node and gives it back: the object store stops answering, or every node's mount point is pointed away. */
   storeDown(): Promise<void>
   storeUp(): Promise<void>
-  /** The structured log this node wrote into the shared log volume. */
+  /**
+   * The structured log this node wrote into the shared log volume. What comes back carries no credential: only the
+   * string literals of a line are rewritten, so a log without one is returned byte for byte and every line stays
+   * parseable (aaas-uat-redaction.ts).
+   */
   readLog(node: string): Promise<string>
   isRunning(node: string): Promise<boolean>
   /** The node that runs the replica the lease record names as `owner`. */
@@ -250,7 +254,9 @@ export class DockerHostDriver implements HostDriver {
     try {
       // `docker cp` reads a running and a stopped container alike, which a replica that was killed or stopped needs.
       const copied = this.tryDocker(['cp', `${container}:/srv/logs/${container}.jsonl`, file])
-      return copied.status === 0 ? readFileSync(file, 'utf8') : ''
+      // The orchestrator parses this line by line and drops a line it cannot parse, so the log is redacted as JSON
+      // lines: a value that ends a string must not take the closing quote with it.
+      return copied.status === 0 ? redactJsonLines(readFileSync(file, 'utf8'), this.secrets) : ''
     } finally {
       rmSync(scratch, { recursive: true, force: true })
     }

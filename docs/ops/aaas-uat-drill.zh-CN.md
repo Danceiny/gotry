@@ -13,7 +13,7 @@
 
 - `cd ts && npx tsx scripts/aaas-uat-drill.ts` 会拉起一个 MySQL、一台 S3 兼容服务器和三个副本容器，注入五类故障（杀 owner、把一个副本从网络断开、停掉租约存储、停掉对象存储、重启全部副本），再由一个全新的副本把每个租户与副本自己的日志、与持久谱系对账，随后拆掉拓扑并打印一行 JSON 裁决。退出码就是裁决。
 - 工具的每一次输出都带着上面那句边界声明，副本自己的日志文件与裁决里都有。
-- 演练工具失败时说出的任何一句话都不带凭据：宿主驱动拼出的每一条消息都先脱敏——名字里含 `PASSWORD`、`SECRET`、`TOKEN`、`KEY` 或 `CREDENTIAL` 的变量（不分大小写）一律打印成 `NAME=<redacted>`，驱动自己持有的密钥值无论出现在哪里（命令、子进程输出、异常）也一律替换；命令的其余部分保持可读。驱动解析而不报告的答案（探针的 `true`、`healthy`、`linux/arm64`）按原样读取，所以恰好等于这几个词的凭据改变不了它的判定。`cd ts && npx tsx scripts/aaas-uat-credential-redaction-tests.ts` 在没有 Docker、没有 MySQL 的机器上检查这一切。
+- 演练工具失败时说出的任何一句话都不带凭据：宿主驱动拼出的每一条消息都先脱敏——名字里含 `PASSWORD`、`SECRET`、`TOKEN`、`KEY` 或 `CREDENTIAL` 的变量（不分大小写）一律打印成 `NAME=<redacted>`，驱动自己持有的密钥值无论出现在哪里（命令、子进程输出、异常）也一律替换；命令的其余部分保持可读。驱动解析而不报告的答案（探针的 `true`、`healthy`、`linux/arm64`）按原样读取，所以恰好等于这几个词的凭据改变不了它的判定。副本日志也一样：只改写 JSON 行的字符串字面量，所以不带凭据的日志逐字节原样返回、每一行仍可解析，而恰好等于某个数字或某段结构的凭据按日志所写保留（改写其中任何一处都会让该行无法解析，而编排器会丢弃解析不了的行）。`cd ts && npx tsx scripts/aaas-uat-credential-redaction-tests.ts` 在没有 Docker、没有 MySQL 的机器上检查这一切。
 - 判定与 run-all §92 是同一套：`ts/scripts/tenant-drill-verdicts.ts` 持有 I1–I6，§92 改为调用它，所以「epoch 连续」「每 epoch 至多一个写者」「下一次授予之后没有确认」「谱系就是持久副本所描述的」「优雅交接一条不丢、崩溃只丢尾部」「两个租户互不可见」在两处是同一件事。
 - 「对象存储宕机」就是对象存储停掉：编排器在本机起 moto，容器经 `host.docker.internal:<port>` 通过 `S3DurableStore` 访问它，这一类故障让这台服务器停止应答一段时间再恢复。moto 的对象只在内存里，所以杀掉再重启会毁掉租户的持久副本——那是另一类故障，演练会把它如实报成数据丢失（`AAAS_UAT_STORAGE_FAULT=restart`）。
 - moto 不验签，所以本机这一场不是绑定签名正确的证据；签名的证据在 §108 套件（`ts/scripts/s3-durable-store-tests.ts`）。
@@ -133,7 +133,7 @@ cd ts && npx tsx scripts/aaas-uat-drill.ts
 - `ts/scripts/aaas-uat-node-relay.ts` —— 节点在副本旁跑的那个转发器。
 - `ts/scripts/aaas-uat-durable-store.ts` —— `makeDurableStore()`；`s3` 返回产品自己的 `S3DurableStore`（`ts/src/tenant-state/s3-durable-store.ts`），`dir` 返回参考实现。
 - `ts/scripts/aaas-uat-boundary.ts` —— 每次输出都带的那句证据边界。
-- `ts/scripts/aaas-uat-redaction.ts` —— 失败信息可以说成什么样：每个宿主驱动拼输出时都走的那个脱敏函数。
+- `ts/scripts/aaas-uat-redaction.ts` —— 失败信息与副本日志可以说成什么样：每个宿主驱动拼输出时都走的那个脱敏函数。
 - `ts/scripts/aaas-uat-credential-redaction-tests.ts` —— 失败信息不带凭据的离线检查（既不需要 Docker 也不需要 MySQL）。
 - `ts/scripts/tenant-drill-verdicts.ts` —— I1–I6，与 §92 共用。
 - `ops/aaas-uat/docker-compose.yml`、`ops/aaas-uat/Dockerfile`、`ops/aaas-uat/replica-deps/` —— 拓扑。

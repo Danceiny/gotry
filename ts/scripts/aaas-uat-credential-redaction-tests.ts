@@ -11,6 +11,9 @@
  * - an exception message, a precheck failure and a log line carry no secret either;
  * - what the driver parses instead of reporting (a probe's `true`, `healthy`, `linux/arm64`) is read as docker printed
  *   it, so a credential that happens to be one of those words cannot change what the driver decides;
+ * - a replica log that carries a credential comes back from `readLog` redacted with every line still the JSON it
+ *   was, and a log without one comes back byte for byte — the orchestrator drops a line it cannot parse, so only
+ *   the string literals of a line may be rewritten;
  * - the ssh driver of PR #736 is not weakened by sharing the implementation: everything its own value rule removed
  *   is still removed, and the name rule removes what that rule could not. While that driver is not on this branch,
  *   the assertions run against the shared function with the ssh driver's own secret list, and the file is checked
@@ -47,6 +50,15 @@ const EVERY_SECRET = [APP_PASSWORD, ROOT_PASSWORD, S3_SECRET, SESSION_TOKEN, ACC
 
 /** The stand-in for `docker`. It talks to no daemon; `FAKE_DOCKER_MODE` says which failure it answers with. */
 const FAKE_DOCKER = `#!/bin/sh
+if [ "$1" = "cp" ]; then
+  if [ "$FAKE_DOCKER_MODE" = "log" ]; then
+    for last; do :; done
+    printf '%s' "$FAKE_DOCKER_LOG" > "$last"
+    exit 0
+  fi
+  echo "Error: No such container" >&2
+  exit 1
+fi
 if [ "$FAKE_DOCKER_MODE" = "probe" ]; then
   case "$1" in
     inspect)
@@ -266,6 +278,89 @@ const checks: Array<{ name: string; run: () => void | Promise<void> }> = [
     },
   },
   {
+    name: 'readLog: a replica log without a credential comes back byte for byte, and a copy that fails still gives nothing',
+    run: async () => {
+      // Escapes, a space after a colon, number shapes JSON.parse would normalize, an integer-like key, non-ASCII, a
+      // CRLF and a torn last line: none of it is a credential, so none of it may move.
+      const log = [
+        '{"t":"start","pid":4242,"durableStore":"dir","boundary":"Single-host container topology: this run is NOT the acceptance evidence","replica":"redaction-check-r1","wall":1735300000000}',
+        '{"t":"open","tenant":"a","epoch":1,"from":"fresh","replica":"redaction-check-r1","wall":1735300000100}',
+        '{"t":"open-failed","tenant":"b","code":"quote \\" slash \\\\ newline \\n tab \\t u \\u00e9","replica":"redaction-check-r1","wall":1735300000200}',
+        '{"t": "ack", "tenant": "a", "epoch": 1, "n": 2, "at": 1.0, "wall": 1e3, "big": 12345678901234567890, "replica": "redaction-check-r1"}',
+        '{"0":"an integer-like key","t":"ack","note":"中文 · naïve","replica":"redaction-check-r1","wall":1735300000300}',
+        '{"t":"refused","tenant":"b","epoch":2,"n":5,"code":"GOTRY_TENANT_FENCED","replica":"redaction-check-r1","wall":1735300000400}\r',
+        '{"t":"snap-failed","tenant":"a","epoch":1,"code":"GOTRY_TENANT_DURABLE_STORE_UNAVAILABLE","replica":"redaction-check-r1","wall":1735300000500}',
+        '{"t":"closed","failed":false,"replica":"redaction-check-r1","wall":1735300000600}',
+        '{"t":"ack","tenant":"a","epoch":1,"n":9,"at":1735300000',
+      ].join('\n')
+      process.env.FAKE_DOCKER_MODE = 'log'
+      process.env.FAKE_DOCKER_LOG = log
+      const returned = await withDockerOn(binDir, () => driver().readLog('r1'))
+      assert.equal(returned, log, 'the log is returned byte for byte')
+      assert.equal(Buffer.compare(Buffer.from(returned, 'utf8'), Buffer.from(log, 'utf8')), 0, 'the bytes are the bytes')
+      assert.equal(await withDockerOn(binDir, () => driver().readLog('mysql')), '', 'the lease store writes no log')
+      process.env.FAKE_DOCKER_MODE = 'fail'
+      assert.equal(await withDockerOn(binDir, () => driver().readLog('r1')), '', 'a copy that fails gives nothing, as before')
+    },
+  },
+  {
+    name: 'readLog: a log that carries a credential comes back redacted, every line is still the JSON it was, and the structure is never rewritten',
+    run: async () => {
+      const replica = `${RUN_ID}-r1`
+      const base = { tenant: 'b', epoch: 0, replica, wall: 1735300000100 }
+      const written = [
+        { ...base, t: 'open-failed', code: `Error: Access denied for user 'gotry_app' (using password: ${APP_PASSWORD})` },
+        { ...base, t: 'open-failed', code: 'AAAS_UAT_MYSQL_PASSWORD=hunter2-the-driver-was-never-told' },
+        { ...base, t: 'snap-failed', code: `GOTRY_TENANT_DURABLE_STORE_UNAVAILABLE: s3 said ${S3_SECRET}` },
+        { ...base, t: 'close-failed', code: `VENDOR_API_TOKEN=${VENDOR_TOKEN}` },
+        { ...base, t: 'open-failed', code: `session ${SESSION_TOKEN} expired` },
+        { ...base, t: 'open-failed', code: `key ${ACCESS_KEY_ID} refused` },
+      ]
+      const expected = [
+        { ...base, t: 'open-failed', code: `Error: Access denied for user 'gotry_app' (using password: ${REDACTED})` },
+        { ...base, t: 'open-failed', code: `AAAS_UAT_MYSQL_PASSWORD=${REDACTED}` },
+        { ...base, t: 'snap-failed', code: `GOTRY_TENANT_DURABLE_STORE_UNAVAILABLE: s3 said ${REDACTED}` },
+        { ...base, t: 'close-failed', code: `VENDOR_API_TOKEN=${REDACTED}` },
+        { ...base, t: 'open-failed', code: `session ${REDACTED} expired` },
+        { ...base, t: 'open-failed', code: `key ${REDACTED} refused` },
+      ]
+      const torn = `{"t":"open-failed","tenant":"b","epoch":0,"replica":"${replica}","code":"AAAS_UAT_MYSQL_PASSWORD=hunter2-torn`
+      const log = `${written.map(entry => JSON.stringify(entry)).join('\n')}\n${torn}`
+      process.env.FAKE_DOCKER_MODE = 'log'
+      process.env.FAKE_DOCKER_LOG = log
+      const returned = await withDockerOn(binDir, () => driver().readLog('r1'))
+      assertNoSecret(returned, 'the log readLog returned')
+      for (const unknown of ['hunter2-the-driver-was-never-told', 'hunter2-torn']) {
+        assert.ok(!returned.includes(unknown), `a value only the name rule knows is gone: ${unknown}`)
+      }
+      const lines = returned.split('\n')
+      assert.equal(lines.length, written.length + 1, 'no line was added or lost')
+      lines.slice(0, written.length).forEach((line, index) => {
+        assert.deepEqual(JSON.parse(line), expected[index], `line ${index} is the entry it was, with the credential redacted`)
+      })
+      // The torn last line was unparseable before and is unparseable still; it is redacted as text.
+      assert.equal(lines[written.length], `${torn.slice(0, torn.indexOf('hunter2-torn'))}${REDACTED}`)
+      assert.throws(() => JSON.parse(lines[written.length]), 'the torn line is still torn')
+
+      // A credential that a JSON string escapes (it holds a quote) is redacted by the same value rule, once decoded.
+      const quoted = 'fake-"quoted"-s3-secret'
+      const escapedLine = JSON.stringify({ ...base, t: 'open-failed', code: `s3 said ${quoted}` })
+      assert.ok(escapedLine.includes('fake-\\"quoted\\"-s3-secret'), 'the fixture holds the escaped form, not the value')
+      process.env.FAKE_DOCKER_LOG = escapedLine
+      const escapedBack = await withDockerOn(binDir, () => driver(undefined, RUN_ID, 'aaas-uat-replica:local', { s3: quoted }).readLog('r1'))
+      assert.ok(!escapedBack.includes(quoted) && !escapedBack.includes('fake-\\"quoted\\"-s3-secret'), `the escaped form is gone too: ${escapedBack}`)
+      assert.deepEqual(JSON.parse(escapedBack), { ...base, t: 'open-failed', code: `s3 said ${REDACTED}` })
+
+      // The boundary: a credential that coincides with a number or with the structure of a line is not replaced.
+      // Rewriting either would make the line unparseable, and the orchestrator drops a line it cannot parse.
+      const numbers = '{"t":"ack","tenant":"a","epoch":1,"n":1,"at":1735300000100,"replica":"redaction-check-r1","wall":1735300000101}'
+      process.env.FAKE_DOCKER_LOG = numbers
+      const untouched = await withDockerOn(binDir, () => driver(undefined, RUN_ID, 'aaas-uat-replica:local', { app: '1735', root: ',' }).readLog('r1'))
+      assert.equal(untouched, numbers, 'a credential that is a number or a structural token of a line is left as the log wrote it')
+      assert.deepEqual(JSON.parse(untouched).wall, 1735300000101, 'the line still parses to what it was')
+    },
+  },
+  {
     name: 'rules: names are matched whatever the case, values are matched wherever they are, and the rest is readable',
     run: async () => {
       for (const name of ['MYSQL_PASSWORD', 'db_secret', 'X_TOKEN', 'API_KEY', 'aws_credential', 'MyPassword']) {
@@ -376,6 +471,7 @@ try {
   delete process.env.FAKE_VENDOR_TOKEN
   delete process.env.FAKE_PER_CALL_KEY
   delete process.env.FAKE_DOCKER_ARGS_FILE
+  delete process.env.FAKE_DOCKER_LOG
   rmSync(scratch, { recursive: true, force: true })
 }
 console.log(failed === 0 ? `CREDENTIAL REDACTION: ${checks.length} checks green` : `CREDENTIAL REDACTION: ${failed} of ${checks.length} checks failed`)

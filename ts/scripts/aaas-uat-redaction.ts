@@ -20,6 +20,12 @@
  * its first whitespace. Every value a driver holds as a secret is removed whole by the value rule first, so such a
  * value cannot leave a tail behind when it is the driver's own; a value the driver was never told and that contains
  * whitespace would.
+ *
+ * `redactJsonLines` is the same two rules for a text whose lines are JSON objects — a replica's log, which the
+ * orchestrator parses line by line and drops a line it cannot parse. Rewriting such a line as text can make it
+ * unparseable (a value that ends a string takes the closing quote with it), so there only the string literals of a
+ * line are rewritten: a literal is decoded, redacted and encoded again, and everything outside a literal — the
+ * numbers, the structure — is not a byte of the credential's doing and stays as it was.
  */
 
 /** What a credential is printed as. */
@@ -32,6 +38,8 @@ const ASSIGNMENT = /(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)=/g
 const VALUE = /[ \t]*(?:"(?:[^"]*)"|'(?:[^']*)'|[^\s]+)/y
 /** Below this length a value is only redacted where it stands as a whole token. */
 const MIN_SUBSTRING_LENGTH = 4
+/** One string literal of a JSON line, escapes included. */
+const JSON_STRING = /"(?:[^"\\]|\\.)*"/g
 
 /** Whether an environment variable of this name carries a credential. */
 export function isSecretName(name: string): boolean {
@@ -54,32 +62,86 @@ function patternOf(value: string): string {
   return value.length >= MIN_SUBSTRING_LENGTH ? literal : `(?<![\\w])${literal}(?![\\w])`
 }
 
-/** The message a driver may print: no credential value it holds, and no value of a variable whose name says so. */
-export function redactSecrets(text: string, secrets: Iterable<string>): string {
+/** The two rules with their patterns compiled once, for a text that is redacted in many pieces. */
+export interface Redactor {
+  redact(text: string): string
+}
+
+export function createRedactor(secrets: Iterable<string>): Redactor {
   const values = [...new Set(secrets)].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-  if (values.length === 0) return redactNames(text)
+  if (values.length === 0) return { redact: redactNames }
   // One scan, longest value first: a shorter secret that is a prefix of a longer one cannot leave a tail behind, and
   // nothing this pass inserts is scanned again. A placeholder already in the text is matched first and kept.
   const byValue = new RegExp([escape(REDACTED), ...values.sort((a, b) => b.length - a.length).map(patternOf)].join('|'), 'g')
-  return redactNames(text.replace(byValue, match => (match === REDACTED ? match : REDACTED)))
+  return {
+    redact(text: string): string {
+      byValue.lastIndex = 0
+      return redactNames(text.replace(byValue, match => (match === REDACTED ? match : REDACTED)))
+    },
+  }
+}
+
+/** The message a driver may print: no credential value it holds, and no value of a variable whose name says so. */
+export function redactSecrets(text: string, secrets: Iterable<string>): string {
+  return createRedactor(secrets).redact(text)
+}
+
+/**
+ * The same two rules for a text whose lines are JSON objects. A line that holds no credential is returned as it is,
+ * byte for byte. In a line that does, every string literal is decoded, redacted and encoded again; the numbers and
+ * the structure of the line are never rewritten, so the line stays parseable. A line that is not JSON at all (the
+ * torn last line of a log nobody can parse) is redacted as text.
+ *
+ * What this does not do, by design: a credential that coincides with a number or with the structure of a line is
+ * not replaced. Rewriting either would make the line unparseable, and the orchestrator drops a line it cannot parse
+ * — which would change what the drill reconciles, not only what it prints.
+ */
+export function redactJsonLines(text: string, secrets: Iterable<string>): string {
+  const own = [...new Set(secrets)].filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+  // The forms a value takes in the raw text: as it is, and as a JSON string escapes it.
+  const inRawText = createRedactor([...own, ...own.map(value => JSON.stringify(value).slice(1, -1))])
+  const inLiteral = createRedactor(own)
+  return text.split('\n').map((line) => {
+    const asText = inRawText.redact(line)
+    if (asText === line) return line
+    if (!isJson(line)) return asText
+    return line.replace(JSON_STRING, (literal) => {
+      let content: string
+      try {
+        content = JSON.parse(literal) as string
+      } catch {
+        return literal
+      }
+      const redacted = inLiteral.redact(content)
+      return redacted === content ? literal : JSON.stringify(redacted)
+    })
+  }).join('\n')
+}
+
+function isJson(line: string): boolean {
+  try {
+    JSON.parse(line)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function redactNames(text: string): string {
-  const assignment = new RegExp(ASSIGNMENT.source, 'g')
-  const value = new RegExp(VALUE.source, 'y')
+  ASSIGNMENT.lastIndex = 0
   let clean = ''
   let cursor = 0
-  for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
+  for (let match = ASSIGNMENT.exec(text); match !== null; match = ASSIGNMENT.exec(text)) {
     const name = match[1]
     clean += text.slice(cursor, match.index)
-    cursor = assignment.lastIndex
+    cursor = ASSIGNMENT.lastIndex
     // An assignment whose name says nothing is only stepped over: its value is scanned from its first character.
-    value.lastIndex = cursor
-    const found = value.exec(text)
+    VALUE.lastIndex = cursor
+    const found = VALUE.exec(text)
     if (isSecretName(name) && found !== null) {
       clean += `${name}=${REDACTED}`
-      cursor = value.lastIndex
-      assignment.lastIndex = cursor
+      cursor = VALUE.lastIndex
+      ASSIGNMENT.lastIndex = cursor
     } else {
       clean += match[0]
     }
