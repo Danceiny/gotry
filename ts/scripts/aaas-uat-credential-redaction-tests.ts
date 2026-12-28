@@ -14,10 +14,12 @@
  * - a replica log that carries a credential comes back from `readLog` redacted with every line still the JSON it
  *   was, and a log without one comes back byte for byte — the orchestrator drops a line it cannot parse, so only
  *   the string literals of a line may be rewritten;
- * - the ssh driver of PR #736 is not weakened by sharing the implementation: everything its own value rule removed
- *   is still removed, and the name rule removes what that rule could not. While that driver is not on this branch,
- *   the assertions run against the shared function with the ssh driver's own secret list, and the file is checked
- *   for the shared import as soon as it is here.
+ * - the ssh driver, which is on this branch now, goes through the same implementation: the real file is checked for
+ *   the shared import and for the absence of a redaction of its own, and a stand-in for `ssh` on PATH stands in for a
+ *   node that fails, for one that answers and for one that holds a log — a failure message carries no credential, an
+ *   answer the driver parses is not redacted, and a log comes back redacted line by line;
+ * - the ssh driver's own value rule is not weakened by sharing the implementation: everything it removed is still
+ *   removed, and the name rule removes what that rule could not.
  *
  * Run: cd ts && npx tsx scripts/aaas-uat-credential-redaction-tests.ts
  *
@@ -33,6 +35,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { DockerHostDriver } from './aaas-uat-host-driver.ts'
+import { SshHostDriver } from './aaas-uat-ssh-host-driver.ts'
 import { REDACTED, isSecretName, redactSecrets, secretValuesOf } from './aaas-uat-redaction.ts'
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url))
@@ -97,10 +100,45 @@ esac
 exit 7
 `
 
+/** The stand-in for `ssh`: it stands in for a node that fails, for one that answers, and for one that holds a log. */
+const FAKE_SSH = `#!/bin/sh
+# The script to run on the node is the last argument.
+script=""
+for a in "$@"; do script="$a"; done
+case "$script" in
+  *relay.ctl*)
+    cat > "$FAKE_NODE_DIR/relay.ctl"
+    exit 0 ;;
+  *relay.state*)
+    lease=open
+    durable=open
+    if [ -f "$FAKE_NODE_DIR/relay.ctl" ]; then
+      while IFS='=' read -r key value; do
+        case "$key" in
+          lease) lease="$value" ;;
+          durable) durable="$value" ;;
+        esac
+      done < "$FAKE_NODE_DIR/relay.ctl"
+    fi
+    printf 'id=fake\nlease=%s\ndurable=%s\nready=1\nleasePort=1111\ndurablePort=2222\nleaseCuts=1\ndurableCuts=1\n' "$lease" "$durable"
+    exit 0 ;;
+  *logs/*)
+    printf '%s' "$FAKE_NODE_LOG"
+    exit 0 ;;
+  *)
+    echo "node: cannot start the replica (using password: $FAKE_APP_PASSWORD)" >&2
+    exit 7 ;;
+esac
+`
+
 const scratch = mkdtempSync(join(tmpdir(), 'aaas-uat-redaction-'))
 const binDir = join(scratch, 'bin')
 const emptyDir = join(scratch, 'empty')
 const buildArgsFile = join(scratch, 'build-args')
+const nodeWorkDir = join(scratch, 'nodes')
+const nodeDir = join(nodeWorkDir, RUN_ID, 'r1')
+const evidenceDir = join(scratch, 'evidence')
+const sshScratch: string[] = []
 const originalPath = process.env.PATH
 const originalMode = process.env.FAKE_DOCKER_MODE
 
@@ -133,9 +171,50 @@ function driver(log: (line: string) => void = () => {}, runId: string = RUN_ID, 
   })
 }
 
+/** The ssh driver under test: one node over ssh, the shared services taken from the environment. */
+function sshDriver(environment: Record<string, string> = {}): SshHostDriver {
+  const driver = new SshHostDriver({
+    runId: RUN_ID,
+    repoRoot: join(SCRIPTS_DIR, '..', '..'),
+    nodes: [{ id: 'r1', transport: 'ssh', target: 'user@host-a', repo: join(SCRIPTS_DIR, '..', '..') }],
+    workDir: nodeWorkDir,
+    sshOptions: [],
+    nodeBin: 'node',
+    services: 'external',
+    environment: {
+      AAAS_UAT_DURABLE_KIND: 's3',
+      AAAS_UAT_DURABLE_ADDRESSING: 'path',
+      AAAS_UAT_MYSQL_HOST: '127.0.0.1',
+      AAAS_UAT_MYSQL_PORT: '3306',
+      AAAS_UAT_MYSQL_USER: 'gotry_app',
+      AAAS_UAT_MYSQL_PASSWORD: APP_PASSWORD,
+      AAAS_UAT_MYSQL_DBA_PASSWORD: ROOT_PASSWORD,
+      AAAS_UAT_DURABLE_ENDPOINT: 'http://127.0.0.1:9000',
+      AAAS_UAT_DURABLE_BUCKET: RUN_ID,
+      AAAS_UAT_DURABLE_REGION: 'us-east-1',
+      AAAS_UAT_DURABLE_ACCESS_KEY_ID: ACCESS_KEY_ID,
+      AAAS_UAT_DURABLE_SECRET_ACCESS_KEY: S3_SECRET,
+      ...environment,
+    },
+    evidenceDir,
+  })
+  sshScratch.push((driver as unknown as { scratch: string }).scratch)
+  return driver
+}
+
 /** Runs with `docker` resolved through `path` only: the driver passes the environment of this process to its child. */
 async function withDockerOn<T>(path: string, run: () => T | Promise<T>): Promise<T> {
   process.env.PATH = path
+  try {
+    return await run()
+  } finally {
+    process.env.PATH = originalPath
+  }
+}
+
+/** Runs with the stand-in first on PATH: the rest of PATH is kept, so the stand-in may use the ordinary tools. */
+async function withFakeOn<T>(dir: string, run: () => T | Promise<T>): Promise<T> {
+  process.env.PATH = `${dir}:${originalPath}`
   try {
     return await run()
   } finally {
@@ -361,6 +440,57 @@ const checks: Array<{ name: string; run: () => void | Promise<void> }> = [
     },
   },
   {
+    name: 'ssh driver: a failure on a node carries no credential, and the rest of the message is still readable',
+    run: async () => {
+      const driver = sshDriver()
+      const error = await withFakeOn(binDir, () => thrownBy(() => driver.start('r1')))
+      assert.match(error.message, /writing replica\.env on r1 failed on r1 with exit 7/, 'this is the ssh failure path')
+      assertNoSecret(error.message, 'the ssh failure message')
+      assertNoSecret(error.stack ?? '', 'the ssh failure stack')
+      assert.ok(error.message.includes(`using password: ${REDACTED}`), `the password the node printed is redacted: ${error.message}`)
+    },
+  },
+  {
+    name: 'ssh driver: an answer the driver parses is not redacted, even when a credential is the very word it answers with',
+    run: async () => {
+      // The forwarder answers `lease=cut`; the credential here is the word `cut`. The driver has to read the answer as
+      // it was written, or the cut it just asked for would never be acknowledged.
+      const driver = sshDriver({ AAAS_UAT_MYSQL_PASSWORD: 'cut' })
+      await within(withFakeOn(binDir, () => driver.disconnect('r1')), 10_000, 'the driver has not accepted the answer the forwarder gave it')
+    },
+  },
+  {
+    name: 'ssh driver: a log that carries a credential comes back redacted with every line still parseable, and a log without one byte for byte',
+    run: async () => {
+      const driver = sshDriver()
+      const replica = `${RUN_ID}-r1`
+      const clean = `{"t":"start","pid":4242,"replica":"${replica}","wall":1735300000000}\n{"t":"ack","tenant":"a","epoch":1,"n":1,"replica":"${replica}","wall":1735300000100}\n`
+      process.env.FAKE_NODE_LOG = clean
+      const cleanBack = await withFakeOn(binDir, () => driver.readLog('r1'))
+      assert.equal(cleanBack, clean, 'a log without a credential comes back byte for byte')
+      assert.equal(Buffer.compare(Buffer.from(cleanBack, 'utf8'), Buffer.from(clean, 'utf8')), 0, 'the bytes are the bytes')
+      const carrying = `{"t":"open-failed","tenant":"b","epoch":0,"code":"Access denied for user 'gotry_app' (using password: ${APP_PASSWORD})","replica":"${replica}","wall":1735300000200}\n`
+      process.env.FAKE_NODE_LOG = carrying
+      const redactedBack = await withFakeOn(binDir, () => driver.readLog('r1'))
+      assertNoSecret(redactedBack, 'the log the ssh driver returned')
+      assert.ok(redactedBack.includes(`using password: ${REDACTED}`), `the password in the log is redacted: ${redactedBack}`)
+      assert.deepEqual(JSON.parse(redactedBack.trim()), { ...JSON.parse(carrying.trim()), code: `Access denied for user 'gotry_app' (using password: ${REDACTED})` }, 'the line is the entry it was')
+    },
+  },
+  {
+    name: 'ssh driver: the description of the run it puts into the verdict carries no credential',
+    run: async () => {
+      // The bucket of this run is named like the credential here: the verdict is text a person reads, so it says
+      // `<redacted>` where the two coincide.
+      const driver = sshDriver({ AAAS_UAT_DURABLE_BUCKET: APP_PASSWORD })
+      const described = await withFakeOn(binDir, async () => driver.describe())
+      const flat = JSON.stringify(described)
+      assertNoSecret(flat, 'the description of the run')
+      const durable = (described.durableStore as { bucket: string })
+      assert.equal(durable.bucket, REDACTED, 'the bucket of the run is redacted where it is the credential')
+    },
+  },
+  {
     name: 'rules: names are matched whatever the case, values are matched wherever they are, and the rest is readable',
     run: async () => {
       for (const name of ['MYSQL_PASSWORD', 'db_secret', 'X_TOKEN', 'API_KEY', 'aws_credential', 'MyPassword']) {
@@ -431,13 +561,15 @@ const checks: Array<{ name: string; run: () => void | Promise<void> }> = [
       for (const name of sshVariables) {
         assert.ok(isSecretName(name), `${name} is named by the shared rule`)
       }
-      // Once the ssh driver is on this branch, it has to go through the one implementation.
-      const sshDriver = join(SCRIPTS_DIR, 'aaas-uat-ssh-host-driver.ts')
-      if (existsSync(sshDriver)) {
-        assert.match(readFileSync(sshDriver, 'utf8'), /from '\.\/aaas-uat-redaction\.ts'/, 'the ssh driver redacts through the shared module')
-      } else {
-        console.log('     note: aaas-uat-ssh-host-driver.ts is not on this branch (PR #736); the assertions above ran against the shared function with its secret list')
-      }
+      // The ssh driver is on this branch: it has to go through the one implementation.
+      const sshDriverFile = join(SCRIPTS_DIR, 'aaas-uat-ssh-host-driver.ts')
+      assert.ok(existsSync(sshDriverFile), 'the ssh driver is on this branch')
+      const source = readFileSync(sshDriverFile, 'utf8')
+      assert.match(source, /from '\.\/aaas-uat-redaction\.ts'/, 'the ssh driver redacts through the shared module')
+      assert.ok(!source.includes('SECRET_VARIABLES'), 'the ssh driver keeps no credential list of its own')
+      assert.ok(!/join\('\*\*\*'\)/.test(source), 'the ssh driver has no redaction of its own')
+      assert.match(source, /async readLog\([\s\S]{0,400}?redactJsonLines\(/, 'the ssh driver reads its log through the JSON-line redaction')
+      assert.match(source, /stdout: this\.redact\(result\.stdout \?\? ''\)/, 'the ssh driver redacts what docker printed')
     },
   },
 ]
@@ -449,6 +581,11 @@ try {
   mkdirSync(emptyDir)
   writeFileSync(join(binDir, 'docker'), FAKE_DOCKER, { mode: 0o755 })
   chmodSync(join(binDir, 'docker'), 0o755)
+  writeFileSync(join(binDir, 'ssh'), FAKE_SSH, { mode: 0o755 })
+  chmodSync(join(binDir, 'ssh'), 0o755)
+  mkdirSync(nodeDir, { recursive: true })
+  mkdirSync(evidenceDir, { recursive: true })
+  process.env.FAKE_NODE_DIR = nodeDir
   process.env.FAKE_APP_PASSWORD = APP_PASSWORD
   process.env.FAKE_VENDOR_TOKEN = VENDOR_TOKEN
   process.env.FAKE_PER_CALL_KEY = PER_CALL_KEY
@@ -472,6 +609,9 @@ try {
   delete process.env.FAKE_PER_CALL_KEY
   delete process.env.FAKE_DOCKER_ARGS_FILE
   delete process.env.FAKE_DOCKER_LOG
+  delete process.env.FAKE_NODE_DIR
+  delete process.env.FAKE_NODE_LOG
+  for (const dir of sshScratch) rmSync(dir, { recursive: true, force: true })
   rmSync(scratch, { recursive: true, force: true })
 }
 console.log(failed === 0 ? `CREDENTIAL REDACTION: ${checks.length} checks green` : `CREDENTIAL REDACTION: ${failed} of ${checks.length} checks failed`)

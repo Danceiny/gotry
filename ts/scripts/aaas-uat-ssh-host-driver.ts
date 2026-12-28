@@ -10,7 +10,8 @@
  *     preflight checks the checkout, its dependencies and its commit.
  *   - A replica's environment travels over the ssh channel's stdin into a file of mode 0600 inside a directory of
  *     mode 0700, and the process sources that file. No credential is ever an argument of a command line, so none can
- *     be read from `ps`; nothing this driver logs, prints or throws contains one.
+ *     be read from `ps`; nothing this driver logs, prints or throws contains one — every message it formats goes
+ *     through `aaas-uat-redaction.ts`, the rules the container driver uses too.
  *   - Every connection to a shared service goes through a forwarder on the node that owns the connection (see
  *     `aaas-uat-node-relay.ts`): the replica is given `127.0.0.1:<port>`, and "cut this node off", "the lease store is
  *     down" and "the object store is down" are that forwarder dropping its connections and refusing new ones. No root,
@@ -48,6 +49,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { resolveS3Target, signS3Request, type S3Addressing } from '../src/tenant-state/s3-durable-store.ts'
 import type { HostDriver } from './aaas-uat-host-driver.ts'
+import { redactJsonLines, redactSecrets, secretValuesOf } from './aaas-uat-redaction.ts'
 
 export type NodeTransport = 'ssh' | 'local'
 type Link = 'open' | 'cut'
@@ -113,7 +115,6 @@ interface LocalServices {
 const DEFAULT_GRACE_MS = 30_000
 /** The S3-compatible server of a `local` rehearsal: the same pinned moto the container topology uses. */
 const MOTO = ['--from', 'moto[server]==5.2.7', '--with', 'botocore==1.45.6', 'moto_server']
-const SECRET_VARIABLES = ['AAAS_UAT_MYSQL_PASSWORD', 'AAAS_UAT_MYSQL_DBA_PASSWORD', 'AAAS_UAT_DURABLE_SECRET_ACCESS_KEY', 'AAAS_UAT_DURABLE_SESSION_TOKEN']
 
 /** One word of a POSIX shell, however the value is spelled. */
 function q(value: string): string {
@@ -209,7 +210,8 @@ export class SshHostDriver implements HostDriver {
   private readonly scratch: string
   private readonly logsDir: string
   private readonly nodeFilesDir: string
-  private readonly secrets: string[]
+  /** Every credential value this driver holds: nothing it prints may carry one (aaas-uat-redaction.ts). */
+  private readonly secrets: readonly string[]
   private local: LocalServices | null = null
   private objectStore: ChildProcess | null = null
   /** The services as the nodes reach them, and as this host reaches them. */
@@ -220,15 +222,16 @@ export class SshHostDriver implements HostDriver {
 
   constructor(options: SshHostDriverOptions) {
     this.options = options
-    if (options.nodes.length === 0) throw new Error('the ssh driver needs at least one node')
+    this.secrets = secretValuesOf(options.environment)
+    if (options.nodes.length === 0) throw this.fail('the ssh driver needs at least one node')
     if (options.environment.AAAS_UAT_DURABLE_KIND !== 's3') {
-      throw new Error('the ssh driver runs against an object store (AAAS_UAT_DURABLE_KIND=s3): a shared directory across real hosts is not a fault this driver injects')
+      throw this.fail('the ssh driver runs against an object store (AAAS_UAT_DURABLE_KIND=s3): a shared directory across real hosts is not a fault this driver injects')
     }
     const addressing = options.environment.AAAS_UAT_DURABLE_ADDRESSING ?? 'path'
-    if (addressing !== 'path') throw new Error('the ssh driver needs AAAS_UAT_DURABLE_ADDRESSING=path: a replica reaches the store at 127.0.0.1, which is no DNS name for a virtual host')
+    if (addressing !== 'path') throw this.fail('the ssh driver needs AAAS_UAT_DURABLE_ADDRESSING=path: a replica reaches the store at 127.0.0.1, which is no DNS name for a virtual host')
     if (options.services === 'external') {
       const host = options.environment.AAAS_UAT_MYSQL_HOST
-      if (!host) throw new Error('AAAS_UAT_MYSQL_HOST is required with external services')
+      if (!host) throw this.fail('AAAS_UAT_MYSQL_HOST is required with external services')
       this.selfLease = { host, port: Number(options.environment.AAAS_UAT_MYSQL_PORT ?? '3306') }
       this.selfDurable = plainHttpEndpoint(options.environment.AAAS_UAT_DURABLE_ENDPOINT ?? '', 'AAAS_UAT_DURABLE_ENDPOINT')
       this.lease = options.nodeLeaseUpstream ?? this.selfLease
@@ -260,7 +263,6 @@ export class SshHostDriver implements HostDriver {
     this.scratch = mkdtempSync(join(tmpdir(), 'aaas-uat-ssh-'))
     this.logsDir = join(options.evidenceDir, 'logs')
     this.nodeFilesDir = join(options.evidenceDir, 'nodes')
-    this.secrets = [...new Set(SECRET_VARIABLES.map(name => options.environment[name]).filter((value): value is string => typeof value === 'string' && value.length >= 4))]
   }
 
   // ---- HostDriver --------------------------------------------------------------------------------
@@ -298,10 +300,10 @@ export class SshHostDriver implements HostDriver {
         await this.stopProcess(ep, 'relay', 10_000, 'teardown')
         this.readRelayState(ep)
         if (await this.alive(ep, 'relay') || (ep.isReplica && await this.alive(ep, 'replica'))) {
-          throw new Error(`a process of the run is still alive on ${ep.id}`)
+          throw this.fail(`a process of the run is still alive on ${ep.id}`)
         }
         const removed = this.exec(ep, `rm -rf ${q(ep.dir)}`)
-        if (removed.status !== 0) throw new Error(`removing ${ep.dir} failed: ${this.redact(removed.stderr.trim().slice(-300))}`)
+        if (removed.status !== 0) throw this.fail(`removing ${ep.dir} failed: ${removed.stderr.trim().slice(-300)}`)
         // The run's directory itself, when this was the last endpoint on the host: `rmdir` only removes it if it is
         // empty, so a host that still holds another endpoint's files keeps them.
         this.exec(ep, `rmdir ${q(join(this.options.workDir, this.options.runId))} 2>/dev/null || true`)
@@ -315,7 +317,7 @@ export class SshHostDriver implements HostDriver {
       failures.push((error as Error).message)
     }
     rmSync(this.scratch, { recursive: true, force: true })
-    if (failures.length > 0) throw new Error(failures.join('; '))
+    if (failures.length > 0) throw this.fail(failures.join('; '))
   }
 
   async nodes(): Promise<string[]> {
@@ -336,7 +338,7 @@ export class SshHostDriver implements HostDriver {
   async kill(node: string): Promise<void> {
     const ep = this.replica(node)
     await this.signal(ep, 'replica', 'KILL')
-    if (!(await this.waitGone(ep, 'replica', 30_000))) throw new Error(`the replica of ${node} is still running after SIGKILL`)
+    if (!(await this.waitGone(ep, 'replica', 30_000))) throw this.fail(`the replica of ${node} is still running after SIGKILL`)
   }
 
   async restart(node: string, graceMs = DEFAULT_GRACE_MS): Promise<void> {
@@ -373,7 +375,9 @@ export class SshHostDriver implements HostDriver {
   async readLog(node: string): Promise<string> {
     const ep = this.replicas.find(entry => entry.id === node)
     if (!ep) return ''
-    return this.exec(ep, `cat ${q(join(ep.dir, 'logs', `${ep.replicaId}.jsonl`))} 2>/dev/null || true`, { timeoutMs: 60_000 }).stdout
+    // The orchestrator parses this line by line and drops a line it cannot parse, so the log is redacted as JSON
+    // lines: a value that ends a string must not take the closing quote with it.
+    return redactJsonLines(this.exec(ep, `cat ${q(join(ep.dir, 'logs', `${ep.replicaId}.jsonl`))} 2>/dev/null || true`, { timeoutMs: 60_000 }).stdout, this.secrets)
   }
 
   async isRunning(node: string): Promise<boolean> {
@@ -408,8 +412,10 @@ export class SshHostDriver implements HostDriver {
       timeout: 300_000,
       maxBuffer: 64 * 1024 * 1024,
     })
-    if (result.error) throw new Error(`the helper could not run: ${result.error.message}`)
-    return { status: result.status ?? 1, stdout: this.redact(result.stdout ?? ''), stderr: this.redact(result.stderr ?? '') }
+    if (result.error) throw this.fail(`the helper could not run: ${result.error.message}`)
+    // The values this call was given are the caller's own: they are redacted too.
+    const secrets = [...this.secrets, ...secretValuesOf(env)]
+    return { status: result.status ?? 1, stdout: redactSecrets(result.stdout ?? '', secrets), stderr: redactSecrets(result.stderr ?? '', secrets) }
   }
 
   async leftovers(): Promise<{ containers: string[]; volumes: string[]; processes: string[] }> {
@@ -442,7 +448,7 @@ export class SshHostDriver implements HostDriver {
         return []
       }
     }
-    return {
+    return this.redactValue({
       hostDriver: this.kind,
       nodes: this.replicas.map(ep => ({ id: ep.id, replica: ep.replicaId, transport: ep.transport, target: ep.target })),
       nodeFiles: `${this.options.workDir}/<runId>/<node> on every node: mode 0700; the replica's env file is 0600 and holds the credentials; both go with the run`,
@@ -480,7 +486,7 @@ export class SshHostDriver implements HostDriver {
         durable: { state: ep.durable, port: ep.durablePort, cuts: Number(ep.state?.durableCuts ?? 0) },
       })),
       evidence: { dir: this.options.evidenceDir, logs: files(this.logsDir), nodes: files(this.nodeFilesDir) },
-    }
+    }) as Record<string, unknown>
   }
 
   // ---- the lease store of a topology-level fault ---------------------------------------------------
@@ -498,7 +504,7 @@ export class SshHostDriver implements HostDriver {
 
   private replica(node: string): Endpoint {
     const ep = this.replicas.find(entry => entry.id === node)
-    if (!ep) throw new Error(`there is no node ${JSON.stringify(node)} in this run (${this.replicas.map(entry => entry.id).join(', ')})`)
+    if (!ep) throw this.fail(`there is no node ${JSON.stringify(node)} in this run (${this.replicas.map(entry => entry.id).join(', ')})`)
     return ep
   }
 
@@ -507,20 +513,20 @@ export class SshHostDriver implements HostDriver {
     for (const ep of [this.helperHost, ...this.replicas]) {
       const version = this.must(ep, `${q(ep.nodeBin)} -v`, `the node binary of ${ep.id} (set AAAS_UAT_SSH_NODE when a non-interactive ssh session has no node in its PATH)`).trim()
       const major = Number(/^v(\d+)\./.exec(version)?.[1] ?? 0)
-      if (major < 20) throw new Error(`${ep.id} runs node ${version}; the drill needs node 20.6 or later`)
+      if (major < 20) throw this.fail(`${ep.id} runs node ${version}; the drill needs node 20.6 or later`)
       // A process is told apart from a recycled pid by its command line; a `ps` that cannot print one would make every stop a silent no-op.
       this.must(ep, 'ps -o command= -p $$ | grep -q sh', `the process listing of ${ep.id} (a POSIX shell whose ps prints a command line)`)
       for (const entry of ['scripts/aaas-uat-replica.ts', 'scripts/aaas-uat-node-relay.ts', 'node_modules/tsx', 'node_modules/mysql2', 'node_modules/better-sqlite3']) {
         const path = join(ep.repo, 'ts', entry)
         if (this.exec(ep, `test -e ${q(path)}`).status !== 0) {
-          throw new Error(`${ep.id} has no ${path}: a node runs the gotry checkout of this commit with its dependencies installed; this driver uploads nothing`)
+          throw this.fail(`${ep.id} has no ${path}: a node runs the gotry checkout of this commit with its dependencies installed; this driver uploads nothing`)
         }
       }
       let commit = ''
       if (ep.isReplica && head) {
         commit = this.exec(ep, `git -C ${q(ep.repo)} rev-parse HEAD 2>/dev/null`).stdout.trim()
         if (commit !== head && !this.options.allowOtherCommit) {
-          throw new Error(`${ep.id} has ${commit || 'no commit'} checked out at ${ep.repo}, this orchestrator runs ${head}; a node has to run the same commit (AAAS_UAT_SSH_ALLOW_OTHER_COMMIT=1 overrides)`)
+          throw this.fail(`${ep.id} has ${commit || 'no commit'} checked out at ${ep.repo}, this orchestrator runs ${head}; a node has to run the same commit (AAAS_UAT_SSH_ALLOW_OTHER_COMMIT=1 overrides)`)
         }
       }
       this.note(`${ep.id}: ${ep.transport === 'ssh' ? `ssh ${ep.target}` : 'a process of this host'}, node ${version}${commit === '' ? '' : `, ${ep.repo} at ${commit.slice(0, 12)}`}`)
@@ -580,6 +586,7 @@ export class SshHostDriver implements HostDriver {
     this.must(ep, `cd ${q(join(ep.repo, 'ts'))} && { ( ${script} ) >> ${out} 2>&1 < /dev/null & echo $! > ${pid}; }`, `starting the ${name} of ${ep.id}`)
   }
 
+  /** The credential store of a replica, written to a file of mode 0600 on the node: it is the one place a credential belongs. */
   private envFile(values: Record<string, string>): string {
     return `${Object.entries(values).map(([name, value]) => {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`${name} is not the name of an environment variable`)
@@ -604,7 +611,7 @@ export class SshHostDriver implements HostDriver {
     const script = `pid=$(cat ${pid} 2>/dev/null) && [ -n "$pid" ] && ps -o command= -p "$pid" 2>/dev/null | grep -q ${q(this.processPattern(name))} && kill -${signal} "$pid"`
     const result = this.exec(ep, script, { timeoutMs: 30_000 })
     if (result.status !== 0 && await this.alive(ep, name)) {
-      throw new Error(`sending SIG${signal} to the ${name} of ${ep.id} failed with exit ${result.status}: ${this.redact(result.stderr.trim().slice(-300))}`)
+      throw this.fail(`sending SIG${signal} to the ${name} of ${ep.id} failed with exit ${result.status}: ${result.stderr.trim().slice(-300)}`)
     }
   }
 
@@ -627,7 +634,7 @@ export class SshHostDriver implements HostDriver {
     if (await this.waitGone(ep, name, graceMs)) return
     this.note(`${what}: the ${name} of ${ep.id} did not end within ${graceMs} ms, sending SIGKILL`)
     await this.signal(ep, name, 'KILL')
-    if (!(await this.waitGone(ep, name, 30_000))) throw new Error(`${what}: the ${name} of ${ep.id} is still running after SIGKILL`)
+    if (!(await this.waitGone(ep, name, 30_000))) throw this.fail(`${what}: the ${name} of ${ep.id} is still running after SIGKILL`)
   }
 
   private readRelayState(ep: Endpoint): Record<string, string> | null {
@@ -666,7 +673,7 @@ export class SshHostDriver implements HostDriver {
         writeFileSync(join(this.nodeFilesDir, `${ep.id}.${name}.out`), this.redact(out))
       }
       this.readRelayState(ep)
-      if (ep.state) writeFileSync(join(this.nodeFilesDir, `${ep.id}.relay.state`), `${Object.entries(ep.state).map(([key, value]) => `${key}=${value}`).join('\n')}\n`)
+      if (ep.state) writeFileSync(join(this.nodeFilesDir, `${ep.id}.relay.state`), this.redact(`${Object.entries(ep.state).map(([key, value]) => `${key}=${value}`).join('\n')}\n`))
     }
   }
 
@@ -690,7 +697,7 @@ export class SshHostDriver implements HostDriver {
     const target = resolveS3Target(config)
     const signed = signS3Request(target, { method: 'PUT', date: new Date() })
     const response = await fetch(signed.url, { method: 'PUT', headers: signed.headers, signal: AbortSignal.timeout(config.timeoutMs) })
-    if (![200, 201, 204, 409].includes(response.status)) throw new Error(`creating the bucket ${target.bucket} answered ${response.status}`)
+    if (![200, 201, 204, 409].includes(response.status)) throw this.fail(`creating the bucket ${target.bucket} answered ${response.status}`)
   }
 
   /** `local` only: the privileged role creates the application role, the tables and the triggers (fact F-4). */
@@ -704,7 +711,7 @@ export class SshHostDriver implements HostDriver {
       if (Date.now() > deadline) break
       await sleep(1_000)
     }
-    throw new Error(`applying the lease schema failed: ${last}`)
+    throw this.fail(`applying the lease schema failed: ${last}`)
   }
 
   /**
@@ -720,20 +727,20 @@ export class SshHostDriver implements HostDriver {
     const response = await fetch(signed.url, { method: 'GET', headers: signed.headers, signal: AbortSignal.timeout(config.timeoutMs), redirect: 'error' })
     const body = await response.text()
     if (response.status === 404) {
-      throw new Error(`the bucket ${target.bucket} does not exist on ${target.origin}; create it before the drill — in external mode this driver creates nothing`)
+      throw this.fail(`the bucket ${target.bucket} does not exist on ${target.origin}; create it before the drill — in external mode this driver creates nothing`)
     }
     if (response.status === 403) {
       this.note(`the credentials of the object store may not list the bucket ${target.bucket}; whether it is empty was not checked`)
     } else if (response.status !== 200) {
-      throw new Error(`listing the bucket ${target.bucket} on ${target.origin} answered ${response.status}`)
+      throw this.fail(`listing the bucket ${target.bucket} on ${target.origin} answered ${response.status}`)
     } else if (body.includes('<Contents>')) {
-      throw new Error(`the bucket ${target.bucket} on ${target.origin} is not empty; a run needs a bucket of its own, because a replica restores whatever lineage it finds there`)
+      throw this.fail(`the bucket ${target.bucket} on ${target.origin} is not empty; a run needs a bucket of its own, because a replica restores whatever lineage it finds there`)
     }
     const probe = await this.helper(['probe'])
     if (probe.status !== 0) {
       // The helper prints the error and its stack; the first line is the one that says what is wrong.
       const reason = probe.stderr.trim().split('\n')[0] ?? ''
-      throw new Error(`the application role ${env.AAAS_UAT_MYSQL_USER} cannot read the lease table on ${this.selfLease.host}:${this.selfLease.port}/${env.AAAS_UAT_MYSQL_DATABASE}: ${reason} — fact F-4: a DBA or migration script owns the schema; in external mode this driver creates nothing`)
+      throw this.fail(`the application role ${env.AAAS_UAT_MYSQL_USER} cannot read the lease table on ${this.selfLease.host}:${this.selfLease.port}/${env.AAAS_UAT_MYSQL_DATABASE}: ${reason} — fact F-4: a DBA or migration script owns the schema; in external mode this driver creates nothing`)
     }
     const leases = (JSON.parse(lastLine(probe.stdout)) as { leases: Record<string, { owner: string; epoch: number; leaseUntilMs: number } | null> }).leases
     for (const [label, lease] of Object.entries(leases)) {
@@ -742,7 +749,7 @@ export class SshHostDriver implements HostDriver {
       // Only a lease that has not expired yet can belong to a live replica: a released or expired one is what the
       // run before this one left behind, and the epochs simply continue. The two clocks are assumed to agree (NTP).
       if (foreign && lease.leaseUntilMs > Date.now()) {
-        throw new Error(`tenant ${label} is held by ${lease.owner} (epoch ${lease.epoch}, lease until ${new Date(lease.leaseUntilMs).toISOString()}): that lease has not expired, so a replica of another run may still be alive against this database`)
+        throw this.fail(`tenant ${label} is held by ${lease.owner} (epoch ${lease.epoch}, lease until ${new Date(lease.leaseUntilMs).toISOString()}): that lease has not expired, so a replica of another run may still be alive against this database`)
       }
       this.note(`tenant ${label} continues at epoch ${lease.epoch} of a lease ${foreign ? `another run left behind (${lease.owner})` : 'this run wrote'}`)
     }
@@ -752,7 +759,7 @@ export class SshHostDriver implements HostDriver {
     const env = this.options.environment
     const address = this.options.localAddress ?? '127.0.0.1'
     const rootPassword = env.AAAS_UAT_MYSQL_DBA_PASSWORD
-    if (!rootPassword) throw new Error('local services need the privileged role\'s password in AAAS_UAT_MYSQL_DBA_PASSWORD')
+    if (!rootPassword) throw this.fail('local services need the privileged role\'s password in AAAS_UAT_MYSQL_DBA_PASSWORD')
     const leasePort = await freePort()
     const durablePort = await freePort()
     const container = `${this.options.runId}-mysql`
@@ -809,7 +816,9 @@ export class SshHostDriver implements HostDriver {
       maxBuffer: 64 * 1024 * 1024,
       input: opts.input ?? '',
     })
-    if (result.error) throw new Error(`${ep.id}: ${command} could not run: ${result.error.message}`)
+    if (result.error) throw this.fail(`${ep.id}: ${command} could not run: ${result.error.message}`)
+    // What the node printed is read as it was printed: the answers this driver parses (a forwarder's state, a node's
+    // version) must not change because a credential happens to be a word of them.
     return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
   }
 
@@ -817,7 +826,7 @@ export class SshHostDriver implements HostDriver {
     const result = this.exec(ep, script, opts)
     if (result.status !== 0) {
       const detail = result.stderr.trim().slice(-600) || result.stdout.trim().slice(-600)
-      throw new Error(`${what} failed on ${ep.id} with exit ${result.status}: ${this.redact(detail)}`)
+      throw this.fail(`${what} failed on ${ep.id} with exit ${result.status}: ${detail}`)
     }
     return result.stdout
   }
@@ -829,14 +838,15 @@ export class SshHostDriver implements HostDriver {
 
   private docker(args: string[], timeoutMs = 120_000): { status: number; stdout: string; stderr: string } {
     const result = this.tryDocker(args, timeoutMs)
-    if (result.status !== 0) throw new Error(`docker ${args.join(' ')} failed with exit ${String(result.status)}: ${this.redact(result.stderr.trim().slice(-600))}`)
+    if (result.status !== 0) throw this.fail(`docker ${args.join(' ')} failed with exit ${String(result.status)}: ${result.stderr.trim().slice(-600)}`)
     return result
   }
 
   private tryDocker(args: string[], timeoutMs = 120_000): { status: number; stdout: string; stderr: string } {
     const result = spawnSync('docker', args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 })
-    if (result.error) throw new Error(`docker ${args.join(' ')} could not run: ${result.error.message}`)
-    return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+    if (result.error) throw this.fail(`docker ${args.join(' ')} could not run: ${result.error.message}`)
+    // What docker printed is redacted where it leaves this driver: the verdict is built from it.
+    return { status: result.status ?? 1, stdout: this.redact(result.stdout ?? ''), stderr: this.redact(result.stderr ?? '') }
   }
 
   private async waitFor<T>(label: string, probe: () => Promise<T>, accept: (value: T) => boolean, timeoutMs: number, detail?: () => string): Promise<T> {
@@ -846,17 +856,32 @@ export class SshHostDriver implements HostDriver {
       if (accept(value)) return value
       if (Date.now() > until) {
         const more = detail?.() ?? ''
-        throw new Error(`timed out after ${timeoutMs} ms waiting for ${label}${more === '' ? '' : `: ${more}`}`)
+        throw this.fail(`timed out after ${timeoutMs} ms waiting for ${label}${more === '' ? '' : `: ${more}`}`)
       }
       await sleep(250)
     }
   }
 
-  /** Nothing this driver says carries a credential, whatever a tool printed. */
+  /** Nothing this driver says carries a credential, whatever a tool printed: the rules of aaas-uat-redaction.ts. */
   private redact(text: string): string {
-    let clean = text
-    for (const secret of this.secrets) clean = clean.split(secret).join('***')
-    return clean
+    return redactSecrets(text, this.secrets)
+  }
+
+  /** No error leaves this driver with a credential in its message, whatever the text it was built from carried. */
+  private fail(message: string): Error {
+    return new Error(this.redact(message))
+  }
+
+  /** The leaves of a reported structure are text a person reads: every one of them is redacted. */
+  private redactValue<T>(value: T): T {
+    if (typeof value === 'string') return this.redact(value) as unknown as T
+    if (Array.isArray(value)) return value.map(entry => this.redactValue(entry)) as unknown as T
+    if (value !== null && typeof value === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [key, entry] of Object.entries(value)) out[key] = this.redactValue(entry)
+      return out as unknown as T
+    }
+    return value
   }
 
   private note(line: string): void {
