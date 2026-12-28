@@ -11,9 +11,9 @@
  * store is an S3-compatible server this driver starts on the host (moto, bound to every interface so the containers
  * reach it at `host.docker.internal`), or the shared volume of the `dir` mode.
  *
- * A driver for real nodes (one process per host over ssh, or an orchestrator's own API) is deliberately NOT written
- * here: it is the seam, and the run on real nodes has to be executed by the deployment side (docs/ops/aaas-uat-drill.md
- * lists what such a driver has to do). No node operation of the orchestrator names a container, a volume or `docker`.
+ * A driver for real nodes (one process per host over ssh, or an orchestrator's own API) is a separate file:
+ * `aaas-uat-ssh-host-driver.ts` is that driver for ssh and for processes of this host. No node operation of the
+ * orchestrator names a container, a volume or `docker`.
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -61,6 +61,8 @@ export interface HostDriver {
   helper(args: readonly string[], env?: Record<string, string>): Promise<{ status: number; stdout: string; stderr: string }>
   /** What is left of the run on this host: containers, volumes and processes this run started. */
   leftovers(): Promise<{ containers: string[]; volumes: string[]; processes: string[] }>
+  /** What the run was, for the verdict: the machines, the shared services and how each fault was injected. A driver that has nothing to add leaves it out. */
+  describe?(): Record<string, unknown>
 }
 
 export interface DockerHostDriverOptions {
