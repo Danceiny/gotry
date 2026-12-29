@@ -105,7 +105,7 @@ git checkout main && git pull && git checkout -b fix/your-topic
 1. 在最终 SHA 本地跑 `(cd ts && npx tsc --noEmit)` 与 `GOTRY_SESSION_LIVE=0 ./scripts/run-all-tests.sh`，并记录 exit code 与 `ALL SUITES GREEN` 末行。
 2. 行为、用户可见或业务效果变化必须补一条最小 E2E 证据；纯文档/索引改动要给路径/链接检查或说明 N/A 的 burden-of-proof。
 3. 推分支、开 PR：描述写清「**为什么改 · 改了什么 · 最终 SHA 本地证据 · E2E 行 · N/A/跳过边界**」。
-4. CI 的 Node 22/24 typecheck + 全栈回归与 Node 22/24/26 focused dist 兼容闸必须绿，但只作为补充信号；维护者 review 通过。
+4. CI 的 Node 22/24 typecheck + 全栈回归与 Node 22/24/26 focused dist 兼容闸必须绿，但只作为补充信号；维护者 review 通过。创始人自己的席位开的 PR，到 2027-01-05 为止由没写过它的另一个席位看过、说可以合并来代替（[`AGENTS.md`](AGENTS.zh-CN.md)）。
 5. 合入方式与 head 守卫见 [`docs/ops/external-pr-workflow.md`](docs/ops/external-pr-workflow.md)：维护者选择仓库允许的合并方式、核对 exact head、并记录 destination SHA。
 
 ---

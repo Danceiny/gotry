@@ -179,6 +179,7 @@ Readability is not polish; it is a usability metric of documentation. Rules:
 
 | Document | Concern |
 |---|---|
+| [evaluation/context-trial.md](evaluation/context-trial.md) | Trial of merging without asking the owner each time: before and after, how the seven days work, verdicts and stop conditions |
 | [evaluation/parallel-search-perf-report.md](evaluation/parallel-search-perf-report.md) | Installed-product parallel search measurements and outstanding #519 acceptance gaps |
 | [evaluation/flyai-supplier-acceptance-report.md](evaluation/flyai-supplier-acceptance-report.md) | FlyAI installed-product E2E, official response observations and acceptance limits |
 | [evaluation/flyai-process-report.md](evaluation/flyai-process-report.md) | FlyAI local process termination: original exit -1 failure boundary, misclassification repair and regression lock (#514) |

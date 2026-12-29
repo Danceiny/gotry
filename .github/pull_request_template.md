@@ -2,8 +2,17 @@
 感谢 PR!提交前请读 CONTRIBUTING.md。合并条件:最终 SHA 本地 typecheck + 全栈回归证据、适用 E2E、CI 补充信号、维护者 review。
 Thanks for your PR! Merge requires local final-SHA typecheck + full regression evidence, applicable E2E, CI as additional signal, and maintainer review.
 
+创始人自己的席位在 2027-01-05 前可以按 AGENTS.md 的三个前提自己合并;外部贡献者的 PR 照旧由维护者 review。
+Until 2027-01-05 the founder's own seats may merge on the three conditions in AGENTS.md; a pull request from an outside contributor has a maintainer review as before.
+
 本模板按 issue #225 program 贡献闸更新;如 #227(Node24 Z3 间歇 heap corruption)未解决,PR 必须保持 draft,并在下方 TODO 顶部编号列出该阻断与其它未结门槛。
 -->
+
+**为谁做、改变什么 · For whom, what changes**：
+
+**替创始人做的选择 · Choices made for the founder**：<!-- 没有就写「无」 · or "none" -->
+
+**怎么撤回 · How to take it back**：
 
 ## 为什么改 · Why
 
