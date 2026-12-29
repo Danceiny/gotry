@@ -4,8 +4,12 @@
  * and what changes when evidence takes the place of the question.
  *
  *   node scripts/context-trial.mjs collect <file>   read GitHub and the local harness ledger into <file>
- *   node scripts/context-trial.mjs report <file>    the table and the verdicts so far, from <file> alone
+ *   node scripts/context-trial.mjs report <file>    the table, from <file> alone
+ *   node scripts/context-trial.mjs list <file>      what the merged pull requests of the trial open with, to be read
  *   node scripts/context-trial.mjs --self-test
+ *
+ * It counts and shows; it does not judge. The page sets the lines, and whoever looks on the last day holds them
+ * against the numbers.
  *
  * What GitHub shows to everybody is kept row by row, so anyone can redo the sums. The ledger is private:
  * of it only a count for each period leaves the machine, never a text, a title or the time of a message.
@@ -41,12 +45,9 @@ async function collect(file) {
     json('harness', ['task', 'list', '--all', '--json']),
   ]);
   const collected = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-  const trial = before.periods.find((period) => period.trial);
-  const prs = await Promise.all(allPrs.filter((pr) => later(pr.createdAt)).map(async (pr) => ({
-    number: pr.number, opened: pr.createdAt, merged: pr.mergedAt, closed: pr.closedAt,
-    ...(trial && span(trial, collected).has(pr.createdAt) ? practice(await json('gh', ['pr', 'view', `${pr.number}`,
-      '-R', REPOSITORY, '--json', 'body,comments,headRefOid,mergedAt,statusCheckRollup'])) : {}),
-  })));
+  const prs = allPrs
+    .filter((pr) => later(pr.createdAt))
+    .map((pr) => ({ number: pr.number, opened: pr.createdAt, merged: pr.mergedAt, closed: pr.closedAt }));
   const checks = await Promise.all(allChecks.filter((check) => later(check.createdAt)).map(async (check) => ({
     sha: check.headSha.slice(0, 8), at: check.createdAt, result: check.conclusion || 'running',
     // The list shows only the last attempt. One that failed and was run again until it passed has to be asked for.
@@ -65,7 +66,8 @@ async function collect(file) {
     // As in harness, a task marked as not important owes nobody a reason.
     .filter((task) => task.important !== false)
     .map((task) => ({ at: task.created, reason: saysWhy(task, taskById) }));
-  // Everything put to the owner: what harness stopped to ask, and what a seat sent to them by itself.
+  // Everything put to the owner: what harness stopped to ask, and what a seat sent to them by itself. What a seat
+  // sent to the one that coordinates it did not interrupt the owner.
   const questions = [
     ...(Array.isArray(ledger) ? ledger : ledger.requests)
       .filter((request) => request.scope === MERGE_SCOPE || /^(danceiny-)?gotry@/.test(request.project ?? ''))
@@ -79,7 +81,7 @@ async function collect(file) {
       .map((task) => join(home, 'tasks', task.id, 'asks.json'))
       .filter(existsSync)
       .flatMap((path) => JSON.parse(readFileSync(path, 'utf8')).asks)
-      .filter((ask) => ask.sent?.channel === 'human')
+      .filter((ask) => ['human', 'notify'].includes(ask.sent?.channel))
       .map((ask) => ({ at: ask.sent.at, merge: false })),
   ];
   // The owner's messages are kept by the harness as one append-only file. Only when each was sent and what
@@ -128,26 +130,6 @@ function saysWhy(task, taskById) {
   return false;
 }
 
-/** The labels of the three sentences a pull request opens with (AGENTS.md). */
-const SENTENCES = ['为谁做、改变什么|For whom, what changes', '替创始人做的选择|Choices made for the founder', '怎么撤回|How to take it back'];
-/** What stands in the place of the owner's yes, in one line that names the commit (AGENTS.md). */
-const CONDITIONS = /(?:合并前提|Merge conditions)\s*`?([0-9a-f]{7,40})`?\s*[：:]([^\n]*)/gi;
-
-/** Whether one pull request was made and merged as the trial says. */
-function practice({ body, comments, headRefOid: head, mergedAt, statusCheckRollup: checks }) {
-  // Only what the owner can see on the page counts, so an example left in a hidden comment does not.
-  const shown = (text) => text.replace(/<!--[\s\S]*?-->/g, '');
-  const opening = shown(body).split(/^#/m)[0];
-  const texts = [body, ...comments.filter((comment) => !mergedAt || at(comment.createdAt) <= at(mergedAt)).map((comment) => comment.body)].map(shown);
-  const recorded = texts.flatMap((text) => [...text.matchAll(CONDITIONS)]).some(([, sha, said]) =>
-    head.startsWith(sha.toLowerCase()) && [/回归|regression/i, /检查|checks/i, /评审|review/i].every((part) => part.test(said)));
-  return {
-    three_sentences: SENTENCES.every((label) => new RegExp(`(?:${label})[^\\n：:]*[：:][ \\t*]*[^\\s*]`, 'i').test(opening)),
-    conditions: recorded && checks.length > 0
-      && checks.every((check) => ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion || check.state)),
-  };
-}
-
 const median = (numbers) => {
   const sorted = [...numbers].sort((a, b) => a - b);
   const middle = sorted.length >> 1;
@@ -187,7 +169,10 @@ function measure(data, period) {
   const merged = prs.filter((pr) => pr.merged);
   const waiting = prs.filter((pr) => !pr.merged && !pr.closed);
   const checks = data.checks.filter((check) => has(check.at));
-  const hoursOpen = (pr) => (at(pr.merged ?? data.collected) - at(pr.opened)) / HOUR;
+  const hoursOpen = (pr) => (at(pr.merged) - at(pr.opened)) / HOUR;
+  // One opened a moment ago has not had its hour yet, and one that nobody merged did not make it.
+  const hadAnHour = [...merged, ...waiting].filter((pr) => at(data.collected) - at(pr.opened) >= HOUR);
+  const ledger = data.ledger.find((row) => row.period === period.id);
   let [inARow, longest] = [0, 0];
   for (const check of checks.filter((check) => wentRed(check) || check.result === 'success')) {
     inARow = wentRed(check) ? inARow + 1 : 0;
@@ -199,43 +184,20 @@ function measure(data, period) {
     merged: merged.length,
     waiting: waiting.length,
     hours_to_merge: median(merged.map(hoursOpen)),
-    hours_open: median([...merged, ...waiting].map(hoursOpen)),
+    had_an_hour: hadAnHour.length,
+    within_an_hour: count(hadAnHour, (pr) => pr.merged && hoursOpen(pr) <= 1),
     main_passed: count(checks, (check) => check.result === 'success' && !wentRed(check)),
     main_failed: count(checks, wentRed),
     main_cancelled: count(checks, (check) => check.result === 'cancelled' && !wentRed(check)),
     main_failed_in_a_row: longest,
     reverts: count(data.reverts, (revert) => has(revert.at)),
-    three_sentences: count(merged, (pr) => pr.three_sentences),
-    conditions: count(merged, (pr) => pr.conditions),
-    ...data.ledger.find((row) => row.period === period.id),
+    ...ledger,
+    other_questions: ledger.questions - ledger.asked,
   };
 }
 
 const hours = (value) => (value === null ? '–' : `${value.toFixed(1)} h`);
 const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`).join('\n');
-
-/** The lines the page sets for the trial, against its numbers so far. */
-function verdicts(data) {
-  const trial = data.periods.find((period) => period.trial);
-  if (!trial) return [];
-  const [m, first] = [trial, data.periods[0]].map((period) => measure(data, period));
-  const [nineInTen, notMoreOften] = [
-    (part, whole) => part >= 0.9 * whole,
-    (key) => m[key] / m.merged <= first[key] / first.merged,
-  ];
-  const holds = (test) => (m.merged === 0 ? 'nothing merged yet' : test ? 'yes' : 'no');
-  return [
-    ['It was done as described',
-      `${m.tasks_with_reason} of ${m.tasks} tasks say why; of ${m.merged} merged, ${m.three_sentences} open with the three sentences, ${m.conditions} have their conditions on record`,
-      holds(nineInTen(m.tasks_with_reason, m.tasks) && nineInTen(m.three_sentences, m.merged) && nineInTen(m.conditions, m.merged))],
-    ['Fewer interruptions', `${m.questions} questions of any kind`, holds(m.questions <= 1 || m.questions / m.merged <= 0.1)],
-    ['A shorter wait', `${hours(m.hours_open)} open, merged or not`, holds(m.hours_open <= 1)],
-    ['No loss of quality', `${m.main_failed} checks went red, ${m.reverts} reverts, ${m.corrections} corrections`,
-      holds((m.main_failed <= 1 || notMoreOften('main_failed')) && m.reverts === 0 && notMoreOften('corrections'))],
-    ["Choices stay the owner's", 'the owner marks the list at the end', 'not judged here'],
-    ['Reason to stop early', `${m.main_failed_in_a_row} red in a row, ${m.reverts} reverts`, m.main_failed_in_a_row > 1 || m.reverts > 0 ? 'YES' : 'no'],
-  ];
-}
 
 function report(data) {
   const measured = data.periods.map((period) => [period, measure(data, period)]);
@@ -243,17 +205,40 @@ function report(data) {
     ['Days', (m) => m.days.toFixed(1)],
     ['Pull requests opened / merged / still waiting', (m) => `${m.opened} / ${m.merged} / ${m.waiting}`],
     ['Median time from opened to merged', (m) => hours(m.hours_to_merge)],
-    ['Median time open, merged or not', (m) => hours(m.hours_open)],
+    ['Merged within an hour, of those opened at least an hour ago', (m) => `${m.within_an_hour} of ${m.had_an_hour}`],
     ['Merge questions asked / answered by the owner', (m) => `${m.asked} / ${m.answered}`],
-    ['Questions to the owner of any kind', (m) => m.questions],
+    ['Other questions to the owner', (m) => m.other_questions],
     ['Checks on main passed at once / went red / cancelled', (m) => `${m.main_passed} / ${m.main_failed} / ${m.main_cancelled}`],
+    ['Most checks on main red in a row', (m) => m.main_failed_in_a_row],
     ['Reverts', (m) => m.reverts],
     ['Corrections by the owner (change, feedback, stop)', (m) => m.corrections],
     ['Tasks opened / with a written reason', (m) => `${m.tasks} / ${m.tasks_with_reason}`],
   ];
-  const numbers = table(['', ...measured.map(([period]) => period.id)], lines.map(([name, cell]) => [name, ...measured.map(([, m]) => cell(m))]));
-  const judged = verdicts(data);
-  return judged.length ? `${numbers}\n\n${table(['Line for the trial', `Until ${data.collected}`, 'Holds'], judged)}` : numbers;
+  return table(['', ...measured.map(([period]) => period.id)], lines.map(([name, cell]) => [name, ...measured.map(([, m]) => cell(m))]));
+}
+
+/** What the look at the end goes through: for each pull request merged during the trial the text it opens with, and
+ * every comment that puts the conditions of its merge on record. Whether that is what the page asks for, a reader says. */
+async function list(data) {
+  const trial = data.periods.find((period) => period.trial);
+  const { has } = span(trial, data.collected);
+  const merged = data.prs.filter((pr) => pr.merged && has(pr.merged));
+  const pages = await Promise.all(merged.map(({ number }) => json('gh', ['pr', 'view', `${number}`, '-R', REPOSITORY,
+    '--json', 'number,title,url,headRefOid,mergedAt,body,comments'])));
+  return pages.map(shown).join('\n\n');
+}
+
+function shown({ number, title, url, headRefOid: head, mergedAt, body, comments }) {
+  const opening = body.replace(/<!--[\s\S]*?-->/g, '').split(/^#/m)[0].trim();
+  const records = comments
+    .filter((comment) => /合并前提|merge conditions/i.test(comment.body))
+    .map((comment) => `${comment.createdAt}: ${comment.body.trim()}`);
+  return [
+    `## #${number} ${title}`,
+    `${url} — ${head.slice(0, 8)} merged ${mergedAt}`,
+    opening || '(nothing before the first heading)',
+    ...(records.length ? records : ['(no comment names the conditions of the merge)']),
+  ].join('\n\n');
 }
 
 function selfTest() {
@@ -288,6 +273,8 @@ function selfTest() {
       { number: 2, opened: '2026-01-01T02:00:00Z', merged: '2026-01-02T05:00:00Z' }, // merged in the next period
       { number: 3, opened: '2026-01-02T00:00:00Z', merged: null },
       { number: 4, opened: '2026-01-02T00:00:00Z', merged: null, closed: '2026-01-02T01:00:00Z' },
+      { number: 5, opened: '2026-01-02T23:30:00Z', merged: null }, // has not had its hour yet
+      { number: 6, opened: '2026-01-02T23:30:00Z', merged: '2026-01-02T23:45:00Z' }, // nor has this one, fast as it was
     ],
     checks: [
       { at: '2026-01-01T01:00:00Z', result: 'success' },
@@ -300,55 +287,15 @@ function selfTest() {
     reverts: [{ at: '2026-01-02T04:00:00Z' }],
   };
   assert.deepEqual(measure(data, first), {
-    days: 1, opened: 2, merged: 2, waiting: 0, hours_to_merge: 14, hours_open: 14,
-    main_passed: 1, main_failed: 1, main_cancelled: 1, main_failed_in_a_row: 1, reverts: 0, three_sentences: 0, conditions: 0,
-    period: 'first', asked: 0, answered: 0, questions: 1, corrections: 1, tasks: 2, tasks_with_reason: 1,
+    days: 1, opened: 2, merged: 2, waiting: 0, hours_to_merge: 14, had_an_hour: 2, within_an_hour: 1,
+    main_passed: 1, main_failed: 1, main_cancelled: 1, main_failed_in_a_row: 1, reverts: 0,
+    period: 'first', asked: 0, answered: 0, questions: 1, other_questions: 1, corrections: 1, tasks: 2, tasks_with_reason: 1,
   });
   assert.deepEqual(measure(data, second), {
-    days: 1, opened: 2, merged: 0, waiting: 1, hours_to_merge: null, hours_open: 24,
-    main_passed: 0, main_failed: 2, main_cancelled: 1, main_failed_in_a_row: 2, reverts: 1, three_sentences: 0, conditions: 0,
-    period: 'second', asked: 4, answered: 2, questions: 5, corrections: 1, tasks: 0, tasks_with_reason: 0,
+    days: 1, opened: 4, merged: 1, waiting: 2, hours_to_merge: 0.25, had_an_hour: 1, within_an_hour: 0,
+    main_passed: 0, main_failed: 2, main_cancelled: 1, main_failed_in_a_row: 2, reverts: 1,
+    period: 'second', asked: 4, answered: 2, questions: 5, other_questions: 1, corrections: 1, tasks: 0, tasks_with_reason: 0,
   });
-
-  // The verdicts. A trial in which all went well, and then one thing after the other that must turn a line.
-  const said = (change) => {
-    const good = {
-      collected,
-      periods: [first, second],
-      ledger: [
-        { period: 'first', asked: 0, answered: 0, questions: 1, corrections: 1, tasks: 4, tasks_with_reason: 2 },
-        { period: 'second', asked: 0, answered: 0, questions: 1, corrections: 0, tasks: 10, tasks_with_reason: 9 },
-      ],
-      prs: [
-        ...Array.from({ length: 10 }, (_, index) => ({ number: index, opened: '2026-01-01T00:00:00Z', merged: '2026-01-01T00:10:00Z' })),
-        ...Array.from({ length: 10 }, (_, index) => ({
-          number: 10 + index, opened: '2026-01-02T00:00:00Z', merged: '2026-01-02T00:10:00Z', three_sentences: index > 0, conditions: index > 0,
-        })),
-      ],
-      checks: [{ at: '2026-01-02T01:00:00Z', result: 'success', earlier: ['failure'] }],
-      reverts: [],
-    };
-    change(good, good.ledger[1]);
-    return verdicts(good).map(([, , answer]) => answer);
-  };
-  const [well, rest] = [['yes', 'yes', 'yes', 'yes', 'not judged here', 'no'], (index, answer) => well.map((was, line) => (line === index ? answer : was))];
-  assert.deepEqual(said(() => {}), well);
-  assert.deepEqual(said((_, trial) => { trial.tasks_with_reason = 8; }), rest(0, 'no'));
-  assert.deepEqual(said((good) => { delete good.prs[11].three_sentences; }), rest(0, 'no'));
-  assert.deepEqual(said((good) => { good.prs[11].conditions = false; }), rest(0, 'no'));
-  assert.deepEqual(said((_, trial) => { trial.questions = 2; }), rest(1, 'no'));
-  // Two merged in ten minutes and the rest never: the fast ones alone must not make the wait look short.
-  assert.deepEqual(said((good) => { good.prs.forEach((pr) => { if (pr.number >= 10 && ![11, 12].includes(pr.number)) pr.merged = null; }); }), rest(2, 'no'));
-  assert.deepEqual(said((_, trial) => { trial.corrections = 2; }), rest(3, 'no'));
-  assert.deepEqual(said((good) => { good.checks.push({ at: '2026-01-02T02:00:00Z', result: 'success' }, { at: '2026-01-02T03:00:00Z', result: 'failure' }); }), rest(3, 'no'));
-  // As many as before, for as many pull requests, is no loss.
-  assert.deepEqual(said((good) => {
-    good.checks.push({ at: '2026-01-02T02:00:00Z', result: 'success' }, { at: '2026-01-02T03:00:00Z', result: 'failure' },
-      { at: '2026-01-01T03:00:00Z', result: 'failure' }, { at: '2026-01-01T04:00:00Z', result: 'failure' });
-  }), well);
-  assert.deepEqual(said((good) => { good.checks.push({ at: '2026-01-02T02:00:00Z', result: 'failure' }); }), ['yes', 'yes', 'yes', 'no', 'not judged here', 'YES']);
-  assert.deepEqual(said((good) => { good.reverts.push({ at: '2026-01-02T02:00:00Z' }); }), ['yes', 'yes', 'yes', 'no', 'not judged here', 'YES']);
-  assert.deepEqual(said((good) => { good.prs.length = 10; }).slice(0, 4), Array(4).fill('nothing merged yet'));
 
   // Why a task is done, as harness counts it.
   const tasks = [
@@ -362,22 +309,18 @@ function selfTest() {
   const taskById = new Map(tasks.map((task) => [task.id, task]));
   assert.deepEqual(tasks.filter((task) => saysWhy(task, taskById)).map((task) => task.id), ['whole', 'part', 'urgent']);
 
-  // What a pull request has to show.
+  // What the reader at the end is given: the page as it is shown, and no verdict.
   const pr = {
-    headRefOid: '1a2b3c4d5e6f', mergedAt: '2026-01-02T00:00:00Z', statusCheckRollup: [{ conclusion: 'SUCCESS' }, { state: 'SUCCESS' }],
-    comments: [{ createdAt: '2026-01-01T00:00:00Z', body: '合并前提 `1a2b3c4d`：回归 exit 0；GitHub 检查 8 项绿；评审 另一个席位，可以合并' }],
-    body: '<!-- 说明 -->\n**为谁做、改变什么 · For whom, what changes**：给席位\n\n**替创始人做的选择**：无\n**How to take it back**: revert it\n\n## 为什么改',
+    number: 7, title: 'a title', url: 'https://example.test/7', headRefOid: '1a2b3c4d5e6f', mergedAt: '2026-01-02T00:00:00Z',
+    body: '<!-- 说明 -->\n**为谁做、改变什么**：\n\n- 给席位\n\n## 为什么改\nlater',
+    comments: [
+      { createdAt: '2026-01-01T00:00:00Z', body: '合并前提 `1a2b3c4d`：回归 exit 0' },
+      { createdAt: '2026-01-01T01:00:00Z', body: 'thanks' },
+    ],
   };
-  const kept = (change) => Object.values(practice({ ...pr, ...change }));
-  assert.deepEqual(kept({}), [true, true]);
-  assert.deepEqual(kept({ body: pr.body.replace('给席位', '') }), [false, true], 'a label with nothing after it');
-  assert.deepEqual(kept({ body: `## 为什么改\n${pr.body}` }), [false, true], 'not at the start');
-  assert.deepEqual(kept({ headRefOid: 'ffff3c4d5e6f' }), [true, false], 'another commit');
-  assert.deepEqual(kept({ comments: [{ ...pr.comments[0], createdAt: '2026-01-03T00:00:00Z' }] }), [true, false], 'written after the merge');
-  assert.deepEqual(kept({ comments: [{ ...pr.comments[0], body: 'Merge conditions 1a2b3c4d: regression exit 0; checks green' }] }), [true, false], 'nobody looked at it');
-  assert.deepEqual(kept({ comments: [{ ...pr.comments[0], body: `<!-- ${pr.comments[0].body} -->` }] }), [true, false], 'hidden from the reader');
-  assert.deepEqual(kept({ statusCheckRollup: [{ conclusion: 'FAILURE' }] }), [true, false], 'a red check');
-  assert.deepEqual(kept({ statusCheckRollup: [] }), [true, false], 'no check at all');
+  assert.equal(shown(pr), ['## #7 a title', 'https://example.test/7 — 1a2b3c4d merged 2026-01-02T00:00:00Z',
+    '**为谁做、改变什么**：\n\n- 给席位', '2026-01-01T00:00:00Z: 合并前提 `1a2b3c4d`：回归 exit 0'].join('\n\n'));
+  assert.match(shown({ ...pr, body: '## 为什么改', comments: [] }), /nothing before the first heading[^]*no comment names the conditions/);
   console.log('context-trial self-test: ok');
 }
 
@@ -385,7 +328,8 @@ const [action, file] = process.argv.slice(2);
 if (action === '--self-test') selfTest();
 else if (action === 'collect' && file) await collect(file);
 else if (action === 'report' && file) console.log(report(JSON.parse(readFileSync(file, 'utf8'))));
+else if (action === 'list' && file) console.log(await list(JSON.parse(readFileSync(file, 'utf8'))));
 else {
-  console.error('usage: node scripts/context-trial.mjs collect|report <file> | --self-test');
+  console.error('usage: node scripts/context-trial.mjs collect|report|list <file> | --self-test');
   process.exit(2);
 }
