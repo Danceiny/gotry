@@ -18,7 +18,7 @@ import { BOOKING_COPILOT_MAX_OPERATIONS, BOOKING_FULL_JOURNEY_ACTION_KINDS, BOOK
 import { validateBookingSurface } from '../src/booking-surface/validation.ts'
 import type { BookingIntentProjection } from '../src/booking-surface/booking-intent.ts'
 import { normalizeBookingErrorCode, safeBookingErrorMessage } from '../src/booking-surface/error-codes.ts'
-import { HANG_GUARD_MS, until } from './busy-machine-helper.ts'
+import { assertPrompt, HANG_GUARD_MS, until } from './busy-machine-helper.ts'
 
 for (const [raw, code] of [
   ['planner_invalid_tool_arguments', 'PLANNER_SCHEMA_SHAPE_INVALID'],
@@ -185,7 +185,9 @@ async function assertDispatchRejectionStderr(): Promise<void> {
   const stderrChunks: Buffer[] = []
   child.stdout.on('data', (chunk: Buffer) => { stdoutChunks.push(Buffer.from(chunk)) })
   child.stderr.on('data', (chunk: Buffer) => { stderrChunks.push(Buffer.from(chunk)) })
-  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
+  let stoppedAt = 0
+  let exitedAt = 0
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once('exit', (code, signal) => { exitedAt = Date.now(); resolve({ code, signal }) }))
   const cases = [
     ['task-329-known', 'WORKSPACE_MISMATCH', 'workspace_mismatch'],
     ['task-329-unknown', 'PLANNER_FAILED', 'UNCLASSIFIED'],
@@ -207,6 +209,7 @@ async function assertDispatchRejectionStderr(): Promise<void> {
       }
     }
   } finally {
+    stoppedAt = Date.now()
     child.kill('SIGTERM')
     let timeout: NodeJS.Timeout | undefined
     const gracefullyExited = await Promise.race([
@@ -221,6 +224,7 @@ async function assertDispatchRejectionStderr(): Promise<void> {
   }
   const childExit = await exit
   assert.deepEqual(childExit, { code: 0, signal: null }, 'dispatch log fixture shuts down cleanly')
+  await assertPrompt(exitedAt - stoppedAt, 1_000, 'dispatch log fixture shuts down')
   const stderrBytes = Buffer.concat(stderrChunks)
   const stderr = stderrBytes.toString('utf8')
   const entries = stderr.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, string>)
@@ -1183,7 +1187,7 @@ const concurrentApprovalPromises = ['approval-concurrent-a', 'approval-concurren
 let concurrentApprovalResponses: Response[] | undefined
 let concurrentApprovalFailure: unknown
 let rejectConcurrentTimeout!: (reason?: unknown) => void
-const concurrentTimeout = setTimeout(() => rejectConcurrentTimeout(new Error('concurrent approval replay joined the in-flight planner')), 2_000)
+const concurrentTimeout = setTimeout(() => rejectConcurrentTimeout(new Error('concurrent approval replay joined the in-flight planner')), HANG_GUARD_MS)
 try {
   concurrentApprovalResponses = await Promise.race([
     Promise.all(concurrentApprovalPromises),

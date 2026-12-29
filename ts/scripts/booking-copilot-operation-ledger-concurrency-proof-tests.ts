@@ -60,9 +60,12 @@ if (child) {
   ledger.close(); process.exit(0)
 }
 
-/** Two workers issue an operation for the same task: `first` is inside its transaction when `second` tries to enter one. */
+/**
+ * Two workers issue an operation for the same task: `first` is inside its transaction when `second` tries to enter one.
+ * Not through the `tsx` command: a kill would end that one only, and leave the worker it has started.
+ */
 async function pair(root: string, first: string, second: string): Promise<Array<{ result: string; error?: string; event?: unknown }>> {
-  const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url)); const script = fileURLToPath(import.meta.url); const ps = [[first], [second, first]].map((who) => spawn(process.execPath, [tsx, script, '--child', root, ...who], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
+  const script = fileURLToPath(import.meta.url); const ps = [[first], [second, first]].map((who) => spawn(process.execPath, [...process.execArgv, script, '--child', root, ...who], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
   const out = ps.map(() => ''); ps.forEach((p, i) => { p.stdout.on('data', (b) => { out[i] += b }); p.stderr.on('data', (b) => { out[i] += b }) })
   const ended = Promise.all(ps.map((p) => new Promise<void>((resolve, reject) => { p.on('close', (code) => { code === 0 ? resolve() : reject(new Error(`worker_exit:${code}:${out.join('|')}`)) }) })))
   const marker = (name: string) => Promise.race([untilFile(join(root, name), `the worker marker ${name}`), ended.then(() => { throw new Error(`workers_did_not_reach_callsite:${name}:${out.join('|')}`) })])

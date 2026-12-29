@@ -23,11 +23,11 @@ function observe<T>(promise: Promise<T>): Promise<Outcome> {
   )
 }
 
-/** A close has to settle, and it has to be prompt. The ports get a long deadline of their own, so that this decides, and not the 1 s that `graceMs: 50` stands for. */
+/** A close has to settle, and it has to be prompt: within the 1 s that `graceMs: 50` stands for, on an idle machine. The ports get a long deadline of their own, so that it is decided here. */
 async function promptClose<T>(promise: Promise<T>, label: string): Promise<T> {
   const started = Date.now()
   const value = await within(promise, label)
-  await assertPrompt(Date.now() - started, 2_000, label)
+  await assertPrompt(Date.now() - started, 1_000, label)
   return value
 }
 

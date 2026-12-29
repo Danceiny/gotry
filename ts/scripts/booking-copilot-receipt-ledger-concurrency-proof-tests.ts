@@ -77,12 +77,14 @@ if (child) {
 }
 
 type WorkerResult = { result: string; variant?: string; error?: string }
-/** Two workers answer the same action: `first` is inside its transaction when `second` tries to enter one. */
+/**
+ * Two workers answer the same action: `first` is inside its transaction when `second` tries to enter one.
+ * Not through the `tsx` command: a kill would end that one only, and leave the worker it has started.
+ */
 async function runPair(stateRoot: string, first: string, second: string): Promise<WorkerResult[]> {
   const script = fileURLToPath(import.meta.url)
-  const args = [script, '--child', stateRoot, action.actionId]
-  const tsxBin = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const children = [[first], [second, first]].map((who) => spawn(tsxBin, [...args, ...who], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
+  const args = [...process.execArgv, script, '--child', stateRoot, action.actionId]
+  const children = [[first], [second, first]].map((who) => spawn(process.execPath, [...args, ...who], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
   const outputs = children.map(() => '')
   children.forEach((p, i) => { p.stdout.on('data', (b) => { outputs[i] += b.toString() }); p.stderr.on('data', (b) => { outputs[i] += b.toString() }); p.on('error', (e) => { outputs[i] += `spawn_error:${e.message}` }) })
   const ended = Promise.all(children.map((p) => new Promise<void>((resolve, reject) => { p.on('close', (code) => { code === 0 ? resolve() : reject(new Error(`child_exit_${code}:${outputs.join('|')}`)) }) })))

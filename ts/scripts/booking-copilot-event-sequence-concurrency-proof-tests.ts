@@ -45,11 +45,13 @@ function sleepWhile(predicate: () => boolean): void {
   }
 }
 
-/** With a `leader`, the worker comes once that one is inside its transaction. */
+/**
+ * With a `leader`, the worker comes once that one is inside its transaction.
+ * Not through the `tsx` command: a kill would end that one only, and leave the worker it has started.
+ */
 async function runChild(root: string, mode: Mode, variant: string, stop: AbortSignal, leader?: string): Promise<{ event?: { sequence: number }; error?: string }> {
   const script = fileURLToPath(import.meta.url)
-  const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const processChild = spawn(process.execPath, [tsx, script, '--child', root, mode, variant, ...(leader ? [leader] : [])], {
+  const processChild = spawn(process.execPath, [...process.execArgv, script, '--child', root, mode, variant, ...(leader ? [leader] : [])], {
     cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], signal: stop, killSignal: 'SIGKILL',
   })
   let output = ''

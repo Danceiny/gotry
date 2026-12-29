@@ -18,12 +18,12 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { HANG_GUARD_MS, assertPrompt, withGrowingLimit } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, assertNotEarly, assertPrompt, withGrowingLimit } from './busy-machine-helper.ts'
 import {
   LAVISH_AXI_VERSION,
   LavishLocalError,
@@ -243,7 +243,7 @@ async function readPid(stateDir: string, name: string): Promise<number | null> {
 }
 
 async function waitForHealth(port: number): Promise<boolean> {
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + HANG_GUARD_MS
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/health`)
@@ -796,6 +796,7 @@ try {
       const startedAt = Date.now()
       expectFailure(await hang.poll(ARTIFACT), 'command-timeout')
       const elapsedMs = Date.now() - startedAt
+      assertNotEarly(elapsedMs, commandTimeoutMs, 'a poll that the adapter deadline ended')
       const pollPid = await readPid(hangStateDir, 'poll.pid')
       if (!pollPid) { await hang.stop(); return undefined }
       ok(await readPid(hangStateDir, 'poll.woke') === null, 'the adapter deadline fires long before the fixture would wake')
@@ -1246,6 +1247,14 @@ try {
   const errors = suitePrimary === undefined ? [...deferredCleanupErrors] : [asError(suitePrimary), ...deferredCleanupErrors]
   try {
     errors.push(...await reapAllOwnedFixtures())
+    // A check that failed did not stop its session, and the server of that one runs in a group of its own.
+    for (const name of suitePrimary === undefined ? [] : await readdir(workRoot)) {
+      const pid = await readPid(join(workRoot, name), 'server.pid')
+      if (pid === null) continue
+      // Most of these ended long ago, and the number can be somebody else's by now.
+      const { stdout } = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
+      if (stdout.includes(workRoot)) signalGroup(pid, 'SIGKILL')
+    }
   } catch (error) {
     errors.push(asError(error))
   }

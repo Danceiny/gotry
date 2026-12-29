@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createDshEmbeddedBookingPlanner, createRealRunPort, PLANNER_BOOT_BUDGET_MS, type DshEmbeddedBookingPlannerOptions, type DshPlannerRunPort, type DshPlannerTurnMetric } from '../src/booking-surface/dsh-planner.ts'
 import type { BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import type { BookingCopilotTurn, BookingWorkspaceSnapshot } from '../src/booking-surface/contracts.ts'
-import { assertPrompt, HANG_GUARD_MS, until, within, withGrowingLimit } from './busy-machine-helper.ts'
+import { assertNotEarly, assertPrompt, HANG_GUARD_MS, silentTurnLimits, until, within, withGrowingLimit } from './busy-machine-helper.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'gotry-506-readiness-'))
 const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
@@ -71,6 +71,8 @@ const bootBudget = (ms: number): { bootBudgetMs?: number } => ms === PLANNER_BOO
 const VIABLE_RUN_MS = 12_000
 /** No turn of this file may outlast the guard around it. */
 const LONGEST_TURN_MS = HANG_GUARD_MS - 10_000
+/** How long a silent run gets first; it is the shortest that a planner takes by itself. */
+const FIRST_SILENCE_MS = 1_000
 /** Closes what a case has started, within the teardown budget, and returns the time that took. */
 async function closed(owner: { close(): Promise<void> }, what: string): Promise<number> {
   const started = Date.now()
@@ -91,7 +93,7 @@ let evidence: Record<string, unknown> = {}
 try {
   // What the start of a real runtime costs here and now; the limits below are taken from it where the default is too short.
   let realBootMs = 0
-  await withGrowingLimit(1_500, 'an initialized real provider that is reached and then stalls', async (limitMs) => {
+  await withGrowingLimit(FIRST_SILENCE_MS, 'an initialized real provider that is reached and then stalls', async (limitMs) => {
     const ready = gate(`ready-${limitMs}`)
     const requestsBefore = requests.length
     const readyPort = port = await realPort({ dshBin: ready.dshBin, bootBudgetMs: HANG_GUARD_MS })
@@ -121,17 +123,20 @@ try {
     evidence = { ...readyPids, providerRequests: requests.length, boot: readyBoot }
     realBootMs = bootMsAtFirstTurn - 1_800
     const readyMetrics: DshPlannerTurnMetric[] = []
-    // An initialized runtime gets to its provider in a small part of the time its start took.
-    const turnTimeoutMs = Math.max(limitMs, realBootMs)
+    // An initialized runtime gets to its provider in a small part of the time its start took. If it did not, both grow.
+    const silenceMs = Math.max(limitMs, Math.min(realBootMs * limitMs / FIRST_SILENCE_MS, HANG_GUARD_MS / 2))
+    const { turnTimeoutMs, stallSoftBudgetMs } = silentTurnLimits(silenceMs)
     planner = await createDshEmbeddedBookingPlanner({
       runPortFactory: () => readyPort,
       turnTimeoutMs,
+      stallSoftBudgetMs,
       onMetric: (metric) => readyMetrics.push(metric),
     })
     phase = 'provider_stall'
     const started = Date.now()
     const result = await within(planner.plannerFactory(task).next({ turn, task }), 'the decision of the stalled turn')
     const elapsedMs = Date.now() - started
+    assertNotEarly(elapsedMs, silenceMs, 'the stalled turn')
     phase = 'ready_cleanup'
     const cleanupMs = await closed(planner, 'ready tree cleanup')
     planner = undefined; port = undefined
@@ -154,14 +159,16 @@ try {
   const requestsOfReadyCase = requests.length
 
   // With the boot budget out of the way it is the turn's own time that runs out.
-  await withGrowingLimit(Math.max(1_500, realBootMs), 'a real runtime that has started and is not ready at the deadline', async (limitMs) => {
+  await withGrowingLimit(Math.max(FIRST_SILENCE_MS, realBootMs), 'a real runtime that has started and is not ready at the deadline', async (limitMs) => {
     const cold = gate(`cold-${limitMs}`)
     phase = 'cold_start_timeout'
     const coldPort = port = await realPort({ dshBin: cold.dshBin, bootBudgetMs: HANG_GUARD_MS })
-    planner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => coldPort, turnTimeoutMs: limitMs })
+    const { turnTimeoutMs, stallSoftBudgetMs } = silentTurnLimits(limitMs)
+    planner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => coldPort, turnTimeoutMs, stallSoftBudgetMs })
     const coldAt = Date.now()
     const coldResult = await within(planner.plannerFactory(task).next({ turn, task }), 'the decision of the cold turn')
     const coldElapsedMs = Date.now() - coldAt
+    assertNotEarly(coldElapsedMs, limitMs, 'the cold turn')
     await closed(planner, 'cold tree cleanup')
     planner = undefined; port = undefined
     const coldPids = cold.pids()
@@ -170,10 +177,10 @@ try {
     // The handshake never completed, so no provider call happened: the failure is
     // ours to own and is typed as a local boot timeout, not a provider stall.
     assert.equal(coldResult[0]?.kind === 'error' && coldResult[0].error.code, 'PLANNER_BOOT_TIMEOUT')
-    await assertPrompt(coldElapsedMs, 2 * limitMs, `the deadline of ${limitMs} ms remains bounded in a cold start`)
+    await assertPrompt(coldElapsedMs, 2 * turnTimeoutMs, `the deadline of ${turnTimeoutMs} ms remains bounded in a cold start`)
     assert.equal(await finalRequestCount(), requestsOfReadyCase, 'cold blocked startup reaches no provider')
     assert.ok(!alive(coldPids.pid) && !alive(coldPids.workerPid), 'cold runtime and worker both reaped')
-    console.log('DSH READINESS COLD:', JSON.stringify({ providerRequests: 0, turnTimeoutMs: limitMs, elapsedMs: coldElapsedMs, code: 'PLANNER_BOOT_TIMEOUT', treeReaped: true }))
+    console.log('DSH READINESS COLD:', JSON.stringify({ providerRequests: 0, turnTimeoutMs, elapsedMs: coldElapsedMs, code: 'PLANNER_BOOT_TIMEOUT', treeReaped: true }))
     return true
   })
 

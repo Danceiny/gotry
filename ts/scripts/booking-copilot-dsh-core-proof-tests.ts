@@ -26,7 +26,15 @@ import {
 import { bookingDigest, type BookingActionCheckpoint, type BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import type { BookingCopilotTurn, BookingReadAction, BookingWorkspaceSnapshot } from '../src/booking-surface/contracts.ts'
 import { throwWithCleanupFailures } from './booking-copilot-cleanup-proof-helper.ts'
-import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, within, withGrowingLimit } from './busy-machine-helper.ts'
+import { assertNotEarly, assertPrompt, HANG_GUARD_MS, silentTurnLimits, UNHURRIED_PLANNER, within, withGrowingLimit } from './busy-machine-helper.ts'
+
+/**
+ * The real runs of this regression are given all the time they need. While they had the limits of a deployment, 5 s for a
+ * start and 12 s for a turn, they also noticed a runtime that had become too slow for these limits, by failing. This file
+ * asserts it instead, for each of its starts and right after it, while the machine is as busy as it was.
+ */
+const assertStartFits = (bootMs: number, which: string): Promise<void> =>
+  assertPrompt(bootMs, PLANNER_BOOT_BUDGET_MS, `${which} is over within the boot budget of a deployment`)
 
 const action = {
   schemaVersion: 'booking.surface',
@@ -288,7 +296,7 @@ try {
     onMetric: (metric) => plannerMetrics.push(metric),
   })
   const session = planner.plannerFactory(task)
-  const decisions = await session.next({ turn, task })
+  const decisions = await within(session.next({ turn, task }), 'the first turn')
   assert.equal(decisions.length, 1)
   assert.equal(decisions[0]?.kind, 'operation')
   if (decisions[0]?.kind !== 'operation') throw new Error('real dsh did not materialize a booking operation')
@@ -318,6 +326,8 @@ try {
   // the provider window it shares.
   assert.equal(plannerMetrics[0]?.bootMode, 'started', 'a turn that owns a fresh runtime reports its own boot')
   assert.ok(Number.isSafeInteger(plannerMetrics[0]?.bootMs) && plannerMetrics[0]!.bootMs! > 0, 'the turn records the measured initialize cost')
+  await assertStartFits(plannerMetrics[0]!.bootMs!, 'the first start of a real runtime')
+  await assertPrompt(plannerMetrics[0]!.elapsedMs, PLANNER_TURN_TIMEOUT_MS, 'a real turn, the start of its runtime included, is answered within the turn timeout of a deployment')
   // 0.2.0-rc.2 Messages 线型:system 不在 messages 里,是请求体顶层 system 字段。
   const firstSystem = requests[0]!.body.system
   assert.ok(typeof firstSystem === 'string' && firstSystem.length > 0, 'first model request carries a system message produced by dsh system-prompt')
@@ -348,7 +358,7 @@ try {
   // 0.2.0-rc.2 认证头随线型变化(authorization Bearer 或 x-api-key);断言凭据到达,不锁单一头部。
   assert.ok(requests[0]!.headers.authorization === 'Bearer fixture-model-key' || requests[0]!.headers['x-api-key'] === 'fixture-model-key', 'provider credential reaches the provider via the standard auth header')
   assert.ok(!JSON.stringify(requests).includes('must-not-enter-dsh'), 'BFF and portal credentials never enter the dsh model transport')
-  const proseDecisions = await session.next({ turn, task })
+  const proseDecisions = await within(session.next({ turn, task }), 'the turn that is answered in prose')
   assert.equal(proseDecisions[0]?.kind, 'error', 'assistant prose without a tool call never becomes a decision')
   const continuation: BookingCopilotTurn = {
     schemaVersion: 'booking.surface' as const, kind: 'action.receipt.continuation' as const, taskId: task.taskId, workspace,
@@ -357,7 +367,10 @@ try {
   }
   const continuationWorkspace = { ...workspace, revision: 1, results: { status: 'ready' as const, resultCount: 1 } }
   const boundContinuation = { ...continuation, workspace: continuationWorkspace }
-  const continuationDecisions = await session.next({ turn: boundContinuation, task: { ...task, revision: 1, workspaceSnapshot: continuationWorkspace, lastCompletedAction: completedCheckpoint(decisions[0].action, task.lastTurnId!), lastReceipt: continuation.kind === 'action.receipt.continuation' ? continuation.receipt : undefined } })
+  const continuationDecisions = await within(
+    session.next({ turn: boundContinuation, task: { ...task, revision: 1, workspaceSnapshot: continuationWorkspace, lastCompletedAction: completedCheckpoint(decisions[0].action, task.lastTurnId!), lastReceipt: continuation.kind === 'action.receipt.continuation' ? continuation.receipt : undefined } }),
+    'the turn that continues from a receipt',
+  )
   assert.deepEqual(continuationDecisions, [{ kind: 'terminal', terminal: { status: 'completed', summary: 'search_results_ready', factRefs: [] } }], 'real dsh materializes terminal status and summary from the authoritative receipt')
 
   // Real SDK/subprocess timeout proof: the user-visible decision deadline is
@@ -382,7 +395,8 @@ try {
   // This case measures a provider stall, after the SAME task-owned port has
   // completed real SDK initialize. Cold-start timeout is covered separately
   // by booking-copilot-dsh-readiness-proof.ts without relaxing this deadline.
-  const stalled = await withGrowingLimit(1_500, 'a real provider that is reached and then stalls', async (limitMs) => {
+  // An initialized runtime gets to its provider in a small part of the time that a start takes here.
+  const stalled = await withGrowingLimit(Math.max(1_000, plannerMetrics[0]!.bootMs!), 'a real provider that is reached and then stalls', async (limitMs) => {
     const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
     process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
     let realPort: DshPlannerRunPort
@@ -404,15 +418,14 @@ try {
     }
     stalledPort = realPort
     await within(realPort.warmup!(), 'the initialize of the stalled runtime')
-    const bootMs = realPort.bootObservation!()!.initializeMs
-    // An initialized runtime gets to its provider in a small part of the time its start took.
-    const turnTimeoutMs = Math.max(limitMs, bootMs)
+    await assertStartFits(realPort.bootObservation!()!.initializeMs, 'the start of the runtime that is to stall')
+    const limits = silentTurnLimits(limitMs)
     const children = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
     // The teardown is held back until the decision is there: a decision that waited for it would never come.
     let letTeardownGo!: () => void
     const teardownMayGo = new Promise<void>((resolve) => { letTeardownGo = resolve })
     const heldPort: DshPlannerRunPort = { ...realPort, close: async () => { await teardownMayGo; await realPort.close() } }
-    stalledPlanner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => heldPort, turnTimeoutMs })
+    stalledPlanner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => heldPort, ...limits })
     const request = { text: `STALL_PROVIDER_PROOF ${limitMs}` }
     const startedAt = Date.now()
     const decisions = await within(
@@ -420,12 +433,13 @@ try {
       'the decision of the stalled turn, without awaiting teardown',
     ).finally(letTeardownGo)
     const responseMs = Date.now() - startedAt
+    assertNotEarly(responseMs, limitMs, 'the stalled turn')
     const cleanupStartedAt = Date.now()
     await within(stalledPlanner.close(), 'the teardown of the stalled runtime')
     stalledPlanner = undefined
     const cleanupMs = Date.now() - cleanupStartedAt
     if (!stalledRequests.some((body) => body.includes(request.text))) return undefined
-    return { turnTimeoutMs, bootMs, children, decisions, responseMs, cleanupMs }
+    return { turnTimeoutMs: limits.turnTimeoutMs, children, decisions, responseMs, cleanupMs }
   })
   assert.equal(stalled.decisions[0]?.kind, 'error')
   assert.equal(stalled.decisions[0]?.kind === 'error' ? stalled.decisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
@@ -435,12 +449,6 @@ try {
     assert.ok(stalled.children.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
     assert.ok(stalled.children.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
   }
-
-  // The real runs of this regression are given all the time they need. While they had the limits of a deployment, 5 s for
-  // a start and 12 s for a turn, they also noticed a runtime that had become too slow for these limits, by failing. That
-  // is asserted here instead. Of the two real starts the faster one counts: a busy moment can hit one of them.
-  await assertPrompt(Math.min(plannerMetrics[0]!.bootMs!, stalled.bootMs), PLANNER_BOOT_BUDGET_MS, 'a real runtime starts within the boot budget of a deployment')
-  await assertPrompt(plannerMetrics[0]!.elapsedMs, PLANNER_TURN_TIMEOUT_MS, 'a real turn, the start of its runtime included, is answered within the turn timeout of a deployment')
 } catch (error) {
   bodyFailed = true
   bodyError = error

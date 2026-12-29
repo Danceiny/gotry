@@ -650,7 +650,7 @@ await check('T1 a turn the gate refuses is a typed, retryable refusal that start
   const session = planner.plannerFactory(task)
   const children = childCount()
   const directories = scratchDirs()
-  const decisions = await session.next({ task, turn: turnOf(task) })
+  const decisions = await within(session.next({ task, turn: turnOf(task) }), 'the turn that the gate refuses')
   const error = errorDecision(decisions)
   assert.equal(error.code, 'PLANNER_BOOT_ADMISSION_REFUSED')
   assert.equal(error.retryable, true)
@@ -664,7 +664,7 @@ await check('T1 a turn the gate refuses is a typed, retryable refusal that start
   assert.ok(metric.retryAfterMs! >= 1)
   assert.equal(metric.bootMs, undefined, 'no tree booted, so there is no boot to report')
   await held.close()
-  const again = await session.next({ task, turn: turnOf(task) })
+  const again = await within(session.next({ task, turn: turnOf(task) }), 'the same turn, retried')
   const code = errorCode(again)
   assert.notEqual(code, 'PLANNER_BOOT_ADMISSION_REFUSED', 'the retry was admitted')
   assert.notEqual(code, 'PLANNER_BOOT_TIMEOUT', 'and its tree came up: the turn reached the provider, which refuses every call')
@@ -679,7 +679,7 @@ await check('T2 a tree that is admitted and cannot come up is still a boot timeo
   // The boot budget has to end this turn, and before the stall budget and the turn's deadline do, however late the worker starts.
   const { planner, metrics } = await realPlanner({ bootAdmission: gate, dshBin: HANGING_RUNTIME, bootBudgetMs: 1_000, stallSoftBudgetMs: HANG_GUARD_MS })
   const task = taskOf('t2')
-  const decisions = await planner.plannerFactory(task).next({ task, turn: turnOf(task) })
+  const decisions = await within(planner.plannerFactory(task).next({ task, turn: turnOf(task) }), 'the turn whose runtime never comes up')
   const error = errorDecision(decisions)
   assert.equal(error.code, 'PLANNER_BOOT_TIMEOUT')
   assert.equal(error.retryable, true)
@@ -697,7 +697,7 @@ await check('T3 a turn whose own deadline passes while it waits for a slot is re
   const task = taskOf('t3')
   const children = childCount()
   const started = Date.now()
-  const decisions = await planner.plannerFactory(task).next({ task, turn: turnOf(task) })
+  const decisions = await within(planner.plannerFactory(task).next({ task, turn: turnOf(task) }), 'the turn whose deadline passes')
   const elapsed = Date.now() - started
   assert.equal(errorCode(decisions), 'PLANNER_BOOT_ADMISSION_REFUSED')
   assert.deepEqual(reasons, ['caller_aborted'], 'its own deadline ended the wait, not the wait budget of the gate')
@@ -795,7 +795,7 @@ await check('Q2 over real HTTP a turn waiting for a boot slot keeps its concurre
 
 await check('Q3 a turn the quota refuses never reaches the gate: it is a 429 with a retry hint while the gate has admitted nothing', async () => {
   warmup(false)
-  const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 30_000 })
+  const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: HANG_GUARD_MS })
   const held = await realPort({ bootAdmission: gate })
   const fleet = makeFleet(join(scratch, 'q3'), cleanups)
   const policy = { ...ROOMY, tenant: { ...ROOMY.tenant, concurrentTurns: 1 } }

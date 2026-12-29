@@ -13,7 +13,7 @@ const pid = (result.events[0] as { grandchildPid: number }).grandchildPid
 assert.ok(Number.isInteger(pid) && pid > 0, 'fixture reports its grandchild pid')
 const started = Date.now()
 await within(port.close(), 'the close of the port')
-await assertPrompt(Date.now() - started, 2_000, 'tree teardown is bounded')
+await assertPrompt(Date.now() - started, 1_000, 'tree teardown is bounded')
 await untilGone(pid, 'the TERM-resistant grandchild, reaped with its worker tree')
 assert.ok(existsSync(join(process.cwd(), 'node_modules/@deepseek-ai/dsh-subprocess-local')), 'proof uses installed dsh subprocess-local runtime')
 console.log('MANAGED DSH RUN PORT TREE PROOF: bounded close reaps TERM-resistant grandchild')
@@ -89,7 +89,7 @@ async function proveCloseRejectsPendingAndReapsTree(): Promise<void> {
     assert.strictEqual(port.close(), closePromise, 'repeated close returns the same cleanup promise')
     await assertPendingRejected(settledPromise, pending.length, 'caller close')
     await within(closePromise, 'caller close')
-    await assertPrompt(Date.now() - closeStarted, 2_000, 'caller close and pending rejection are bounded')
+    await assertPrompt(Date.now() - closeStarted, 1_000, 'caller close and pending rejection are bounded')
     await untilGone(pids.workerPid, 'the worker of the close case')
     await untilGone(pids.grandchildPid, 'the grandchild of the close case')
   } finally {

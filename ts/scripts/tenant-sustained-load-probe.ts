@@ -29,10 +29,10 @@
  *      cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke
  *
  * `--smoke` is the regression form (run-all §113): a handful of turns, correctness and zero leftovers only, never a
- * speed. That includes the planner's own time limits: 5 s for a tree to come up, 12 s for a turn, 2 s for a closed tree
- * to be gone and 3 s for a look at the process table are what a user is owed, and on a machine that is busy with other
- * work they would decide the run by speed. The smoke form raises them to a bound that only ends a hang; every other form
- * measures with the limits as shipped, is a manual run and is not part of the full regression.
+ * speed. That includes the planner's own time limits: 5 s for a tree to come up, 8 s for a run that says nothing, 12 s for
+ * a turn, 2 s for a closed tree to be gone and 3 s for a look at the process table are what a user is owed, and on a
+ * machine that is busy with other work they would decide the run by speed. The smoke form raises them to a bound that only
+ * ends a hang; every other form measures with the limits as shipped, is a manual run and is not part of the full regression.
  *
  * `--diagnose-retention` and `--heap-snapshot` are the two ways to ask what a run left in this process: the first
  * takes the `exit` listeners off at the very end and measures what that freed, the second writes a V8 heap snapshot

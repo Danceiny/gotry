@@ -325,7 +325,7 @@ cd ts && npx tsx --expose-gc scripts/tenant-capacity-probe.ts --real --repeats 5
 
 `--real` 拉起临时拓扑（一个 `mysql:8.4` 容器和宿主机上的 moto），在它上面测量，然后把两者都拆掉；运行自己的报告会说明留下了什么。`--smoke` 是回归形态：本地存储、很小的数字，只断言正确性（全部打开、句柄已归还、恢复后的账本含有所写的内容，从不断言速度）；它是全量回归的一部分，即 run-all §100，且从不启动容器。`--tenants`、`--sizes-mb`、`--repeats`、`--trees`、`--warmup`、`--only` 与 `--no-planner` 改变测量内容。探针只使用临时目录，从不触碰任何 state root。
 
-§2.8 的持续负载是第三个脚本。它的完整形态是手工运行，不属于回归；`--smoke` 是回归形态（run-all §113：寥寥几个轮次，只断言正确性与零残留，从不断言速度，不发任何超出回环的请求）。只有它不按出厂的时限运行：一棵树的启动（5 秒）、一轮（12 秒）、关闭后树的消失（2 秒）和看一眼进程表（3 秒）都放宽到 120 秒，只用来结束挂起，免得由机器的忙闲决定结果：
+§2.8 的持续负载是第三个脚本。它的完整形态是手工运行，不属于回归；`--smoke` 是回归形态（run-all §113：寥寥几个轮次，只断言正确性与零残留，从不断言速度，不发任何超出回环的请求）。只有它不按出厂的时限运行：一棵树的启动（5 秒）、不出声的 run（8 秒）、一轮（12 秒）、关闭后树的消失（2 秒）和看一眼进程表（3 秒）都放宽到 120 秒，只用来结束挂起，免得由机器的忙闲决定结果：
 
 ```bash
 cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --duration 600 --tenants 8 --orgs 2 --concurrency 2 --provider-latency-ms 1000 --json /tmp/aaas-sustained-load.json

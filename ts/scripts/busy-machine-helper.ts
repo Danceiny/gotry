@@ -9,9 +9,9 @@
  *                          sits it out, so it is long, and there is one of it.
  *   it is prompt           `assertPrompt`. Under the stated time it is prompt whatever the machine does. Over it, the
  *                          same machine says how much slower than an idle one it is, and that much more is allowed.
- *   the limit ends it, but `untilConclusive`, `withGrowingLimit`. The test needs a limit of the product to be reached,
- *   only once X is up      only not before something else is up. A run in which the limit came first proved nothing, and
- *                          is repeated: with twice the limit if the test sets it, as it is if the product fixes it.
+ *   the limit ends it, but `withGrowingLimit`. The test needs a limit of the product to be reached, only not before
+ *   only once X is up      something else is up. A run in which the limit came first says nothing about X, and is repeated
+ *                          with twice the limit. That a limit did not come early every run has to show: `assertNotEarly`.
  *
  * What a test can prove by the order of events it should prove that way, and use none of these.
  */
@@ -34,6 +34,12 @@ export const HANG_GUARD_MS = 120_000
  * `booking-copilot-dsh-core-proof-tests.ts`.
  */
 export const UNHURRIED_PLANNER = { bootBudgetMs: HANG_GUARD_MS, stallSoftBudgetMs: HANG_GUARD_MS, turnTimeoutMs: HANG_GUARD_MS, cleanupDeadlineMs: HANG_GUARD_MS }
+
+/**
+ * The limits of a planner turn that is to end because its run says nothing: after `silenceMs`, since the rest of the turn
+ * is too short for another run. With 1 s, the shortest that a planner takes by itself, it is what a turn of 1.5 s gets.
+ */
+export const silentTurnLimits = (silenceMs: number) => ({ stallSoftBudgetMs: silenceMs, turnTimeoutMs: silenceMs + 500 })
 
 /** Waits until `condition` holds. */
 export async function until(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
@@ -107,20 +113,27 @@ export async function assertPrompt(elapsedMs: number, idleBoundMs: number, what:
 }
 
 /**
- * Runs `attempt` until it answers something. `undefined` means: a limit of the product came before the thing it was to
- * interrupt was there, so that run says nothing about the product.
+ * Asserts that what a limit of `limitMs` is to end was not over sooner, which holds on a machine of any speed. A timer
+ * counts whole milliseconds, so it can be up to one of them early.
  */
-export async function untilConclusive<T>(what: string, attempt: () => Promise<T | undefined>): Promise<T> {
-  const deadline = Date.now() + HANG_GUARD_MS
-  while (Date.now() < deadline) {
-    const result = await attempt()
-    if (result !== undefined) return result
-  }
-  throw new Error(`the limit came first every time for ${HANG_GUARD_MS} ms: ${what}`)
+export function assertNotEarly(elapsedMs: number, limitMs: number, what: string): void {
+  assert.ok(elapsedMs >= limitMs - 1, `${what}: over after ${Math.round(elapsedMs)} ms, before its limit of ${limitMs} ms`)
 }
 
-/** The same for a limit that the test sets: every run gets twice the limit of the one before. */
-export function withGrowingLimit<T>(firstLimitMs: number, what: string, attempt: (limitMs: number) => Promise<T | undefined>): Promise<T> {
-  let limitMs = firstLimitMs / 2
-  return untilConclusive(what, () => attempt(limitMs *= 2))
+/** A longer limit would leave the hang guard around it too little time for everything else. */
+const LONGEST_LIMIT_MS = 0.75 * HANG_GUARD_MS
+
+/**
+ * Runs `attempt` with a limit that it sets in the product, and again with twice that limit as long as it answers
+ * `undefined`: the limit came before the thing it was to interrupt was there. In every run it is the limit that ends the
+ * product, so no run may be over before it. Without that, a limit that comes early would only look like a slow machine.
+ */
+export async function withGrowingLimit<T>(firstLimitMs: number, what: string, attempt: (limitMs: number) => Promise<T | undefined>): Promise<T> {
+  for (let limitMs = firstLimitMs; ; limitMs *= 2) {
+    const started = performance.now()
+    const result = await attempt(limitMs)
+    assertNotEarly(performance.now() - started, limitMs, what)
+    if (result !== undefined) return result
+    if (2 * limitMs > LONGEST_LIMIT_MS) throw new Error(`the limit came first every time, with ${limitMs} ms at last: ${what}`)
+  }
 }

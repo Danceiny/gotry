@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname, delimiter } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runDoctorChecks as diagnose } from '../capabilities/doctor.ts'
-import { HANG_GUARD_MS, assertPrompt, until, untilGone, withGrowingLimit } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, assertNotEarly, assertPrompt, until, untilGone, withGrowingLimit } from './busy-machine-helper.ts'
 
 const repoRoot = join(import.meta.dirname, '..', '..')
 const bootstrap = join(repoRoot, 'bin', 'gotry-bootstrap.js')
@@ -822,9 +822,14 @@ function spawnInner(fixture: ReturnType<typeof buildPkgFixture>, opts: { tty: bo
 function collectOutput(child: FixtureChild) {
   const stdoutRef = { s: '' }
   let stderr = ''
+  let onboardingLimitCameAt: number | undefined
   child.stdout!.on('data', (c: Buffer) => { stdoutRef.s += c.toString('utf8') })
-  child.stderr!.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
-  return { stdoutRef, getStderr: () => stderr }
+  child.stderr!.on('data', (c: Buffer) => {
+    stderr += c.toString('utf8')
+    // onboarding 的时限到了：inner 先写这一行，再发 TERM。
+    if (stderr.includes('onboarding child timeout after')) onboardingLimitCameAt ??= performance.now()
+  })
+  return { stdoutRef, getStderr: () => stderr, onboardingLimitCameAt: () => onboardingLimitCameAt }
 }
 
 function waitForChildCloseEvent(child: FixtureChild, ms: number) {
@@ -1250,9 +1255,6 @@ if (process.platform === 'win32') {
   console.log('21f. POSIX yes-path installer signal cleanup(parent SIGTERM during fake hbcli install → installer subtree reaped + no temp/process leftovers)OK')
 }
 
-// onboarding 的时限已经到过：inner 先写这一行，再发 TERM。
-const onboardingLimitPassed = (stderr: string) => stderr.includes('onboarding child timeout after')
-
 // 21g. POSIX yes 安装期间 onboarding timeout:outer grace 必须覆盖 bootstrap installer TERM+SIGKILL budget。
 //      时限必须到，但要晚于安装器子进程就绪；先到的那一轮什么也说明不了，时限加倍重来。
 if (process.platform === 'win32') {
@@ -1263,6 +1265,7 @@ if (process.platform === 'win32') {
   try {
     const fixture = buildPkgFixture(tmpRoot)
     const installer = addSleepingInstallerFixture(tmpRoot, fixture)
+    const started = performance.now()
     child = spawnInner(fixture, {
       tty: true,
       env: {
@@ -1273,7 +1276,7 @@ if (process.platform === 'win32') {
         GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: String(limitMs),
       },
     })
-    const { stdoutRef, getStderr } = collectOutput(child)
+    const { stdoutRef, getStderr, onboardingLimitCameAt } = collectOutput(child)
     const done = runFixture(child, 'exit', '21g')
     try {
       await waitForPrompt(child, stdoutRef, '21g')
@@ -1281,10 +1284,13 @@ if (process.platform === 'win32') {
       await waitForStdout(child, stdoutRef, '开始自动配置可安装项', '21g')
       await waitForFileText(child, installer.installerMarkerPath, 'stubborn-child-ready ', stdoutRef, '21g')
     } catch (error) {
-      if (onboardingLimitPassed(getStderr())) return undefined
-      throw error
+      const cameAt = onboardingLimitCameAt()
+      if (cameAt === undefined) throw error
+      assertNotEarly(cameAt - started, limitMs, '21g: onboarding')
+      return undefined
     }
     const res = await done
+    assertNotEarly((onboardingLimitCameAt() ?? 0) - started, limitMs, '21g: onboarding')
     const stderr = getStderr()
     assert.equal(res.timedOut, false, `21g: accepted install timeout 后应继续 web,不应整体超时\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
     assert.equal(res.exitCode, 0, `21g: accepted install timeout 后 inner 继续 web 应 exit 0\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
@@ -1324,19 +1330,23 @@ await withGrowingLimit(1_000, '21d: prompt 在 onboarding 时限之前出现', a
   let child: FixtureChild | null = null
   try {
     const fixture = buildPkgFixture(tmpRoot)
+    const started = performance.now()
     child = spawnInner(fixture, { tty: true, env: { GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: String(limitMs) } })
-    const { stdoutRef, getStderr } = collectOutput(child)
+    const { stdoutRef, getStderr, onboardingLimitCameAt } = collectOutput(child)
     // 超时后 prompted:false → runSummary 跑 detached doctor(持 stderr);用 'exit' + destroy 避免悬挂。
     const done = runFixture(child, 'exit', '21d')
     // 先观察到 prompt(证明 onboarding 真的进入了可 prompt 路径并在等输入)
     try {
       await waitForPrompt(child, stdoutRef, '21d')
     } catch (error) {
-      if (onboardingLimitPassed(getStderr())) return undefined
-      throw error
+      const cameAt = onboardingLimitCameAt()
+      if (cameAt === undefined) throw error
+      assertNotEarly(cameAt - started, limitMs, '21d: onboarding')
+      return undefined
     }
     // 不喂输入:时限一到 inner 就杀 onboarding 子,继续 web
     const res = await done
+    assertNotEarly((onboardingLimitCameAt() ?? 0) - started, limitMs, '21d: onboarding')
     const stdout = stdoutRef.s
     const stderr = getStderr()
     assert.equal(res.timedOut, false, `21d: 超时后应继续 web 并正常退出而非整体超时\nstderr:\n${stderr.slice(-1200)}`)

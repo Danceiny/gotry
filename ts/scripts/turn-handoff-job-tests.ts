@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { mock } from 'node:test'
 import { listArtifacts, readArtifact } from '../capabilities/artifacts.ts'
 import { apply } from '../src/index.ts'
-import { HANG_GUARD_MS, until, untilFile, withGrowingLimit, within } from './busy-machine-helper.ts'
+import { assertNotEarly, assertPrompt, HANG_GUARD_MS, until, untilFile, withGrowingLimit, within } from './busy-machine-helper.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'gotry-native-handoff-'))
 const ctx = new Context()
@@ -189,22 +189,23 @@ try {
   if (process.platform !== 'win32') {
     const pidFile = join(root, 'descendant.pid')
     const readyFile = join(root, 'descendant.ready')
+    const stopFile = join(root, 'planner.stopped-at')
     const lifecycle = pathToFileURL(join(import.meta.dirname, '..', '..', 'bin', 'gotry-process-liveness.js')).href
     const childCode = `const fs=require('node:fs');process.on('SIGTERM',()=>{});fs.writeFileSync(${JSON.stringify(readyFile)},'ready');setInterval(()=>{},1000)`
     writeFileSync(planner, `
       import {writeFileSync} from 'node:fs';
       import {spawnOwnedChild,terminateOwnedChild} from ${JSON.stringify(lifecycle)};
       let stopping=false;
-      process.on('SIGTERM',()=>{if(stopping)return;stopping=true;void terminateOwnedChild({child,groupPid}).then(()=>process.exit(143))});
+      process.on('SIGTERM',()=>{if(stopping)return;stopping=true;writeFileSync(${JSON.stringify(stopFile)},String(Date.now()));void terminateOwnedChild({child,groupPid}).then(()=>process.exit(143))});
       const {child,groupPid}=spawnOwnedChild(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:['ignore','inherit','inherit']});
       writeFileSync(${JSON.stringify(pidFile)},String(child.pid));
       setInterval(()=>{},1000);
     `)
     /** Ends one such job; `undefined` if its limit ran out before the stubborn child was up and known, which proves nothing. */
-    const endNestedJob = async (mode: 'timeout' | 'cancel'): Promise<true | undefined> => {
-      rmSync(readyFile, { force: true })
-      rmSync(pidFile, { force: true })
+    const endNestedJob = async (mode: 'timeout' | 'cancel', limitMs = 0): Promise<true | undefined> => {
+      for (const file of [readyFile, pidFile, stopFile]) rmSync(file, { force: true })
       const nestedTicket = await writeTurnHandoffTicket(root, `nested ${mode}`, { workspaceCwd: root })
+      const startedAt = Date.now()
       const nestedJob = await startTurnHandoffJob(ctx, nestedTicket, owner, root)
       if (mode === 'cancel') {
         await untilFile(readyFile, 'the detached stubborn child')
@@ -212,6 +213,7 @@ try {
         jobs.kill(JobId(nestedJob.jobId!), owner.id)
       }
       const terminal = await jobs.wait(JobId(nestedJob.jobId!), HANG_GUARD_MS, owner.id)
+      const endedAt = Date.now()
       const childWasUp = existsSync(readyFile)
       const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0
       if (pid > 0) {
@@ -229,9 +231,17 @@ try {
       const view = (await listTurnHandoffTickets(root)).find(item => item.id === nestedTicket.id)!
       assert.equal(view.status, 'failed')
       assert.match(view.error!, mode === 'cancel' ? /cancelled/ : /timed out/)
-      return (childWasUp && pid > 0) || undefined
+      if (!childWasUp || pid === 0) return undefined
+      if (mode === 'timeout') {
+        // The planner is told to stop when its limit is over. The rest is the collector's, and has to fit into the 12 s
+        // that the job gives it (above).
+        const stoppedAt = Number(readFileSync(stopFile, 'utf8'))
+        assertNotEarly(stoppedAt - startedAt, limitMs, 'the planner')
+        await assertPrompt(endedAt - stoppedAt, 12_000, 'the collector cleans up after its planner and settles the ticket')
+      }
+      return true
     }
-    await withGrowingLimit(1_000, 'a planner limit that ends a stubborn child', limitMs => withPlannerLimit(limitMs, () => endNestedJob('timeout')))
+    await withGrowingLimit(1_000, 'a planner limit that ends a stubborn child', limitMs => withPlannerLimit(limitMs, () => endNestedJob('timeout', limitMs)))
     assert.equal(await endNestedJob('cancel'), true, 'the cancelled job had its stubborn child up and known')
   }
 
