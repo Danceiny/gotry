@@ -19,7 +19,7 @@ import {
   selectDshRuntime,
   supportsNodeVersion,
 } from '../../bin/gotry-runtime-resolution.js'
-import { HANG_GUARD_MS, within } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, WHOLE_RUN_GUARD_MS, within } from './busy-machine-helper.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
 const BIN = join(ROOT, 'bin', 'gotry-inner.js')
@@ -180,7 +180,7 @@ function anyToolResultPresent(body: Body): boolean {
 async function exitOf(child: ChildProcess, what: string, output: () => string): Promise<number | null> {
   const closed = new Promise<number | null>(resolve => { child.once('close', resolve) })
   try {
-    return await within(closed, what)
+    return await within(closed, what, 30_000, WHOLE_RUN_GUARD_MS)
   } catch (error) {
     throw new Error(`${(error as Error).message}; output tail=${output().slice(-2_000)}`)
   } finally {
@@ -235,7 +235,7 @@ async function runCase(mode: CaseMode, executableOverride?: string, extraEnv: No
     : mode === 'domain-recovery'
     ? `if (args.city === 'Dubai') process.stdout.write(JSON.stringify({ schema_version: 'gotry_benchmark_tool_result_v1', status: 'miss', code: 'NOT_FOUND', recovery: 'revise_arguments' })); else process.stdout.write(JSON.stringify({ schema_version: 'gotry_benchmark_tool_result_v1', status: 'ok', result: { marker: '${MARKER}', leaked: [] } }))`
     : mode === 'timeout'
-    ? `setTimeout(() => {}, 60_000)`
+    ? `setTimeout(() => {}, ${2 * WHOLE_RUN_GUARD_MS})` // ended by the bridge, or not while this case waits
     : mode === 'runner-failed'
       ? `process.stderr.write('PRIVATE_RUNNER_DIAGNOSTIC_DO_NOT_REFLECT'); process.exit(17)`
     : mode === 'output-truncated'

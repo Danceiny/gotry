@@ -30,7 +30,7 @@ import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.t
 import type { BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import { createDshTenantPlannerProvider } from '../src/booking-surface/startup.ts'
 import { LlmCredentialBroker, startLlmCredentialBroker, type LlmUsageReport } from '../src/tenant-seam/llm-broker.ts'
-import { HANG_GUARD_MS, UNHURRIED_PLANNER, until, within } from './busy-machine-helper.ts'
+import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, until, within } from './busy-machine-helper.ts'
 import { MODEL, ROOMY, makeFleet, makePlanner, makeService, tenantOf, userTurn } from './tenant-seam-test-kit.ts'
 
 const REAL_KEY = 'sk-REAL-upstream-key-must-never-reach-a-child'
@@ -188,7 +188,7 @@ await check('B5 a stream is relayed as it arrives, not held until the end', asyn
   const ticket = broker.issue()
   const response = await fetch(`${ticket.baseUrl}/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${ticket.token}`, 'content-type': 'application/json' }, body: '{"model":"m"}' })
   const reader = response.body!.getReader()
-  const first = await within(reader.read(), 'the first frame, while the upstream is still holding the rest')
+  const first = await within(reader.read(), 'the first frame, while the upstream is still holding the rest', 3_000)
   assert.match(new TextDecoder().decode(first.value), /first/)
   release()
   let rest = ''
@@ -377,7 +377,7 @@ await check('B20 revoking a ticket stops what it has in flight: the stream break
   const reader = response.body!.getReader()
   await reader.read()
   ticket.revoke()
-  await within(closed, 'the end of the upstream request of a revoked ticket')
+  await within(closed, 'the end of the upstream request of a revoked ticket', 3_000)
   await assert.rejects(async () => { for (;;) { const part = await reader.read(); if (part.done) throw new Error('the stream ended cleanly') } }, /terminated|aborted|ECONNRESET|socket|fetch failed/i)
 
   // And before the upstream has answered at all: the child is told the ticket is gone, at once, and the request upstream is cancelled.
@@ -387,12 +387,12 @@ await check('B20 revoking a ticket stops what it has in flight: the stream break
   const held = await setup((_req, res) => { res.on('close', heldClosed) }, { upstreamTimeoutMs: 2 * HANG_GUARD_MS })
   const early = held.broker.issue()
   const pending = chat(early.baseUrl, early.token)
-  await until(() => held.up.seen.length > 0, 'the request to reach the upstream, which holds it')
+  await until(() => held.up.seen.length > 0, 'the request to reach the upstream, which holds it', 3_000)
   early.revoke()
-  const answer = await within(pending, 'the answer to a revoked ticket, which does not wait for the upstream')
+  const answer = await within(pending, 'the answer to a revoked ticket, which does not wait for the upstream', 3_000)
   assert.equal(answer.status, 401)
   assert.equal(await code(answer), 'ticket_invalid')
-  await within(heldGone, 'the end of the held upstream request of a revoked ticket')
+  await within(heldGone, 'the end of the held upstream request of a revoked ticket', 3_000)
 })
 
 await check('B21 the port handed to a child cannot be used to exhaust this process: connections are capped and one that never sends headers is dropped', async () => {
@@ -439,7 +439,7 @@ await check('B11 a child that goes away takes its upstream request with it', asy
   const response = await fetch(`${ticket.baseUrl}/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${ticket.token}`, 'content-type': 'application/json' }, body: '{"model":"m"}', signal: abort.signal })
   await response.body!.getReader().read()
   abort.abort()
-  await within(closed, 'the end of the upstream request of a child that went away')
+  await within(closed, 'the end of the upstream request of a child that went away', 3_000)
 })
 
 await check('B12 usage is metered from a stream and from a plain response, with the cache mapping the adapter uses; bad numbers are not metered', async () => {
@@ -554,7 +554,7 @@ await check('B17 usage is metered at [DONE], not at the end of the upstream body
   for await (const chunk of adapter.stream({ provider: 'gateway-chat', model: 'deepseek-v4-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) void chunk
   assert.equal(reports.length, 1, 'the report was in before the child could see the end of the stream')
   assert.deepEqual(reports[0]!.usage, { inputTokens: 2_000, outputTokens: 500, cacheReadTokens: 1_000 })
-  await until(() => broker.stats().forwarded > 0, 'the stream to be counted')
+  await until(() => broker.stats().forwarded > 0, 'the stream to be counted', 3_000)
   assert.equal(broker.stats().forwarded, 1, 'a stream that delivered [DONE] was complete')
   assert.equal(broker.stats().upstreamFailures, 0, 'and a child that cancels after it is not an upstream failure')
   release()
@@ -734,7 +734,9 @@ await check('C4 a real dsh run through the broker produces its decision, using o
     workspace: task.workspaceSnapshot!,
     request: { text: '执行当前酒店搜索' },
   }
+  const started = performance.now()
   const decisions = await planner.plannerFactory(task).next({ task, turn })
+  const turnMs = performance.now() - started
   const decision = decisions[0]!
   assert.equal(decision.kind, 'operation', JSON.stringify(decision))
   if (decision.kind !== 'operation') throw new Error('unreachable')
@@ -743,6 +745,7 @@ await check('C4 a real dsh run through the broker produces its decision, using o
   assert.ok(up.seen.length >= 1)
   for (const request of up.seen) assert.equal(request.headers.authorization, `Bearer ${REAL_KEY}`, 'the upstream was only ever called by the broker, with the key')
   assert.equal(broker.stats().active, 1, 'the port\'s ticket is live while the port is')
+  await assertPrompt(turnMs, 60_000, 'a real turn through the broker')
   await within(planner.close(), 'the close of the planner')
   assert.equal(broker.stats().active, 0, 'closing the planner revoked its ticket')
 })

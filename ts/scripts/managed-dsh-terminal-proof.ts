@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.ts'
 import { ManagedDshCleanupError } from '../src/booking-surface/managed-dsh-cleanup-diagnostic.ts'
-import { assertPrompt, HANG_GUARD_MS, untilFile, untilGone, within } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, untilFile, untilGone, within } from './busy-machine-helper.ts'
 
 type Outcome =
   | { status: 'fulfilled'; value: unknown }
@@ -25,10 +25,7 @@ function observe<T>(promise: Promise<T>): Promise<Outcome> {
 
 /** A close has to settle, and it has to be prompt: within the 1 s that `graceMs: 50` stands for, on an idle machine. The ports get a long deadline of their own, so that it is decided here. */
 async function promptClose<T>(promise: Promise<T>, label: string): Promise<T> {
-  const started = Date.now()
-  const value = await within(promise, label)
-  await assertPrompt(Date.now() - started, 1_000, label)
-  return value
+  return await within(promise, label, 1_000)
 }
 
 function reasonMessage(reason: unknown): string {
@@ -36,7 +33,7 @@ function reasonMessage(reason: unknown): string {
 }
 
 async function rejectedWith(promise: Promise<Outcome>, expected: string, label: string): Promise<void> {
-  const outcome = await within(promise, label)
+  const outcome = await within(promise, label, 1_500)
   assert.equal(outcome.status, 'rejected', `${label}: promise must reject`)
   const message = reasonMessage(outcome.reason)
   assert.equal(message, expected, `${label}: stable public error`)
@@ -84,12 +81,12 @@ async function proveNaturalExitRejectsNewRequests(): Promise<void> {
         MANAGED_DSH_FIXTURE_EXIT_CODE: '23',
       },
     })
-    await untilFile(pidFile, 'the worker that exits by itself')
+    await untilFile(pidFile, 'the worker that exits by itself', 1_000)
 
     const oldPending = observe(port.run('terminal exit pending run', { sessionId: 'managed-dsh-terminal-exit-old' }))
-    await untilFile(requestFile, 'the request to reach the worker', '1')
+    await untilFile(requestFile, 'the request to reach the worker', 1_000, '1')
     await rejectedWith(oldPending, 'managed DSH worker exited', 'natural exit pending run')
-    const status = JSON.parse(await untilFile(statusFile, 'the exit status of the worker')) as { exitCode: number | null; signal: string | null; stderr: string }
+    const status = JSON.parse(await untilFile(statusFile, 'the exit status of the worker', 1_000)) as { exitCode: number | null; signal: string | null; stderr: string }
     assert.equal(status.exitCode, 23, 'fixture naturally exits with code 23')
     assert.equal(status.signal, null, 'fixture natural exit has no signal')
     assert.ok(status.stderr.length <= 128, 'fixture stderr evidence is bounded')
@@ -126,7 +123,7 @@ async function proveExplicitCloseIsBoundedAndIdempotent(): Promise<void> {
         MANAGED_DSH_FIXTURE_REQUEST_FILE: requestFile,
       },
     })
-    const pids = JSON.parse(await untilFile(pidFile, 'the worker to be closed')) as { workerPid: number; grandchildPid: number | null }
+    const pids = JSON.parse(await untilFile(pidFile, 'the worker to be closed', 1_000)) as { workerPid: number; grandchildPid: number | null }
     assert.ok(Number.isInteger(pids.workerPid) && Number.isInteger(pids.grandchildPid), 'fixture reports worker tree')
 
     const pending = [
@@ -134,7 +131,7 @@ async function proveExplicitCloseIsBoundedAndIdempotent(): Promise<void> {
       observe(port.run('terminal close second run', { sessionId: 'managed-dsh-terminal-close-2' })),
       observe(port.warmup()),
     ]
-    await untilFile(requestFile, 'three requests to reach the worker', '3')
+    await untilFile(requestFile, 'three requests to reach the worker', 1_000, '3')
 
     const closePromise = port.close()
     const repeatedClosePromise = port.close()
@@ -149,8 +146,8 @@ async function proveExplicitCloseIsBoundedAndIdempotent(): Promise<void> {
 
     await rejectedWith(observe(port.run('terminal close post run', { sessionId: 'managed-dsh-terminal-close-new' })), 'managed DSH run port is closed', 'explicit close new run')
     await rejectedWith(observe(port.warmup()), 'managed DSH run port is closed', 'explicit close new warmup')
-    await untilGone(pids.workerPid, 'the closed worker')
-    await untilGone(pids.grandchildPid!, 'the grandchild of the closed worker')
+    await untilGone(pids.workerPid, 'the closed worker', 1_000)
+    await untilGone(pids.grandchildPid!, 'the grandchild of the closed worker', 1_000)
   } finally {
     await cleanup(port)
     rmSync(root, { recursive: true, force: true })
@@ -170,16 +167,16 @@ async function proveSignalTerminationRejectsPending(): Promise<void> {
       cleanupDeadlineMs: HANG_GUARD_MS,
       env: { ...process.env, MANAGED_DSH_FIXTURE_PID_FILE: pidFile, MANAGED_DSH_FIXTURE_REQUEST_FILE: requestFile },
     })
-    const pids = JSON.parse(await untilFile(pidFile, 'the worker to be killed')) as { workerPid: number; grandchildPid: number | null }
+    const pids = JSON.parse(await untilFile(pidFile, 'the worker to be killed', 1_000)) as { workerPid: number; grandchildPid: number | null }
     assert.ok(Number.isInteger(pids.workerPid) && Number.isInteger(pids.grandchildPid), 'signal fixture reports its worker tree')
     const oldPending = observe(port.run('terminal signal pending run', { sessionId: 'managed-dsh-terminal-signal-old' }))
-    await untilFile(requestFile, 'the request to reach the worker', '1')
+    await untilFile(requestFile, 'the request to reach the worker', 1_000, '1')
 
     // Kill the real child from outside the port. This exercises the SDK's
     // signal-shaped done resolution, rather than ManagedDshRunPort.close().
     process.kill(pids.workerPid, 'SIGKILL')
     await rejectedWith(oldPending, 'managed DSH worker exited', 'signal exit pending run')
-    await untilGone(pids.workerPid, 'the killed worker')
+    await untilGone(pids.workerPid, 'the killed worker', 1_000)
     await rejectedBeforeNextImmediate(observe(port.run('terminal signal post run', { sessionId: 'managed-dsh-terminal-signal-new' })), 'managed DSH worker exited', 'signal exit new run')
     await rejectedBeforeNextImmediate(observe(port.warmup()), 'managed DSH worker exited', 'signal exit new warmup')
 
@@ -187,7 +184,7 @@ async function proveSignalTerminationRejectsPending(): Promise<void> {
     const repeatedClosePromise = port.close()
     assert.strictEqual(repeatedClosePromise, closePromise, 'signal exit repeated close returns one cleanup promise')
     assert.equal((await promptClose(observe(closePromise), 'signal exit close')).status, 'fulfilled', 'signal exit close succeeds')
-    await untilGone(pids.grandchildPid!, 'the grandchild of the killed worker')
+    await untilGone(pids.grandchildPid!, 'the grandchild of the killed worker', 1_000)
   } finally {
     await cleanup(port)
     rmSync(root, { recursive: true, force: true })

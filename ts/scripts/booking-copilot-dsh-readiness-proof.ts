@@ -101,7 +101,7 @@ try {
     let warmup: 'running' | 'ready' | 'failed' = 'running'
     const warming = readyPort.warmup!().then(() => { warmup = 'ready' }, (error: unknown) => { warmup = 'failed'; throw error })
     void warming.catch(() => undefined) // the await below owns setup failure reporting
-    await until(() => ready.pids() !== undefined || warmup !== 'running', 'the real dsh to enter its startup gate')
+    await until(() => ready.pids() !== undefined || warmup !== 'running', 'the real dsh to enter its startup gate', 5_000)
     assert.notEqual(warmup, 'ready', 'warmup must not report ready before the real runtime starts and initializes')
     evidence = { ...ready.pids(), providerRequests: requests.length }
     assert.equal(requests.length, requestsBefore, 'initialize never consumes a provider call')
@@ -109,7 +109,7 @@ try {
     await sleep(1_800)
     assert.notEqual(warmup, 'ready', 'startup gate still prevents false readiness after 1800ms')
     writeFileSync(ready.release, 'release')
-    await within(warming, 'runtime initialize')
+    await within(warming, 'runtime initialize', 10_000)
     assert.equal(requests.length, requestsBefore, 'completed warmup still makes zero model calls')
     const readyPids = ready.pids()!
     assert.ok(alive(readyPids.pid) && alive(readyPids.workerPid), 'both owned processes are alive after initialize')
@@ -224,7 +224,7 @@ try {
   const failedBin = join(root, 'failed-dsh.mjs')
   writeFileSync(failedBin, `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(failedMarker)}, JSON.stringify({pid:process.pid,workerPid:process.ppid,exitCode:23,signal:null}))\nprocess.stderr.write('PRIVATE_FIXTURE_DIAGNOSTIC');process.exit(23)\n`)
   port = await realPort({ dshBin: failedBin, bootBudgetMs: HANG_GUARD_MS }) // it is the runtime that ends this start, not its budget
-  await assert.rejects(within(port.warmup!(), 'failed initialize'), { message: 'HARNESS_START_FAILED' })
+  await within(assert.rejects(port.warmup!(), { message: 'HARNESS_START_FAILED' }), 'failed initialize', 5_000)
   const failed = JSON.parse(readFileSync(failedMarker, 'utf8')) as { pid: number; workerPid: number; exitCode: number; signal: null }
   assert.equal(failed.exitCode, 23)
   assert.equal(failed.signal, null)
@@ -304,13 +304,13 @@ try {
     for (let index = 1; index <= bootSampleCount; index += 1) {
       const samplePort = await createRealRunPort({ stateRoot: root, env, maxTokens: 512 })
       try {
-        await within(samplePort.warmup!(), `boot sample ${index} initialize`)
+        await within(samplePort.warmup!(), `boot sample ${index} initialize`, 30_000)
         const observation = samplePort.bootObservation?.()
         assert.ok(observation, `boot sample ${index} must observe its initialize handshake`)
         assert.equal(observation.mode, 'started', `boot sample ${index} boots a fresh worker`)
         samples.push(observation.initializeMs)
       } finally {
-        await within(samplePort.close(), `boot sample ${index} cleanup`)
+        await within(samplePort.close(), `boot sample ${index} cleanup`, 10_000)
       }
     }
     const sorted = [...samples].sort((left, right) => left - right)

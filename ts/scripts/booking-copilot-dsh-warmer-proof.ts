@@ -72,7 +72,7 @@ try {
   // close proof observes both independent worker/runtime trees.
   warmup = port.warmup!()
   void warmup.catch(() => undefined)
-  await until(() => readdirSync(markerDir).length >= 2, 'both real dsh startup gates to start')
+  await until(() => readdirSync(markerDir).length >= 2, 'both real dsh startup gates to start', 5_000)
   gatePids = readdirSync(markerDir).map((name) => JSON.parse(readFileSync(join(markerDir, name), 'utf8')) as { pid: number; workerPid: number })
   assert.equal(gatePids.length, 2, 'default warmer and actual port each started one runtime')
   assert.equal(requests.length, 0, 'blocked initialize made no provider requests')
@@ -84,7 +84,7 @@ try {
   await assertPrompt(Date.now() - closeStarted, 5_000, 'port close remains bounded')
   assert.ok(gatePids.every(({ pid, workerPid }) => !alive(pid) && !alive(workerPid)), 'close reaps both blocked runtime trees before returning')
   await assert.rejects(
-    within(warmup!, 'actual port warmup after close'),
+    within(warmup!, 'actual port warmup after close', 1_000),
     /managed DSH run port closed/,
     'close rejects the in-flight actual-port warmup',
   )

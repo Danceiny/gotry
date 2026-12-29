@@ -358,7 +358,8 @@ try {
   // 0.2.0-rc.2 认证头随线型变化(authorization Bearer 或 x-api-key);断言凭据到达,不锁单一头部。
   assert.ok(requests[0]!.headers.authorization === 'Bearer fixture-model-key' || requests[0]!.headers['x-api-key'] === 'fixture-model-key', 'provider credential reaches the provider via the standard auth header')
   assert.ok(!JSON.stringify(requests).includes('must-not-enter-dsh'), 'BFF and portal credentials never enter the dsh model transport')
-  const proseDecisions = await within(session.next({ turn, task }), 'the turn that is answered in prose')
+  const proseDecisions = await within(session.next({ turn, task }), 'the turn that is answered in prose', PLANNER_TURN_TIMEOUT_MS)
+  await assertStartFits(plannerMetrics[1]!.bootMs!, 'the start of the runtime of the second turn')
   assert.equal(proseDecisions[0]?.kind, 'error', 'assistant prose without a tool call never becomes a decision')
   const continuation: BookingCopilotTurn = {
     schemaVersion: 'booking.surface' as const, kind: 'action.receipt.continuation' as const, taskId: task.taskId, workspace,
@@ -370,7 +371,9 @@ try {
   const continuationDecisions = await within(
     session.next({ turn: boundContinuation, task: { ...task, revision: 1, workspaceSnapshot: continuationWorkspace, lastCompletedAction: completedCheckpoint(decisions[0].action, task.lastTurnId!), lastReceipt: continuation.kind === 'action.receipt.continuation' ? continuation.receipt : undefined } }),
     'the turn that continues from a receipt',
+    PLANNER_TURN_TIMEOUT_MS,
   )
+  await assertStartFits(plannerMetrics[2]!.bootMs!, 'the start of the runtime of the third turn')
   assert.deepEqual(continuationDecisions, [{ kind: 'terminal', terminal: { status: 'completed', summary: 'search_results_ready', factRefs: [] } }], 'real dsh materializes terminal status and summary from the authoritative receipt')
 
   // Real SDK/subprocess timeout proof: the user-visible decision deadline is
@@ -457,7 +460,7 @@ try {
 await throwWithCleanupFailures(bodyFailed, bodyError, [
   async () => { if (stalledPlanner) await within(stalledPlanner.close(), 'the cleanup of the stalled planner') },
   async () => { if (stalledPort) await within(stalledPort.close(), 'the cleanup of the stalled port') },
-  async () => { if (planner) await within(planner.close(), 'the cleanup of the planner') },
+  async () => { if (planner) await within(planner.close(), 'the cleanup of the planner', 3_000) },
   async () => {
     modelServer.closeAllConnections()
     await new Promise<void>((resolve, reject) => modelServer.close((error) => error ? reject(error) : resolve()))

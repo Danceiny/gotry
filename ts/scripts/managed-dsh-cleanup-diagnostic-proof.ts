@@ -70,7 +70,7 @@ async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<voi
       assert.ok(diagnostic.processGroup.liveMemberCount! >= 1)
       assert.equal(managedDshGroupIsQuiescent(diagnostic.processGroup), false)
     }
-    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'actual runtime still reaps the worker tree')
+    assert.equal(await within(waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), 'the end of the worker tree', 2_000), true, 'actual runtime still reaps the worker tree')
     if (process.platform !== 'win32') assert.throws(() => process.kill(descendant, 0), 'grandchild is reaped')
     console.log(`MANAGED DSH CLEANUP DIAGNOSTIC: ${kind} observation preserves ${diagnostic.role} identity and actual tree teardown`)
   } finally {
@@ -146,7 +146,7 @@ async function proveRealGroupClassification(): Promise<void> {
     await until(async () => {
       group = await snapshotManagedDshGroup(holder.pid!, anchor)
       return group.status === 'observed' && group.zombieMemberCount! >= 1
-    }, 'the real group to hold a zombie')
+    }, 'the real group to hold a zombie', 2_000)
     assert.equal(group!.status, 'observed')
     assert.equal(group!.classification, 'has-live-members', 'a live member holding a zombie is not zombie-only')
     assert.ok(group!.liveMemberCount! >= 1 && group!.zombieMemberCount! >= 1, 'the real group holds one live holder and one real zombie')
@@ -193,7 +193,7 @@ async function proveCloseVerdict(classification: 'zombie-only' | 'empty' | 'has-
       await closing
     }
     assert.ok(Number.isInteger(observedPgid) && observedPgid! > 0, 'the verdict observer receives the owned worker identity')
-    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'the real runtime still reaps the tree in every verdict case')
+    assert.equal(await within(waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), 'the end of the worker tree', 2_000), true, 'the real runtime still reaps the tree in every verdict case')
   } finally {
     handle.waitForExit = waitForExit
     handle.terminate()

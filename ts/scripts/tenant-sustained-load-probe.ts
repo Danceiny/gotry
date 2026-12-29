@@ -28,11 +28,12 @@
  *        [--diagnose-retention] [--heap-snapshot <file>]
  *      cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke
  *
- * `--smoke` is the regression form (run-all §113): a handful of turns, correctness and zero leftovers only, never a
- * speed. That includes the planner's own time limits: 5 s for a tree to come up, 8 s for a run that says nothing, 12 s for
- * a turn, 2 s for a closed tree to be gone and 3 s for a look at the process table are what a user is owed, and on a
- * machine that is busy with other work they would decide the run by speed. The smoke form raises them to a bound that only
- * ends a hang; every other form measures with the limits as shipped, is a manual run and is not part of the full regression.
+ * `--smoke` is the regression form (run-all §113): a handful of turns, correctness and zero leftovers. It does not run
+ * with the planner's own time limits: 5 s for a tree to come up, 8 s for a run that says nothing, 12 s for a turn, 2 s for
+ * a closed tree to be gone and 3 s for a look at the process table are what a user is owed, and on a machine that is busy
+ * with other work they would decide the run by speed. The smoke form raises them to a bound that only ends a hang, and
+ * then checks that every start and every turn kept to its limit, allowing for how slow the machine is. Every other form
+ * measures with the limits as shipped, is a manual run and is not part of the full regression.
  *
  * `--diagnose-retention` and `--heap-snapshot` are the two ways to ask what a run left in this process: the first
  * takes the `exit` listeners off at the very end and measures what that freed, the second writes a V8 heap snapshot
@@ -50,7 +51,7 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { BOOKING_SURFACE_SCHEMA_SHA256, BOOKING_SURFACE_SCHEMA_VERSION } from '../src/booking-surface/contracts.ts'
-import type { DshPlannerTurnMetric } from '../src/booking-surface/dsh-planner.ts'
+import { PLANNER_BOOT_BUDGET_MS, PLANNER_TURN_TIMEOUT_MS, type DshPlannerTurnMetric } from '../src/booking-surface/dsh-planner.ts'
 import type { BookingPlannerSession, BookingPlannerSessionFactory } from '../src/booking-surface/runtime.ts'
 import { startBookingCopilotServer } from '../src/booking-surface/server.ts'
 import { createDshTenantPlannerProvider } from '../src/booking-surface/startup.ts'
@@ -65,7 +66,7 @@ import { DirDurableStore } from '../src/tenant-state/durable-store.ts'
 import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
 import { ObservabilityHub } from '../src/tenant-state/observability.ts'
 import { TenantRouter } from '../src/tenant-state/tenant-router.ts'
-import { UNHURRIED_PLANNER } from './busy-machine-helper.ts'
+import { assertPrompt, UNHURRIED_PLANNER } from './busy-machine-helper.ts'
 import { sseEvents, unhurriedPlannerLimits, userTurn, type Reply } from './tenant-seam-test-kit.ts'
 
 // Every managed port registers a process-exit hook on this process and nothing removes it (see the report's
@@ -681,6 +682,8 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
   /** When the measured load started; the load samples are counted from here. */
   let loadStartedAt: number | null = null
   const stopLoad = (): void => { if (running) { running = false; stopController.abort() } }
+  /** The regression form raises the limits of a start and of a turn; here is what went over them all the same. */
+  const tooSlow: string[] = []
 
   async function oneTurn(spec: TenantSpec, warmup: boolean): Promise<TurnRecord> {
     const index = turnCounter++
@@ -715,6 +718,12 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
     record.completedAt = performance.now()
     record.totalMs = Math.round(record.completedAt - record.requestedAt)
     if (record.outcome === 'expected') firstTurnDone.add(spec.label)
+    if (config.mode === 'smoke') {
+      try {
+        await assertPrompt(record.metric?.bootMs ?? 0, PLANNER_BOOT_BUDGET_MS, `the start of ${key}`)
+        await assertPrompt(record.metric?.elapsedMs ?? 0, PLANNER_TURN_TIMEOUT_MS, `the turn ${key}`)
+      } catch (error) { tooSlow.push((error as Error).message) }
+    }
     return record
   }
 
@@ -896,7 +905,7 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
   // spill directory of the subprocess runtime, the runner's own caches) — none of which grows with turns.
   const cleanupClean = residualProcesses <= baselineTree.processes && residualTree.portTrees === 0 && brokerBeforeClose.active === 0
     && scratchAtEnd.plannerScratch === 0 && rootRemoved && shutdownFailures.length === 0
-  // The regression form asserts correctness and zero leftovers, never a speed: what each check says is in its name.
+  // The regression form asserts correctness and zero leftovers: what each check says is in its name.
   const smokeChecks: Array<{ name: string; ok: boolean; detail: string }> = config.mode === 'smoke' ? [
     { name: 'every turn ended as the expected typed decision', ok: served.length === measured.length && measured.length > 0, detail: `${served.length}/${measured.length}` },
     { name: 'the real port called the stub once per turn, through the real broker', ok: stub.requests.length === served.length && stub.requests.every((request) => request.taskKey !== null) && stub.refused.length === 0 && brokerBeforeClose.forwarded === stub.requests.length, detail: `${stub.requests.length} requests, ${brokerBeforeClose.forwarded} forwarded, ${stub.requests.filter((request) => request.taskKey === null).length} unattributed` },
@@ -904,6 +913,7 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
     { name: 'every tenant ledger holds the decision rows of its turns', ok: specs.every((spec) => (ledgerRows.get(spec.label)?.decisionRows ?? 0) >= config.turnsPerTenant), detail: JSON.stringify(Object.fromEntries(ledgerRows)) },
     { name: 'the boot gate admitted every turn and refused none', ok: (gateAtEnd?.refused ?? 0) === 0 && served.every((record) => record.portsAdmitted === 1), detail: `admitted ${gateAtEnd?.admitted ?? 0}, refused ${gateAtEnd?.refused ?? 0}` },
     { name: 'every turn measured a handshake, a provider call and metered usage', ok: served.every((record) => record.metric !== null && record.providerCalls === 1 && record.usageReports >= 1), detail: `${servedWithoutAMetric} without a metric, ${servedWithoutAProviderCall} without a provider call` },
+    { name: 'every start and every turn kept to the limit it has in a deployment, as far as this machine allows', ok: tooSlow.length === 0, detail: tooSlow.join('; ') || `${served.length} turns` },
     { name: 'the decomposition of every turn adds up', ok: phases.every((phase) => phase.queue + phase.handshake + phase.provider + phase.rest >= phase.total - 1), detail: `${phases.length} turns` },
     { name: 'nothing grew between the start and the end sample', ok: leakFree, detail: JSON.stringify(deltas) },
     { name: 'closing a port leaves no exit listener behind', ok: startSample !== null && endSample.exitListeners === startSample.exitListeners && exitListenersAtEnd === baselineExitListeners, detail: `before the run ${baselineExitListeners}, at the start sample ${startSample?.exitListeners ?? 'n/a'}, at the end sample ${endSample.exitListeners}, after the shutdown ${exitListenersAtEnd}` },

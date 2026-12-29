@@ -88,7 +88,7 @@ async function runPair(stateRoot: string, first: string, second: string): Promis
   const outputs = children.map(() => '')
   children.forEach((p, i) => { p.stdout.on('data', (b) => { outputs[i] += b.toString() }); p.stderr.on('data', (b) => { outputs[i] += b.toString() }); p.on('error', (e) => { outputs[i] += `spawn_error:${e.message}` }) })
   const ended = Promise.all(children.map((p) => new Promise<void>((resolve, reject) => { p.on('close', (code) => { code === 0 ? resolve() : reject(new Error(`child_exit_${code}:${outputs.join('|')}`)) }) })))
-  const marker = (name: string) => Promise.race([untilFile(join(stateRoot, name), `the worker marker ${name}`), ended.then(() => { throw new Error(`children_ended_without:${name}:${outputs.join('|')}`) })])
+  const marker = (name: string) => Promise.race([untilFile(join(stateRoot, name), `the worker marker ${name}`, 10_000), ended.then(() => { throw new Error(`children_ended_without:${name}:${outputs.join('|')}`) })])
   try {
     await Promise.all([marker(`started-${first}`), marker(`started-${second}`)])
     writeFileSync(join(stateRoot, 'start'), 'go')
@@ -96,7 +96,7 @@ async function runPair(stateRoot: string, first: string, second: string): Promis
     await sleep(150)
     assert.equal(existsSync(join(stateRoot, `ready-${second}`)), false, 'only one serialized pending read may pass the barrier')
     writeFileSync(join(stateRoot, 'release'), 'go')
-    await within(ended, 'both workers to end')
+    await within(ended, 'both workers to end', 10_000)
   } finally { children.forEach((p) => { if (p.exitCode === null) p.kill('SIGKILL') }) }
   assert.equal(existsSync(join(stateRoot, `ready-${second}`)), false, 'the second worker never finds the action still pending')
   return outputs.map((out) => JSON.parse(out.trim().split('\n').at(-1)!))
@@ -163,7 +163,7 @@ if (!child) {
     const replayChild = spawn(tsxBin!, [fileURLToPath(import.meta.url), '--replay', replayRoot, replayVariant], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] })
     let replayOutput = ''; replayChild.stdout.on('data', (b) => { replayOutput += b.toString() }); replayChild.stderr.on('data', (b) => { replayOutput += b.toString() })
     const closed = new Promise<number | null>((resolve) => { replayChild.on('close', resolve) })
-    try { assert.equal(await within(closed, `the replay of ${replayVariant} to end`), 0, `replay_exit:${replayOutput}`) } finally { if (replayChild.exitCode === null) replayChild.kill('SIGKILL') }
+    try { assert.equal(await within(closed, `the replay of ${replayVariant} to end`, 10_000), 0, `replay_exit:${replayOutput}`) } finally { if (replayChild.exitCode === null) replayChild.kill('SIGKILL') }
     const replayResult = JSON.parse(replayOutput.trim().split('\n').at(-1)!) as { result: string; error?: string }
     assert.equal(replayResult.result, replayVariant === 'same' ? 'success' : 'error')
     if (replayVariant === 'conflict') assert.equal(replayResult.error, 'receipt_conflict')

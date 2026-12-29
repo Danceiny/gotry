@@ -74,7 +74,7 @@ async function pair(root: string, first: string, second: string): Promise<Array<
     await marker(`ready-${first}`); await marker(`trying-${second}`)
     await sleep(150); assert.equal(existsSync(join(root, `ready-${second}`)), false, 'both workers entered transaction before release')
     writeFileSync(join(root, 'release'), 'release')
-    await within(ended, 'both workers to end')
+    await within(ended, 'both workers to end', 10_000)
   } finally { ps.forEach((p) => { if (p.exitCode === null) p.kill('SIGKILL') }) }
   assert.equal(existsSync(join(root, `ready-${second}`)), false, 'the second worker never sees the task without the operation of the first')
   return out.map((s) => JSON.parse(s.trim().split('\n').at(-1)!))
@@ -94,7 +94,7 @@ async function run(kind: 'same' | 'conflict' | 'different', first: string, secon
   assert.match(durable.payload, /"reasonDigest"/, 'the redacted reason digest is durable')
   if (kind === 'same') {
     const event = success[0].event; ledger.close(); const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-    async function replayVariant(v: string) { const replayChild = spawn(process.execPath, [tsx, fileURLToPath(import.meta.url), '--replay', root, v], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }); let replayOutput = ''; replayChild.stdout.on('data', (b) => { replayOutput += b }); replayChild.stderr.on('data', (b) => { replayOutput += b }); const closed = new Promise<number | null>((resolve) => { replayChild.on('close', resolve) }); try { assert.equal(await within(closed, `the replay of ${v} to end`), 0, `replay_exit:${replayOutput}`) } finally { if (replayChild.exitCode === null) replayChild.kill('SIGKILL') } return JSON.parse(replayOutput.trim().split('\n').at(-1)!) }
+    async function replayVariant(v: string) { const replayChild = spawn(process.execPath, [tsx, fileURLToPath(import.meta.url), '--replay', root, v], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }); let replayOutput = ''; replayChild.stdout.on('data', (b) => { replayOutput += b }); replayChild.stderr.on('data', (b) => { replayOutput += b }); const closed = new Promise<number | null>((resolve) => { replayChild.on('close', resolve) }); try { assert.equal(await within(closed, `the replay of ${v} to end`, 10_000), 0, `replay_exit:${replayOutput}`) } finally { if (replayChild.exitCode === null) replayChild.kill('SIGKILL') } return JSON.parse(replayOutput.trim().split('\n').at(-1)!) }
     const replayResult = await replayVariant('base'); assert.deepEqual(replayResult.event, event); const conflictResult = await replayVariant('conflict'); assert.equal(conflictResult.error, 'action_conflict'); const differentResult = await replayVariant('different'); assert.equal(differentResult.error, 'receipt_required'); const restarted = ensureLedger(root); assert.equal((restarted.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'booking.copilot.action.issued'").get() as { n: number }).n, 1); const replay = replayResult.event
     const pending = new StrictBookingCopilotTaskRuntime(restarted).resumeTask(taskId)?.pendingAction; assert.deepEqual(pending && { eventId: pending.eventId, sequence: pending.sequence, emittedAt: pending.emittedAt }, { eventId: (replay as any).eventId, sequence: (replay as any).sequence, emittedAt: (replay as any).emittedAt }); restarted.close()
   } else {

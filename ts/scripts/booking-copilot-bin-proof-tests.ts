@@ -63,7 +63,7 @@ async function proveOrderlyStop(entry: string, how: readonly string[], announcem
       child.once('exit', (code, signal) => resolveExit({ code, signal }))
     })
     if (moment.startsWith('after')) {
-      await until(() => announcement.test(stderr) || child.exitCode !== null || child.signalCode !== null, `${entry} to listen`)
+      await until(() => announcement.test(stderr) || child.exitCode !== null || child.signalCode !== null, `${entry} to listen`, 10_000)
       child.kill('SIGTERM')
     }
     const exit = await within(exited, `the end of ${entry}, sent SIGTERM ${moment}`)

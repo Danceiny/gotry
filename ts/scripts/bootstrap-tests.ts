@@ -980,7 +980,7 @@ function processGroupAlive(groupId: number) {
 }
 
 // inner 退出后，它的进程组里不能再有任何进程。机器忙时内核回收也要排队，所以等到没有为止；真有残留就一直在，到时限报错。
-const untilGroupGone = (child: FixtureChild, what: string) => until(() => !processGroupAlive(child.pid!), what)
+const untilGroupGone = (child: FixtureChild, what: string) => until(() => !processGroupAlive(child.pid!), what, 500)
 
 // 创建完成 promise(必须在事件触发前创建,故在 spawn 后立即调用)。21a/21c 用 close 等流排空;
 // mode='exit' 在 exit 后立即 destroy 流(有 detached grandchild 持 stderr 管道,避免悬挂)。带超时兜底:
@@ -1056,8 +1056,8 @@ if (process.platform === 'win32') {
     assert.ok(parentGroup, `20g: 无法读取 parent(pid=${child.pid!}) PGID`)
     assert.equal(grandchildGroup, parentGroup, `20g: parent/grandchild 必须同组(parent=${parentGroup},grandchild=${grandchildGroup})`)
     await assert.rejects(waitForPrompt(child, stdoutRef, '20g', 0), /未在 0ms 内观察到 onboarding prompt/)
-    await untilGone(child.pid!, '20g parent')
-    await untilGone(grandchildPid, '20g grandchild')
+    await untilGone(child.pid!, '20g parent', 1_000)
+    await untilGone(grandchildPid, '20g grandchild', 1_000)
     assert.equal(pidAlive(child.pid!), false, '20g: prompt waiter 失败后 parent 必须消失')
     assert.equal(pidAlive(grandchildPid), false, '20g: prompt waiter 失败后 grandchild 必须消失')
     assert.equal(processGroupAlive(parentGroup!), false, `20g: process group(${parentGroup}) 必须无残留成员`)
@@ -1192,7 +1192,7 @@ if (process.platform === 'win32') {
     // 所以要看它是怎么结束的:被转发的信号结束,就只留下 pid 那一行。
     const onboarding = readFileSync(fixture.onboardingLogPath, 'utf-8')
     assert.match(onboarding, /^pid \d+\n$/, `21c: onboarding 子进程必须由转发的 SIGTERM 结束,而不是等 inner 退出后自己退出\n${onboarding}`)
-    await untilGone(Number(onboarding.slice('pid '.length)), '21c: onboarding 子进程')
+    await untilGone(Number(onboarding.slice('pid '.length)), '21c: onboarding 子进程', 500)
     // 信号时还在 onboarding,未到 launchWeb → 假 dsh 未被调用
     assert.ok(!existsSync(fixture.markerPath), '21c: 信号时未到 web 启动,假 dsh 未被调用')
     void getStderr
@@ -1240,7 +1240,7 @@ if (process.platform === 'win32') {
     assert.match(installerLog, /child-term-ignored \d+/, `21f: stubborn child 必须已装好 handler 并忽略 TERM\n${installerLog}`)
     const sleepPid = Number((installerLog.match(/sleep-pid (\d+)/) ?? [])[1])
     assert.ok(Number.isInteger(sleepPid) && sleepPid > 1, `21f: installer log 应记录 sleep 子进程 pid\n${installerLog}`)
-    await untilGone(sleepPid, '21f: fake installer 的 sleep 子进程')
+    await untilGone(sleepPid, '21f: fake installer 的 sleep 子进程', 500)
     assert.ok(!installerLog.includes('bash-finished'), `21f: 安装器不应自然跑完\n${installerLog}`)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
@@ -1307,7 +1307,7 @@ if (process.platform === 'win32') {
     assert.match(installerLog, /child-term-ignored \d+/, `21g: stubborn child 必须已装好 handler 并忽略 TERM\n${installerLog}`)
     const sleepPid = Number((installerLog.match(/sleep-pid (\d+)/) ?? [])[1])
     assert.ok(Number.isInteger(sleepPid) && sleepPid > 1, `21g: installer log 应记录 stubborn 子进程 pid\n${installerLog}`)
-    await untilGone(sleepPid, '21g: timeout 后 stubborn installer 子进程')
+    await untilGone(sleepPid, '21g: timeout 后 stubborn installer 子进程', 500)
     assert.ok(!installerLog.includes('bash-finished'), `21g: stubborn 安装器不应自然跑完\n${installerLog}`)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))

@@ -504,7 +504,7 @@ const errorCodeOf = (text: string): string | undefined => text
   .find((event) => event.kind === 'error')?.error?.code
 
 /** Waits until the holder's planner exists, which is the moment the gate has no slot left. */
-const untilHolderExists = (created: () => boolean): Promise<void> => until(created, 'the holder\'s planner to be built')
+const untilHolderExists = (created: () => boolean): Promise<void> => until(created, 'the holder\'s planner to be built', 5_000)
 
 await check('M1 a turn the gate refused before it started anything is charged nothing: no tree, no call, no worst case', async () => {
   let holderOptions: DshEmbeddedBookingPlannerOptions | undefined

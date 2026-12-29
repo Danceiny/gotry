@@ -265,7 +265,7 @@ await check('G14 the timer drives sampling on its own, and close() stops it', as
   const governor = new ProcessTreeGovernor({ intervalMs: 15, table: async () => { reads += 1; return [row(100, ME, 900)] }, kill: (pids) => { killed.push([...pids]) } })
   let told = 0
   governor.watch({ rootPid: 100, parentPid: ME }, { maxRssBytes: MIB }, () => { told += 1 })
-  await until(() => told === 1, 'the timer to sample')
+  await until(() => told === 1, 'the timer to sample', 2_000)
   assert.deepEqual(killed, [[100]])
   const readsAtBreach = reads
   await sleep(80)
@@ -318,10 +318,10 @@ await check('G16 a sampler that cannot see fails closed: a watched root missing 
   const hung = harness(() => new Promise<ProcessRow[]>(() => undefined), { maxBlindTicks: 2, tableTimeoutMs: 20 })
   const hungTold: string[] = []
   hung.governor.watch({ rootPid: 100, parentPid: ME }, { maxRssBytes: 100 * MIB }, (breach) => hungTold.push(breach.kind))
-  await within(hung.governor.tick(), 'a tick over a table that never answers')
-  await within(hung.governor.tick(), 'a second tick over a table that never answers')
+  await within(hung.governor.tick(), 'a tick over a table that never answers', 2_000)
+  await within(hung.governor.tick(), 'a second tick over a table that never answers', 2_000)
   assert.deepEqual(hungTold, ['blind'], 'a table that never settles is raced against a timer, so ticks go on and the count rises')
-  await within(assert.rejects(hung.governor.probe(), ProcessTableUnavailableError, 'and the probe is raced the same way: a table that never answers is not "can see"'), 'the probe of a table that never answers')
+  await within(assert.rejects(hung.governor.probe(), ProcessTableUnavailableError, 'and the probe is raced the same way: a table that never answers is not "can see"'), 'the probe of a table that never answers', 2_000)
   assert.throws(() => new ProcessTreeGovernor({ maxBlindTicks: 0 }), RangeError)
   assert.throws(() => new ProcessTreeGovernor({ tableTimeoutMs: 0 }), RangeError)
 })
@@ -339,7 +339,7 @@ function portOf(options: ConstructorParameters<typeof ManagedDshRunPort>[0] = {}
 }
 function pidFileEnv(name: string, extra: Record<string, string> = {}): { env: NodeJS.ProcessEnv; pid: () => Promise<number> } {
   const file = join(scratch, `${name}.pid`)
-  return { env: { ...process.env, TENANT_FIXTURE_PID_FILE: file, ...extra }, pid: async () => Number(await untilFile(file, 'the worker pid file')) }
+  return { env: { ...process.env, TENANT_FIXTURE_PID_FILE: file, ...extra }, pid: async () => Number(await untilFile(file, 'the worker pid file', 5_000)) }
 }
 /** The children of this process that were started as planner workers with this heap ceiling. */
 function realWorkers(heapMb: number): string[] {
@@ -359,7 +359,7 @@ await check('P1 a worker that leaks off-heap memory is killed once its tree is o
   const started = Date.now()
   const error = await within(rejection(port.run('memory', { sessionId: 'p1' })), 'a run whose worker leaks past its limit')
   const elapsed = Date.now() - started
-  await untilGone(pid, 'the worker')
+  await untilGone(pid, 'the worker', 5_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'memory')
   assert.equal(error.breach.limit, 300 * MIB)
@@ -376,8 +376,8 @@ await check('P2 a runaway grandchild counts against the tree: the whole tree is 
   const spawned = await port.run('memory-in-child', { sessionId: 'p2' })
   const childPid = (spawned.events[0] as { childPid: number }).childPid
   assert.ok(alive(childPid))
-  await untilGone(childPid, 'the grandchild')
-  await untilGone(pid, 'the worker')
+  await untilGone(childPid, 'the grandchild', 15_000)
+  await untilGone(pid, 'the worker', 5_000)
   const error = await rejection(port.run('ok', { sessionId: 'p2' }))
   assert.ok(error instanceof ManagedDshResourceLimitError)
   assert.equal(error.breach.kind, 'memory')
@@ -387,10 +387,10 @@ await check('P3 a worker that spins is killed once its tree is over the CPU limi
   const worker = pidFileEnv('cpu')
   const port = portOf({ env: worker.env, limits: { maxCpuSeconds: 1, governor: fast } })
   const pid = await worker.pid()
-  const error = await within(rejection(port.run('cpu', { sessionId: 'p3' })), 'a run whose worker spins past its limit')
+  const error = await within(rejection(port.run('cpu', { sessionId: 'p3' })), 'a run whose worker spins past its limit', 30_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'cpu')
-  await untilGone(pid, 'the worker')
+  await untilGone(pid, 'the worker', 5_000)
 })
 
 await check('P4 the V8 heap ceiling reaches the worker, and a worker that exhausts it is a typed resource-limit death', async () => {
@@ -417,12 +417,12 @@ await check('P5 a line that never ends is cut off at the cap: typed, and this pr
   const port = portOf({ env: worker.env, limits: { maxLineChars: MIB } })
   const pid = await worker.pid()
   const before = process.memoryUsage().rss
-  const error = await within(rejection(port.run('flood', { sessionId: 'p5' })), 'a run whose worker writes a line that never ends')
+  const error = await within(rejection(port.run('flood', { sessionId: 'p5' })), 'a run whose worker writes a line that never ends', 30_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'output')
   assert.equal(error.breach.limit, MIB)
   assert.ok(error.breach.observed > MIB)
-  await untilGone(pid, 'the worker')
+  await untilGone(pid, 'the worker', 5_000)
   const grown = process.memoryUsage().rss - before
   assert.ok(grown < 128 * MIB, `the parent grew by ${Math.round(grown / MIB)} MiB while a 256 MiB line was written`)
 })
@@ -439,13 +439,13 @@ await check('P6 a runaway does not move its neighbours: another port answers whi
   const leaked = async () => treeOf(await readPsTable().catch(() => []), { rootPid: hotPid, parentPid: process.pid })?.rssBytes ?? 0
   await until(async () => await leaked() > 300 * MIB, 'the runaway to be over its limit')
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const result = await within(neighbour.run('ok', { sessionId: `p6-${attempt}` }), 'the neighbour\'s run while the other leaks')
+    const result = await within(neighbour.run('ok', { sessionId: `p6-${attempt}` }), 'the neighbour\'s run while the other leaks', 10_000)
     assert.equal(result.finalResponse, 'ok')
   }
   assert.equal(ended, false, 'the neighbour was not made to wait for the end of the runaway')
-  await until(async () => { await governor.tick(); return ended }, 'the runaway to be killed')
+  await until(async () => { await governor.tick(); return ended }, 'the runaway to be killed', 30_000)
   assert.ok(await runaway instanceof ManagedDshResourceLimitError)
-  const after = await within(neighbour.run('ok', { sessionId: 'p6-after' }), 'the neighbour\'s run after the kill')
+  const after = await within(neighbour.run('ok', { sessionId: 'p6-after' }), 'the neighbour\'s run after the kill', 10_000)
   assert.equal(after.finalResponse, 'ok', 'the neighbour is still served after the kill')
 })
 
@@ -506,7 +506,7 @@ await check('P11 a worker that reports a process that is not its own is not left
   const watcher = new ProcessTreeGovernor({ intervalMs: 50, maxBlindTicks: 3 })
   const port = portOf({ env: worker.env, limits: { maxRssBytes: 1_000 * MIB, governor: watcher } })
   const pid = await worker.pid()
-  await untilGone(pid, 'the worker whose tree could not be seen')
+  await untilGone(pid, 'the worker whose tree could not be seen', 10_000)
   const error = await rejection(port.run('ok', { sessionId: 'p11' }))
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'blind')
@@ -632,7 +632,7 @@ await check('D2 end to end: a real worker tree that leaks inside a real planner 
   assert.equal(decision.error.retryable, false)
   assert.equal(metrics[0]?.outcome, 'resource_limit')
   await assertPrompt(Date.now() - started, 30_000, 'the turn is answered when its worker is killed, not at its deadline')
-  await untilGone(await worker.pid(), 'the planner worker')
+  await untilGone(await worker.pid(), 'the planner worker', 5_000)
   await planner.close()
 })
 

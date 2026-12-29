@@ -29,10 +29,14 @@ const dshBin = require.resolve('@deepseek-ai/dsh/lib/bin.js')
 const dshVersion = JSON.parse(readFileSync(require.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
 const node24 = process.execPath
+/** What a real dsh may take on an idle machine until it is where a case needs it. */
+const START_MS = 8_000
+/** What a real dsh may take to end on an idle machine once it is told to. */
+const DSH_END_MS = 2_000
 /** What a cleanup may take on an idle machine when everything it ends obeys TERM: it is over once that is gone. */
-const OBEYED_CLEANUP_MS = 1_000
+const OBEYED_CLEANUP_MS = 300
 /** The same when a descendant has to be killed: the 5 s of TERM grace, the second in which the KILL is awaited, and the exits. */
-const RESISTED_CLEANUP_MS = 8_000
+const RESISTED_CLEANUP_MS = 7_000
 /**
  * The bounds of the cleanups that this file asks for itself, all of them of processes that obey TERM. The grace outlasts
  * the hang guard, so a cleanup that sits it out, instead of ending once everything is gone, is a hang on any machine.
@@ -41,7 +45,7 @@ const LONG_GRACE_BOUNDS = { ...PROCESS_LIVENESS_BOUNDS, termGraceMs: 2 * HANG_GU
 
 assert.equal(dshVersion, '0.3.0-rc.4', 'proof must run against the lock-selected installed dsh package')
 
-type CloseOutcome = { code: number | null; signal: NodeJS.Signals | null; error?: string }
+type CloseOutcome = { code: number | null; signal: NodeJS.Signals | null; at: number; error?: string }
 
 function privateEnv(root: string): NodeJS.ProcessEnv {
   return {
@@ -56,11 +60,15 @@ function privateEnv(root: string): NodeJS.ProcessEnv {
   }
 }
 
-/** How a child ends. To be called when it is started: a `close` that nobody listened for does not come again. */
+/**
+ * How a child ends. To be called when it is started: a `close` that nobody listened for does not come again. If a case
+ * fails before its child has ended, the child's group goes with this process: its grace is too long to end it.
+ */
 function closeOf(child: ReturnType<typeof spawn>): Promise<CloseOutcome> {
+  process.once('exit', () => { if (!ended(child)) forceKillGroup(child.pid ?? null) })
   return new Promise((resolve) => {
-    child.once('close', (code, signal) => resolve({ code, signal }))
-    child.once('error', (error) => resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error) }))
+    child.once('close', (code, signal) => resolve({ code, signal, at: Date.now() }))
+    child.once('error', (error) => resolve({ code: null, signal: null, at: Date.now(), error: error instanceof Error ? error.message : String(error) }))
   })
 }
 
@@ -122,11 +130,11 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
   const evidencePattern = new RegExp(`issue271-${name.replace('-', '[- ]')}`)
   let closeOutcome: CloseOutcome | undefined
   void closed.then((outcome) => { closeOutcome = outcome })
-  await until(() => evidencePattern.test(stderr) || closeOutcome !== undefined, `${name} to leave its evidence on stderr or to exit`)
+  await until(() => evidencePattern.test(stderr) || closeOutcome !== undefined, `${name} to leave its evidence on stderr or to exit`, START_MS)
   const selfExit = closeOutcome as CloseOutcome | undefined
   const sawEvidence = evidencePattern.test(stderr)
-  const cleanup = await within(terminateOwnedChild({ child: owned.child, groupPid: owned.groupPid, ...LONG_GRACE_BOUNDS }), `${name}: the cleanup of the dsh child`)
-  const finalOutcome = await within(closed, `${name}: the close of the dsh child after its cleanup`)
+  const cleanup = await within(terminateOwnedChild({ child: owned.child, groupPid: owned.groupPid, ...LONG_GRACE_BOUNDS }), `${name}: the cleanup of the dsh child`, DSH_END_MS)
+  const finalOutcome = await within(closed, `${name}: the close of the dsh child after its cleanup`, DSH_END_MS)
   const descendantPid = Number(await untilFile(pidFile, 'the pid of the descendant'))
   if (selfExit && !sawEvidence) {
     // fail-loud 自退路径必须仍是 exit 1 且未执行失败后续标记(0.1.5 行为回归栅栏)。
@@ -135,8 +143,8 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
     assert.equal(existsSync(marker), false, `${name} must not execute the post-failure marker`)
   }
   assert.match(stderr, evidencePattern, `${name} must preserve dsh stderr evidence`)
-  await untilGone(descendantPid, `the ${name} descendant, after bounded cleanup`)
-  await until(() => isOwnedProcessGroupEmpty(owned.groupPid), `the ${name} process group to be empty`)
+  await untilGone(descendantPid, `the ${name} descendant, after bounded cleanup`, 350)
+  await until(() => isOwnedProcessGroupEmpty(owned.groupPid), `the ${name} process group to be empty`, 350)
 
   const stateRoot = join(root, 'state')
   assert.equal(recordIncident({
@@ -167,11 +175,11 @@ async function runSpawnErrorCase(): Promise<Record<string, unknown>> {
       graceMs: 100,
     })
     let errorMessage = ''
-    await assert.rejects(within(handle.done, 'spawn-error done'), (error: unknown) => {
+    await within(assert.rejects(handle.done, (error: unknown) => {
       errorMessage = error instanceof Error ? error.message : String(error)
       return /ENOENT/.test(errorMessage)
-    }, 'installed subprocess provider must preserve spawn ENOENT as a rejected done promise')
-    assert.equal(await handle.waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'spawn-error managed range must be empty')
+    }, 'installed subprocess provider must preserve spawn ENOENT as a rejected done promise'), 'spawn-error done', START_MS)
+    assert.equal(await within(handle.waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), 'the managed range of a spawn error to be empty', START_MS), true, 'spawn-error managed range must be empty')
     assert.equal(recordIncident({
       ts: new Date().toISOString(),
       kind: 'plugin_error',
@@ -231,18 +239,18 @@ async function runParentSignalCase(signal: 'SIGINT' | 'SIGTERM'): Promise<Record
   let stdout = ''; let stderr = ''
   parent.stdout?.setEncoding('utf8'); parent.stdout?.on('data', (chunk) => { stdout += chunk })
   parent.stderr?.setEncoding('utf8'); parent.stderr?.on('data', (chunk) => { stderr += chunk })
-  await until(() => stdout.includes('READY') || ended(parent), `${signal}: a ready real dsh child under the parent`)
+  await until(() => stdout.includes('READY') || ended(parent), `${signal}: a ready real dsh child under the parent`, START_MS)
   const descendantPid = Number(await untilFile(pidFile, 'the pid of the descendant'))
   const signalled = Date.now()
   process.kill(parent.pid!, signal)
   const outcome = await within(closed, `${signal}: the end of the parent`)
-  const cleanupMs = Date.now() - signalled
+  const cleanupMs = outcome.at - signalled
   await assertPrompt(cleanupMs, OBEYED_CLEANUP_MS, `${signal}: the parent cleans up and ends`)
   assert.equal(outcome.code, null, `${signal} parent must preserve signal termination: ${JSON.stringify(outcome)}`)
   assert.equal(outcome.signal, signal, `${signal} parent must report its original signal: ${JSON.stringify(outcome)}`)
   assert.match(stdout, /READY/, `${signal} case must observe a ready real dsh child`)
   assert.equal(existsSync(marker), false, `${signal} must not execute the post-failure marker`)
-  await untilGone(descendantPid, `the ${signal} descendant`)
+  await untilGone(descendantPid, `the ${signal} descendant`, 350)
 
   const stateRoot = join(root, 'state')
   assert.equal(recordIncident({
@@ -261,7 +269,7 @@ async function runParentSignalCase(signal: 'SIGINT' | 'SIGTERM'): Promise<Record
 
 /**
  * How long the product took to end after its leader. With a descendant that obeys TERM that is no time at all: a cleanup
- * that sat out its 5 s of grace would take five times what is allowed here. A descendant that ignores TERM lives until the
+ * that sat out its 5 s of grace would take many times what is allowed here. A descendant that ignores TERM lives until the
  * KILL, and that it did is also what shows that it was up and resisted.
  */
 async function assertCleanupTime(name: string, leaderExit: string, endedAt: number, resistant: boolean): Promise<number> {
@@ -395,7 +403,7 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
   const startedAt = Date.now()
   let before: Record<string, unknown> = {}
   try {
-    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`)
+    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`, START_MS)
     assert.ok(existsSync(fixture.leaderExit), `${name}: the product ended without a dsh leader that exited: ${stderr.slice(-4_000)}`)
     const leader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const descendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
@@ -417,9 +425,9 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
       }
       throw new Error(`product entrypoint liveness regression: ${JSON.stringify(snapshot)}`, { cause: error })
     })
-    const cleanupMs = await assertCleanupTime(name, fixture.leaderExit, Date.now(), resistant)
-    await untilGone(descendant, `${name}: the inherited-pipe descendant`)
-    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`)
+    const cleanupMs = await assertCleanupTime(name, fixture.leaderExit, outcome.at, resistant)
+    await untilGone(descendant, `${name}: the inherited-pipe descendant`, 350)
+    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`, 350)
     const afterLeader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const afterDescendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     const lines = incidentLines(root)
@@ -487,7 +495,7 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
   const startedAt = Date.now()
   let before: Record<string, unknown> = {}
   try {
-    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`)
+    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`, START_MS)
     assert.ok(existsSync(fixture.leaderExit), `${name}: the product ended without a dsh leader that exited: ${stderr.slice(-4_000)}`)
     const leader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const descendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
@@ -509,9 +517,9 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
       }
       throw new Error(`benchmark success liveness regression: ${JSON.stringify(snapshot)}`, { cause: error })
     })
-    const cleanupMs = await assertCleanupTime(name, fixture.leaderExit, Date.now(), resistant)
-    await untilGone(descendant, `${name}: the inherited-pipe descendant`)
-    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`)
+    const cleanupMs = await assertCleanupTime(name, fixture.leaderExit, outcome.at, resistant)
+    await untilGone(descendant, `${name}: the inherited-pipe descendant`, 350)
+    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`, 350)
     const afterLeader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const afterDescendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     const after = {

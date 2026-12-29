@@ -151,13 +151,16 @@ function reapIfOwned(pid: number | null | undefined): void {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-async function waitFor(predicate: () => boolean): Promise<boolean> {
-  const deadline = Date.now() + HANG_GUARD_MS
-  while (Date.now() < deadline) {
-    if (predicate()) return true
+/** Whether it happened; on an idle machine it must not take more than `idleBoundMs`. */
+async function waitFor(predicate: () => boolean, idleBoundMs: number): Promise<boolean> {
+  const started = Date.now()
+  const deadline = started + HANG_GUARD_MS
+  while (!predicate()) {
+    if (Date.now() >= deadline) return false
     await sleep(10)
   }
-  return predicate()
+  await prompt(Date.now() - started, idleBoundMs, 'what the next check waited for')
+  return true
 }
 
 function readPid(path: string): number | null {
@@ -291,7 +294,7 @@ interface TreeObservation {
 }
 
 async function awaitTree(fixtures: FixtureSet): Promise<TreeObservation> {
-  await waitFor(() => readPid(fixtures.leaderPidFile) !== null && readPid(fixtures.descendantPidFile) !== null && readPid(fixtures.grandchildPidFile) !== null)
+  await waitFor(() => readPid(fixtures.leaderPidFile) !== null && readPid(fixtures.descendantPidFile) !== null && readPid(fixtures.grandchildPidFile) !== null, 8_000)
   const tree = {
     leader: readPid(fixtures.leaderPidFile),
     descendant: readPid(fixtures.descendantPidFile),
@@ -368,7 +371,7 @@ try {
       await client.close()
       closeMs = Date.now() - startedAt
 
-      eq(await waitFor(() => !pidAlive(tree.leader)), true, 'S2-8 the SDK dispose ladder really reaped the direct child it owns')
+      eq(await waitFor(() => !pidAlive(tree.leader), 2_000), true, 'S2-8 the SDK dispose ladder really reaped the direct child it owns')
       await prompt(closeMs, 4_000, 'S2-9 close() is bounded against a runtime that ignores SIGTERM and answers nothing')
 
       // THE #422 QUESTION, answered against 0.2.0-rc.2.
@@ -412,7 +415,7 @@ try {
       const startedAt = Date.now()
       await client.close()
       const closeMs = Date.now() - startedAt
-      eq(await waitFor(() => !pidAlive(tree.leader)), true, 'S3-3 the cooperative leader exited on the shutdown/stdin-EOF tier')
+      eq(await waitFor(() => !pidAlive(tree.leader), 2_000), true, 'S3-3 the cooperative leader exited on the shutdown/stdin-EOF tier')
       await prompt(closeMs, 2_500, 'S3-4 the cooperative teardown sits out no tier of the ladder')
       eq(pidAlive(tree.descendant), true, `S3-5 PINNED: a COOPERATIVE clean exit also leaves the descendant running — the gap is ownership, not signal strength. ${FLIP}`)
       eq(pidAlive(tree.grandchild), true, `S3-6 PINNED: and the grandchild. ${FLIP}`)
@@ -447,7 +450,7 @@ try {
       tree = await awaitTree(fixtures)
       ok(tree.leader !== null, `S4-1 DeepSeekHarness.start() booted the fixture runtime (${JSON.stringify(tree)})`)
       await harness.close()
-      eq(await waitFor(() => !pidAlive(tree.leader)), true, 'S4-2 DeepSeekHarness.close() reaped the direct child')
+      eq(await waitFor(() => !pidAlive(tree.leader), 2_000), true, 'S4-2 DeepSeekHarness.close() reaped the direct child')
       eq(pidAlive(tree.descendant), true, `S4-3 PINNED: the high-level API inherits the same descendant gap as the low-level client. ${FLIP}`)
       observe(`S4 DeepSeekHarness: leader gone=${!pidAlive(tree.leader)}, descendant alive=${pidAlive(tree.descendant)} — the gap is in the transport, not in the API layer`)
     } finally {
@@ -559,7 +562,7 @@ try {
       const startedAt = Date.now()
       await terminateOwnedChild({ child, groupPid, signal: 'SIGTERM', termGraceMs: 1_200, killWaitMs: 800 })
       const cleanupMs = Date.now() - startedAt
-      eq(await waitFor(() => !pidAlive(tree.leader) && !pidAlive(tree.descendant) && !pidAlive(tree.grandchild)), true, 'S7-5 CONTROL: bounded group cleanup reaped the leader AND the TERM-ignoring descendant AND the grandchild')
+      eq(await waitFor(() => !pidAlive(tree.leader) && !pidAlive(tree.descendant) && !pidAlive(tree.grandchild), 2_000), true, 'S7-5 CONTROL: bounded group cleanup reaped the leader AND the TERM-ignoring descendant AND the grandchild')
       eq(isOwnedProcessGroupEmpty(groupPid), true, 'S7-6 CONTROL: the private process group is observably empty')
       await prompt(cleanupMs, 4_000, 'S7-7 CONTROL: cleanup is bounded')
       observe(`S7 CONTROL ARM (bin/gotry-process-liveness.js): private group cleanup in ${cleanupMs}ms left zero survivors — the guarantee the SDK direct transport does not provide`)

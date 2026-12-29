@@ -490,7 +490,7 @@ await check('P3 a tree that is admitted and then cannot come up still reports it
   const stuck = await realPort({ bootAdmission: gate, dshBin: HANGING_RUNTIME })
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 1])
   const started = Date.now()
-  const error = await within(rejection(stuck.warmup!()), 'a warmup whose runtime never answers')
+  const error = await within(rejection(stuck.warmup!()), 'a warmup whose runtime never answers', PLANNER_BOOT_BUDGET_MS + 15_000)
   const elapsed = Date.now() - started
   assert.ok(error instanceof Error)
   assert.equal(error.message, 'HARNESS_BOOT_TIMEOUT')
@@ -542,7 +542,7 @@ await check('P5 the production warmer is a tree too: a port takes two slots and 
   const port = await realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 2], 'the task tree and its warmer hold one slot each')
   await port.warmup!()
-  await until(() => gate.snapshot().booting === 0, 'both slots to come back')
+  await until(() => gate.snapshot().booting === 0, 'both slots to come back', 15_000)
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 0])
   await port.close()
   // The planner says so at startup rather than at the first turn.
@@ -556,7 +556,7 @@ await check('P6 a creation that is abandoned while it waits starts nothing, then
   const held = await realPort({ bootAdmission: gate })
   const controller = new AbortController()
   const waiting = realPort({ bootAdmission: gate }, { signal: controller.signal })
-  await until(() => gate.snapshot().queued === 1, 'the second creation to queue')
+  await until(() => gate.snapshot().queued === 1, 'the second creation to queue', 5_000)
   const children = childCount()
   const directories = scratchDirs()
   controller.abort()
@@ -568,7 +568,7 @@ await check('P6 a creation that is abandoned while it waits starts nothing, then
   await held.close()
   // The holder's own worker leaves, so the count falls by one. A tree started for the abandoned turn would take its
   // place and the count would not fall.
-  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place')
+  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place', 10_000)
   const after = childCount()
   const directoriesAfter = scratchDirs()
   await sleep(200)
@@ -717,7 +717,7 @@ await check('T4 closing the planner while a turn waits for a slot cancels it: th
   const { planner } = await realPlanner({ bootAdmission: gate, turnTimeoutMs: 60_000 })
   const task = taskOf('t4')
   const turn = planner.plannerFactory(task).next({ task, turn: turnOf(task) })
-  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a slot')
+  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a slot', 5_000)
   const children = childCount()
   await planner.close()
   const error = await rejection(turn)
@@ -725,7 +725,7 @@ await check('T4 closing the planner while a turn waits for a slot cancels it: th
   assert.equal(error.message, 'planner_closed')
   assert.deepEqual(gateCounts(gate), [1, 1, 0, 1], 'the queued turn left the queue')
   await held.close()
-  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place')
+  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place', 10_000)
   const after = childCount()
   await sleep(200)
   assert.equal(childCount(), after, 'nothing was started for the cancelled turn')
@@ -773,7 +773,7 @@ await check('Q2 over real HTTP a turn waiting for a boot slot keeps its concurre
   const policy = { ...ROOMY, tenant: { ...ROOMY.tenant, turns: { limit: 1_000, windowMs: 1_000 } } }
   const service = await makeService(fleet, 'q2', cleanups, { policy, provider: gateProvider(gate, { turnTimeoutMs: 30_000 }) })
   const reply = service.post(userTurn('task-q2', 'ctx-q2', 'find hotels as alice'), 'cred-acme-alice')
-  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a boot slot')
+  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a boot slot', 5_000)
   assert.equal(service.quotas.snapshot().globalActiveTurns, 1, 'the permit is held while the turn waits')
   service.clock.advance(5_000)
   const account = service.quotas.snapshot().tenants[0]!
@@ -801,7 +801,7 @@ await check('Q3 a turn the quota refuses never reaches the gate: it is a 429 wit
   const policy = { ...ROOMY, tenant: { ...ROOMY.tenant, concurrentTurns: 1 } }
   const service = await makeService(fleet, 'q3', cleanups, { policy, provider: gateProvider(gate, UNHURRIED_PLANNER) })
   const first = service.post(userTurn('task-q3', 'ctx-q3', 'find hotels as alice'), 'cred-acme-alice')
-  await until(() => gate.snapshot().queued === 1, 'the first turn to wait for a boot slot')
+  await until(() => gate.snapshot().queued === 1, 'the first turn to wait for a boot slot', 5_000)
   const second = await service.post(userTurn('task-q3-b', 'ctx-q3-b', 'find hotels as alice'), 'cred-acme-alice')
   assert.equal(second.status, 429)
   assert.deepEqual(JSON.parse(second.text), { error: { code: 'quota_exceeded', scope: 'tenant', dimension: 'concurrent_turns', retryAfterSeconds: 1 } })

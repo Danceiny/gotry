@@ -36,7 +36,7 @@ try {
   assert.equal(jobs.list(owner.id)[0].label.includes(ticket.id), true, 'native UI jobs carry the durable ticket identity')
   assert.deepEqual(jobs.list(SessionId('foreign')), [], 'another session cannot see the task')
   const jobId = JobId(running.jobId!)
-  assert.equal((await jobs.wait(jobId, HANG_GUARD_MS, owner.id)).status, 'completed')
+  assert.equal((await within(jobs.wait(jobId, HANG_GUARD_MS, owner.id), 'the end of the first job', 10_000)).status, 'completed')
   const views = await listTurnHandoffTickets(root)
   assert.equal(views[0].status, 'settled')
   assert.ok(views[0].deliverablePath)
@@ -65,7 +65,7 @@ try {
   const pending = await writeTurnHandoffTicket(root, 'cancel', { workspaceCwd: root })
   const cancellable = await startTurnHandoffJob(ctx, pending, owner, root)
   jobs.kill(JobId(cancellable.jobId!), owner.id)
-  assert.equal((await jobs.wait(JobId(cancellable.jobId!), HANG_GUARD_MS, owner.id)).status, 'killed')
+  assert.equal((await within(jobs.wait(JobId(cancellable.jobId!), HANG_GUARD_MS, owner.id), 'the end of a cancelled job', 10_000)).status, 'killed')
   const cancelled = (await listTurnHandoffTickets(root)).find(item => item.id === pending.id)!
   assert.equal(cancelled.status, 'failed', 'cancellation must settle the durable ticket')
   assert.match(cancelled.error!, /cancelled/)
@@ -102,13 +102,13 @@ try {
       if (mode === 'cancel') jobs.kill(heldJobId, owner.id)
       settleDirect()
       if (mode === 'cleanup-error') {
-        assert.equal((await jobs.wait(heldJobId, HANG_GUARD_MS, owner.id)).status, 'failed')
+        assert.equal((await within(jobs.wait(heldJobId, HANG_GUARD_MS, owner.id), 'the end of a job whose cleanup cannot be observed', 10_000)).status, 'failed')
         assert.equal(terminationRequested, true, 'cleanup observation failure must still request termination')
         assert.match((await listTurnHandoffTickets(root)).find(item => item.id === heldTicket.id)!.error!, /managed-range cleanup could not be confirmed.*synthetic range observation failure/, 'cleanup failure is explicit, never a stopped-process claim')
         continue
       }
       const activeStatus = mode === 'cancel' ? 'stopping' : 'running'
-      await until(() => rangeWaited || jobs.list(owner.id).find(job => job.id === heldJobId)?.status !== activeStatus, `${mode}: the job to join the process range, or to settle without it`)
+      await until(() => rangeWaited || jobs.list(owner.id).find(job => job.id === heldJobId)?.status !== activeStatus, `${mode}: the job to join the process range, or to settle without it`, 2_000)
       assert.equal(rangeWaited, true, `${mode}: direct exit must join the host-owned process range`)
       assert.equal(jobs.list(owner.id).find(job => job.id === heldJobId)?.status, activeStatus, `${mode}: native outcome cannot settle while the managed range is live`)
       assert.equal((await listTurnHandoffTickets(root)).find(item => item.id === heldTicket.id)!.status, 'running', `${mode}: durable settlement waits for managed-range quiescence too`)
@@ -180,7 +180,7 @@ try {
   await withPlannerLimit(50, async () => {
     const timeoutTicket = await writeTurnHandoffTicket(root, 'timeout', { workspaceCwd: root })
     const timeoutJob = await startTurnHandoffJob(ctx, timeoutTicket, owner, root)
-    assert.equal((await jobs.wait(JobId(timeoutJob.jobId!), HANG_GUARD_MS, owner.id)).status, 'failed')
+    assert.equal((await within(jobs.wait(JobId(timeoutJob.jobId!), HANG_GUARD_MS, owner.id), 'the end of a job whose planner ran out of time', 10_000)).status, 'failed')
     assert.match((await listTurnHandoffTickets(root)).find(item => item.id === timeoutTicket.id)!.error!, /timed out/)
   })
 
@@ -208,11 +208,11 @@ try {
       const startedAt = Date.now()
       const nestedJob = await startTurnHandoffJob(ctx, nestedTicket, owner, root)
       if (mode === 'cancel') {
-        await untilFile(readyFile, 'the detached stubborn child')
+        await untilFile(readyFile, 'the detached stubborn child', 5_000)
         await untilFile(pidFile, 'the pid of the detached child')
         jobs.kill(JobId(nestedJob.jobId!), owner.id)
       }
-      const terminal = await jobs.wait(JobId(nestedJob.jobId!), HANG_GUARD_MS, owner.id)
+      const terminal = await within(jobs.wait(JobId(nestedJob.jobId!), HANG_GUARD_MS, owner.id), `${mode}: the end of the job`, mode === 'cancel' ? 15_000 : Infinity)
       const endedAt = Date.now()
       const childWasUp = existsSync(readyFile)
       const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0
@@ -264,7 +264,7 @@ try {
   const newQuery = await listTool!.execute({ ticketId: fresh.id }, { agent: owner }) as { summary: string }
   assert.match(newQuery.summary, /后台任务/, 'exact current ticket still has live controls')
   jobs.kill(JobId(fresh.jobId!), owner.id)
-  await jobs.wait(JobId(fresh.jobId!), HANG_GUARD_MS, owner.id)
+  await within(jobs.wait(JobId(fresh.jobId!), HANG_GUARD_MS, owner.id), 'the end of the fresh job', 15_000)
 
   const unhosted = new Context()
   const waiting = await writeTurnHandoffTicket(root, 'no execution services')

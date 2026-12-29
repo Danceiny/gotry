@@ -159,7 +159,7 @@ async function waitForParkedCount(port: number, expected: number): Promise<void>
     const r = await fetch(`http://127.0.0.1:${port}/status`)
     const body = (await r.json()) as { parked?: number }
     return body.parked === expected
-  }, `/status 报告 parked=${expected}`)
+  }, `/status 报告 parked=${expected}`, 1_000)
 }
 
 async function assertParkedClientDoesNotPinHost(): Promise<void> {
@@ -181,7 +181,7 @@ async function assertParkedClientDoesNotPinHost(): Promise<void> {
         else reject(new Error(data.summary ?? `子进程消息异常:${JSON.stringify(data)}`))
       })
       void exited.then(({ code, signal }) => reject(new Error(`子进程过早退出 code=${code} signal=${signal} ${stderr}`)))
-    }), '子进程扩展桥开始监听')
+    }), '子进程扩展桥开始监听', 2_000)
 
     parkedRequest = claimOnce(port, null).then(() => 'answered' as const, () => 'cut off' as const)
     await waitForParkedCount(port, 1)
@@ -500,7 +500,7 @@ async function main(): Promise<void> {
   })
 
   await check('提交-回包闭环:cookie-names job 由假扩展取活并回包,submit 原样收果', async () => {
-    const submitP = b.submit({ kind: 'cookie-names', site: 'ctrip-flight', timeoutMs: HANG_GUARD_MS }, { timeoutMs: HANG_GUARD_MS })
+    const submitP = within(b.submit({ kind: 'cookie-names', site: 'ctrip-flight', timeoutMs: HANG_GUARD_MS }, { timeoutMs: HANG_GUARD_MS }), '假扩展已回包的作业', 5_000)
     const claimed = await claimOnce(port, (job) => {
       assert.equal(job.kind, 'cookie-names')
       assert.equal(job.site, 'ctrip-flight')
@@ -568,7 +568,7 @@ async function main(): Promise<void> {
       secondP = claimOnce(port, null, secondAc.signal).catch(() => ({ job: null }))
       await waitForParkedCount(port, 2)
 
-      const submitP = b.submit({ kind: 'cookie-names', site: 'ctrip-flight', timeoutMs: HANG_GUARD_MS }, { timeoutMs: HANG_GUARD_MS })
+      const submitP = within(b.submit({ kind: 'cookie-names', site: 'ctrip-flight', timeoutMs: HANG_GUARD_MS }, { timeoutMs: HANG_GUARD_MS }), '假扩展已回包的作业', 5_000)
       const first = await firstP
       assert.ok(first.job, '先进入 parked 队列的取活者必须领到 job')
       const outcome = await submitP
@@ -696,18 +696,18 @@ async function main(): Promise<void> {
       assert.ok(cookies.ok)
       assert.deepEqual(cookies.ok ? cookies.tickets : [], ['cticket'])
 
-      const search = await extensionSearchJob({ site: 'ctrip-flight', url: 'https://flights.ctrip.com/online/list/oneway-sha-ljg?depdate=2026-12-01', timeoutMs: HANG_GUARD_MS })
+      const search = await within(extensionSearchJob({ site: 'ctrip-flight', url: 'https://flights.ctrip.com/online/list/oneway-sha-ljg?depdate=2026-12-01', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.ok(search.ok)
       assert.equal(search.ok ? search.timedOut : true, false)
       assert.ok(search.ok ? search.body.includes('flightItineraryList') : false)
       assert.equal(search.ok ? search.url : '', 'https://flights.ctrip.com/online/list/oneway-sha-ljg?depdate=2026-12-01', '响应 URL 穿过 background/result/channel')
 
       // 酒店车道(2026-09-03 实装):per-site 白名单放行 hotels.ctrip.com,嗅探回包走形解析出结构化酒店
-      const hotelLane = await extensionSearchJob({ site: 'ctrip-hotel', url: `https://${HOTEL_SITE_HOST}/hotels/list?city=220&checkin=2026-12-01&checkout=2026-12-03`, timeoutMs: HANG_GUARD_MS })
+      const hotelLane = await within(extensionSearchJob({ site: 'ctrip-hotel', url: `https://${HOTEL_SITE_HOST}/hotels/list?city=220&checkin=2026-12-01&checkout=2026-12-03`, timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.ok(hotelLane.ok, '酒店 search job 应放行(per-site 白名单)')
       assert.ok(hotelLane.ok ? hotelLane.body.includes('hotelList') : false)
       __resetRateLimiterForTest()
-      const hotelSession = await sessionHotelSearch({ to: '迪拜', cityId: 220, checkIn: futureDate(10), checkOut: futureDate(12), timeoutMs: HANG_GUARD_MS })
+      const hotelSession = await within(sessionHotelSearch({ to: '迪拜', cityId: 220, checkIn: futureDate(10), checkOut: futureDate(12), timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.equal(hotelSession.verdict, 'hit', `酒店会话检索应 hit,实际 ${hotelSession.verdict}:${hotelSession.error ?? ''}`)
       assert.ok(hotelSession.evidence.includes('[会话:ctrip-hotel@'), '酒店证据链 [会话:ctrip-hotel@ts]')
       assert.equal(hotelSession.hotels?.[0]?.name, 'Hotel X')
@@ -716,7 +716,7 @@ async function main(): Promise<void> {
 
       // 火车车道(2026-09-03 实装):公开查询面无登录闸,per-site 白名单放行 kyfw,管道行解析出结构化车次
       __resetRateLimiterForTest()
-      const trainSession = await sessionTrainSearch({ from: '上海', to: '昆明', date: '2026-12-01', timeoutMs: HANG_GUARD_MS })
+      const trainSession = await within(sessionTrainSearch({ from: '上海', to: '昆明', date: '2026-12-01', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.equal(trainSession.verdict, 'hit', `火车会话检索应 hit,实际 ${trainSession.verdict}:${trainSession.error ?? ''}`)
       assert.ok(trainSession.evidence.includes('[会话:train-12306@'), '火车证据链 [会话:train-12306@ts]')
       assert.ok(trainSession.evidence.includes('公开查询面'), '证据链标注公开查询面(无登录闸的诚实口径)')
@@ -727,12 +727,12 @@ async function main(): Promise<void> {
       assert.equal(trainSession.collection?.response.url, 'https://kyfw.12306.cn/otn/leftTicket/queryG?leftTicketDTO.train_date=2026-12-01&leftTicketDTO.from_station=SHH&leftTicketDTO.to_station=KMM', '火车响应 URL 穿过扩展桥并绑定 collection')
 
       __resetRateLimiterForTest()
-      const wrongRoute = await sessionTrainSearch({ from: '北京', to: '上海', date: '2026-12-03', timeoutMs: HANG_GUARD_MS })
+      const wrongRoute = await within(sessionTrainSearch({ from: '北京', to: '上海', date: '2026-12-03', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.equal(wrongRoute.collection, undefined, 'wrong-route response URL → no collection')
       assert.equal(factsFromSessionTrain({ from: '北京', to: '上海', date: '2026-12-03' }, wrongRoute).length, 0, 'wrong-route collector result → zero facts')
 
       __resetRateLimiterForTest()
-      const wrongDateEmpty = await sessionTrainSearch({ from: '上海', to: '昆明', date: '2026-12-02', timeoutMs: HANG_GUARD_MS })
+      const wrongDateEmpty = await within(sessionTrainSearch({ from: '上海', to: '昆明', date: '2026-12-02', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.equal(wrongDateEmpty.outcome.kind, 'recognized-empty', 'wrong-date seam keeps parsed empty presentation')
       assert.equal(wrongDateEmpty.collection, undefined, 'wrong-date empty response URL → no collection')
       assert.equal(factsFromSessionTrain({ from: '上海', to: '昆明', date: '2026-12-02' }, wrongDateEmpty).length, 0, 'wrong-date empty collector result → zero facts')
@@ -764,7 +764,7 @@ async function main(): Promise<void> {
       __resetRateLimiterForTest()
       const cookiePoll = claimOnce(lane.port, null)
       await waitForParkedCount(lane.port, 1)
-      const search = sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS })
+      const search = within(sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       const cookieClaim = await cookiePoll
       assert.equal(cookieClaim.job?.kind, 'cookie-names')
 
@@ -818,7 +818,7 @@ async function main(): Promise<void> {
       __resetRateLimiterForTest()
       const cookiePoll = claimOnce(lane.port, null, undefined, ['ctrip-flight'], EXTENSION_ORIGIN, clientA)
       await waitForParkedCount(lane.port, 1)
-      const search = sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS, auditPath: shapeAudit })
+      const search = within(sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS, auditPath: shapeAudit }), '假扩展已回包的检索', 3_000)
       const cookieClaim = await cookiePoll
       assert.equal(cookieClaim.job?.kind, 'cookie-names')
       otherPoll = claimOnce(lane.port, (job) => {
@@ -885,7 +885,7 @@ async function main(): Promise<void> {
     })()
     try {
       __resetRateLimiterForTest()
-      const result = await sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS })
+      const result = await within(sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
       assert.equal(result.verdict, 'error')
       assert.equal(result.transportShape, 'sniff_timeout')
       assert.match(result.error ?? '', /嗅探超时|未收到.*回包/)
@@ -922,7 +922,7 @@ async function main(): Promise<void> {
       })()
       try {
         __resetRateLimiterForTest()
-        const result = await sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS })
+        const result = await within(sessionFlightSearch({ from: '上海', to: '丽江', fromCityCode: 'SHA', toCityCode: 'LJG', date: '2026-12-01', timeoutMs: HANG_GUARD_MS }), '假扩展已回包的检索', 3_000)
         assert.equal(result.verdict, 'error')
         assert.equal(result.transportShape, failedKind === 'search' ? 'search_job_unavailable' : 'precheck_unavailable')
         assert.doesNotMatch(JSON.stringify(result), /PRIVATE_ROUTE_DATE_COOKIE_VALUE/)
@@ -977,7 +977,7 @@ async function main(): Promise<void> {
       const oldExtP = claimOnce(lane.port, null, undefined, ['ctrip-flight', 'ctrip-hotel', 'train-12306']).catch(() => ({ job: null }))
       await pause(200)
       // dida job 提交:不得派给旧版扩展(它不声明 dida-portal)
-      const submitP = lane.submit({ kind: 'cookie-names', site: 'dida-portal' }, { timeoutMs: HANG_GUARD_MS })
+      const submitP = within(lane.submit({ kind: 'cookie-names', site: 'dida-portal' }, { timeoutMs: HANG_GUARD_MS }), '假扩展已回包的作业', 3_000)
       await pause(200)
       const stoleByOld = await Promise.race([oldExtP.then(() => true), pause(400).then(() => false)])
       assert.ok(!stoleByOld, '旧版扩展(capability 不含 dida-portal)不得领走 dida job')

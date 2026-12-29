@@ -18,7 +18,7 @@ import { BOOKING_COPILOT_MAX_OPERATIONS, BOOKING_FULL_JOURNEY_ACTION_KINDS, BOOK
 import { validateBookingSurface } from '../src/booking-surface/validation.ts'
 import type { BookingIntentProjection } from '../src/booking-surface/booking-intent.ts'
 import { normalizeBookingErrorCode, safeBookingErrorMessage } from '../src/booking-surface/error-codes.ts'
-import { assertPrompt, HANG_GUARD_MS, until } from './busy-machine-helper.ts'
+import { assertPrompt, HANG_GUARD_MS, until, within } from './busy-machine-helper.ts'
 
 for (const [raw, code] of [
   ['planner_invalid_tool_arguments', 'PLANNER_SCHEMA_SHAPE_INVALID'],
@@ -195,7 +195,7 @@ async function assertDispatchRejectionStderr(): Promise<void> {
   ] as const
   try {
     const ready = () => /READY (\d+)\n/.exec(Buffer.concat(stdoutChunks).toString('utf8'))
-    await until(() => ready() !== null || child.exitCode !== null || child.signalCode !== null, 'the dispatch log child to listen')
+    await until(() => ready() !== null || child.exitCode !== null || child.signalCode !== null, 'the dispatch log child to listen', 10_000)
     const port = Number(ready()?.[1])
     assert.ok(Number.isInteger(port) && port > 0, `dispatch_log_child_not_ready:${Buffer.concat(stderrChunks).toString('utf8')}`)
     const headers = { [AUTHORIZATION_HEADER]: ['Bearer', dispatchFixtureAuth].join(' '), 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
@@ -1186,17 +1186,11 @@ await approvalPlannerEntered
 const concurrentApprovalPromises = ['approval-concurrent-a', 'approval-concurrent-b'].map((requestKey) => fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ ...approvedIngress, requestKey }) }))
 let concurrentApprovalResponses: Response[] | undefined
 let concurrentApprovalFailure: unknown
-let rejectConcurrentTimeout!: (reason?: unknown) => void
-const concurrentTimeout = setTimeout(() => rejectConcurrentTimeout(new Error('concurrent approval replay joined the in-flight planner')), HANG_GUARD_MS)
 try {
-  concurrentApprovalResponses = await Promise.race([
-    Promise.all(concurrentApprovalPromises),
-    new Promise<never>((_resolve, reject) => { rejectConcurrentTimeout = reject }),
-  ])
+  concurrentApprovalResponses = await within(Promise.all(concurrentApprovalPromises), 'the answers to concurrent replays of an approval, which must not join the planner in flight', 2_000)
 } catch (cause) {
   concurrentApprovalFailure = cause
 } finally {
-  clearTimeout(concurrentTimeout)
   releaseApprovalPlanner()
 }
 const approvedResponse = await approvedResponsePromise

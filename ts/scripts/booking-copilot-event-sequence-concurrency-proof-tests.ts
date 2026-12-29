@@ -58,7 +58,7 @@ async function runChild(root: string, mode: Mode, variant: string, stop: AbortSi
   processChild.on('error', (error) => { output += `worker_error:${error.message}` })
   processChild.stdout.on('data', (chunk) => { output += chunk.toString() })
   processChild.stderr.on('data', (chunk) => { output += chunk.toString() })
-  const code = await within(new Promise<number | null>((resolve) => { processChild.on('close', resolve) }), `the worker ${variant} of ${mode} to end`)
+  const code = await within(new Promise<number | null>((resolve) => { processChild.on('close', resolve) }), `the worker ${variant} of ${mode} to end`, 15_000)
   if (code !== 0) throw new Error(`child_exit_${code}:${mode}:${variant}:${output}`)
   try { return JSON.parse(output.trim().split('\n').at(-1)!) }
   catch (error) { throw new Error(`child_output_invalid:${mode}:${variant}:${output}:${error}`) }
@@ -111,7 +111,7 @@ if (child) {
     const stop = new AbortController()
     const ended = Promise.all([runChild(root, mode, first, stop.signal), runChild(root, mode, second, stop.signal, first)])
     const marker = (name: string): Promise<string> => Promise.race([
-      untilFile(join(root, name), `the worker marker ${name}`),
+      untilFile(join(root, name), `the worker marker ${name}`, 10_000),
       ended.then(() => { throw new Error(`children_ended_without:${name}`) }),
     ])
     try {

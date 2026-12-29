@@ -10,7 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { HANG_GUARD_MS } from './busy-machine-helper.ts'
+import { assertPrompt, HANG_GUARD_MS } from './busy-machine-helper.ts'
 
 const REAL_TS = join(import.meta.dirname, '..')
 const TSX = process.env.GOTRY_TEST_TSX ?? join(REAL_TS, 'node_modules', 'tsx', 'dist', 'cli.mjs')
@@ -172,7 +172,8 @@ interface RunOptions {
   browserCloseMode?: 'normal' | 'hang'
 }
 
-function run(overlay: Overlay, verdict: string, options: RunOptions = {}): { status: number | null; stdout: string; stderr: string; error?: Error } {
+async function run(overlay: Overlay, verdict: string, options: RunOptions = {}): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }> {
+  const started = performance.now()
   const child = spawnSync(process.execPath, [TSX, join(overlay.ts, 'scripts', 'session-dida-live-e2e.ts')], {
     cwd: overlay.ts,
     encoding: 'utf8',
@@ -194,6 +195,7 @@ function run(overlay: Overlay, verdict: string, options: RunOptions = {}): { sta
       NODE_OPTIONS: `--import=${join(overlay.ts, 'net-trap.mjs')} --import=${join(overlay.ts, 'timer-preload.mjs')}`,
     },
   })
+  await assertPrompt(performance.now() - started, 15_000, 'a run of the live script')
   return { status: child.status, stdout: child.stdout ?? '', stderr: child.stderr ?? '', error: child.error }
 }
 
@@ -203,7 +205,7 @@ if (!onlyCleanupCases) for (const verdict of ['challenged', 'cooldown', 'needs-l
   const overlay = buildOverlay(verdict)
   try {
     const failuresBefore = failures.length
-    const runResult = run(overlay, verdict, { buttonPresent: verdict === 'hit' })
+    const runResult = await run(overlay, verdict, { buttonPresent: verdict === 'hit' })
     const expectedExit = verdict === 'hit' ? 0 : verdict === 'throw' ? 1 : 2
     expect(runResult.status === expectedExit, `${verdict} exit=${runResult.status}: ${runResult.stderr}`)
     console.log(`observed ${verdict}: calls=${lines(overlay.calls).length} resets=${lines(overlay.resets).length} evaluate_attempts=${lines(overlay.clicks).filter((event) => event.kind === 'evaluate_attempt').length} clicks=${lines(overlay.clicks).filter((event) => event.kind === 'click').length} results=${lines(overlay.results).length}`)
@@ -237,7 +239,9 @@ try {
     const env: NodeJS.ProcessEnv = { ...process.env, CHROME_BIN: gate.fakeBrowser, DIDA_USERNAME: 'synthetic-user', DIDA_PASSWORD: 'synthetic-pass', DIDA502_CALL_LOG: gate.calls, NODE_OPTIONS: `--import=${join(gate.ts, 'net-trap.mjs')}` }
     if (liveFlag === undefined) delete env.GOTRY_SESSION_LIVE
     else env.GOTRY_SESSION_LIVE = liveFlag
+    const started = performance.now()
     const child = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: HANG_GUARD_MS, env })
+    await assertPrompt(performance.now() - started, 3_000, 'the refusal of the live script')
     if (existsSync(gate.browserStarted) || child.status !== 1) console.log(`gate diagnostic ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'}: status=${child.status} stderr=${child.stderr}`)
     expect(child.status === 1, `live gate ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'} must reject before browser`)
     expect(!existsSync(gate.browserStarted), `live gate ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'} launched browser`)
@@ -248,7 +252,9 @@ try {
   }
   const failuresBefore = failures.length
   for (const path of [gate.browserStarted, gate.browserClosed, gate.browserCloseSettled, gate.calls, gate.net]) rmSync(path, { force: true })
+  const started = performance.now()
   const missing = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: HANG_GUARD_MS, env: { ...process.env, GOTRY_SESSION_LIVE: '1', DIDA_USERNAME: '', DIDA_PASSWORD: '', CHROME_BIN: gate.fakeBrowser, DIDA502_CALL_LOG: gate.calls, NODE_OPTIONS: `--import=${join(gate.ts, 'net-trap.mjs')}` } })
+  await assertPrompt(performance.now() - started, 3_000, 'the refusal of the live script without credentials')
   expect(missing.status === 1, 'missing credentials must reject before browser')
   expect(!existsSync(gate.browserStarted), 'missing credentials launched browser')
   expect(!existsSync(gate.browserClosed), 'missing credentials closed browser')
@@ -297,7 +303,7 @@ for (const cleanupCase of cleanupCases.filter(({ tag }) => !selectedCleanupCase 
   const overlay = buildOverlay(cleanupCase.tag)
   try {
     const failuresBefore = failures.length
-    const runResult = run(overlay, 'challenged', cleanupCase)
+    const runResult = await run(overlay, 'challenged', cleanupCase)
     const combinedOutput = `${runResult.stdout}\n${runResult.stderr}\n${runResult.error?.message ?? ''}`
     const closeEvents = lines(overlay.browserClosed)
     console.log(`observed ${cleanupCase.tag}: exit=${runResult.status} browser_started=${existsSync(overlay.browserStarted)} close_events=${closeEvents.map((event) => event.kind).join(',') || 'none'} close_settled=${existsSync(overlay.browserCloseSettled)} timeout_label=${cleanupCase.timeoutLabel ?? 'none'}`)

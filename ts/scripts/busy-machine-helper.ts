@@ -6,9 +6,10 @@
  * machine as about the product. So a test says which of three things it means:
  *
  *   it happens             `until`, `untilGone`, `untilFile`, `within`. The bound only ends a hang. A passing test never
- *                          sits it out, so it is long, and there is one of it.
+ *                          sits it out, so it is long, and there is one of it; only a whole run of gotry gets more.
  *   it is prompt           `assertPrompt`. Under the stated time it is prompt whatever the machine does. Over it, the
  *                          same machine says how much slower than an idle one it is, and that much more is allowed.
+ *                          All four of the above ask the same of what they waited for if they get such a time.
  *   the limit ends it, but `withGrowingLimit`. The test needs a limit of the product to be reached, only not before
  *   only once X is up      something else is up. A run in which the limit came first says nothing about X, and is repeated
  *                          with twice the limit. That a limit did not come early every run has to show: `assertNotEarly`.
@@ -23,6 +24,12 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 /** How long a test waits for something that must happen before it calls it a hang. Only a failing test waits this long. */
 export const HANG_GUARD_MS = 120_000
+
+/**
+ * The same for a whole run of gotry, which starts a dozen programs one after another: 4 s on an idle machine, and more
+ * than two minutes on one that compiled in nineteen places.
+ */
+export const WHOLE_RUN_GUARD_MS = 3 * HANG_GUARD_MS
 
 /**
  * For a planner whose real runtime has to come up and go again in a test that is not about how long that takes. A
@@ -42,27 +49,30 @@ export const UNHURRIED_PLANNER = { bootBudgetMs: HANG_GUARD_MS, stallSoftBudgetM
 export const silentTurnLimits = (silenceMs: number) => ({ stallSoftBudgetMs: silenceMs, turnTimeoutMs: silenceMs + 500 })
 
 /** Waits until `condition` holds. */
-export async function until(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  const deadline = Date.now() + HANG_GUARD_MS
+export async function until(condition: () => boolean | Promise<boolean>, what: string, idleBoundMs = Infinity): Promise<void> {
+  const started = performance.now()
   while (!(await condition())) {
-    if (Date.now() >= deadline) throw new Error(`did not happen within ${HANG_GUARD_MS} ms: ${what}`)
+    if (performance.now() - started >= HANG_GUARD_MS) throw new Error(`did not happen within ${HANG_GUARD_MS} ms: ${what}`)
     await sleep(20)
   }
+  await assertPrompt(performance.now() - started, idleBoundMs, what)
 }
 
 /**
  * Waits until no process has this pid any more. Call it before anything that takes long: a busy machine gives the same
  * number to another process within a minute or two. The failure says which process has it.
  */
-export async function untilGone(pid: number, what: string): Promise<void> {
+export async function untilGone(pid: number, what: string, idleBoundMs = Infinity): Promise<void> {
   // 0 and negative numbers address process groups, this one's included: a pid read from an empty file would never go.
   assert.ok(Number.isSafeInteger(pid) && pid > 0, `${what}: ${pid} is not a pid`)
+  const started = performance.now()
   try {
     await until(() => { try { process.kill(pid, 0); return false } catch { return true } }, `${what} (pid ${pid}) to be gone`)
   } catch (error) {
     const { stdout } = spawnSync('ps', ['-o', 'pid=,ppid=,stat=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8' })
     throw new Error(`${(error as Error).message}; now it is: ${stdout.trim()}`)
   }
+  await assertPrompt(performance.now() - started, idleBoundMs, `${what} (pid ${pid}) to be gone`)
 }
 
 /**
@@ -70,22 +80,25 @@ export async function untilGone(pid: number, what: string): Promise<void> {
  * that is still empty is not there yet: the writer can be stopped between creating it and writing to it, for longer than
  * a reader needs to come by.
  */
-export async function untilFile(path: string, what: string, expected?: string): Promise<string> {
+export async function untilFile(path: string, what: string, idleBoundMs = Infinity, expected?: string): Promise<string> {
   let text = ''
   await until(() => {
     try { text = readFileSync(path, 'utf8') } catch { text = '' }
     return expected === undefined ? text !== '' : text === expected
-  }, `${what} (${path})`)
+  }, `${what} (${path})`, idleBoundMs)
   return text
 }
 
 /** Waits for a promise that has to settle. */
-export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
+export async function within<T>(promise: Promise<T>, what: string, idleBoundMs = Infinity, guardMs = HANG_GUARD_MS): Promise<T> {
+  const started = performance.now()
   let timer: NodeJS.Timeout | undefined
   try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`did not settle within ${HANG_GUARD_MS} ms: ${what}`)), HANG_GUARD_MS)
+    const value = await Promise.race([promise, new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`did not settle within ${guardMs} ms: ${what}`)), guardMs)
     })])
+    await assertPrompt(performance.now() - started, idleBoundMs, what)
+    return value
   } finally {
     clearTimeout(timer)
   }
@@ -94,12 +107,15 @@ export async function within<T>(promise: Promise<T>, what: string): Promise<T> {
 /** Starting a node process that does nothing takes 40 to 70 ms on an idle machine; up to this, a machine counts as idle. */
 const IDLE_STEP_MS = 100
 
-/** How many times slower than an idle machine this one is right now, and never less than 1: the slowest of a few neutral steps. */
-async function slowness(): Promise<number> {
+/**
+ * How many times slower than an idle machine this one is right now: the slowest of a few neutral steps, and never less
+ * than 1. It stops as soon as that is more than `enough`, because the test may have something to look at that does not wait.
+ */
+async function slowness(enough: number): Promise<number> {
   let slowestMs = 0
-  for (let step = 0; step < 5; step += 1) {
+  for (let step = 0; step < 5 && slowestMs <= enough * IDLE_STEP_MS; step += 1) {
     const started = performance.now()
-    await once(spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' }), 'exit')
+    await once(spawn(process.execPath, ['-e', '0'], { stdio: 'ignore', timeout: Math.ceil(enough * IDLE_STEP_MS) + 1, killSignal: 'SIGKILL' }), 'exit')
     slowestMs = Math.max(slowestMs, performance.now() - started)
   }
   return Math.max(1, slowestMs / IDLE_STEP_MS)
@@ -108,8 +124,8 @@ async function slowness(): Promise<number> {
 /** Asserts that something took no longer than `idleBoundMs`, or than that bound times the slowness of this machine right now. */
 export async function assertPrompt(elapsedMs: number, idleBoundMs: number, what: string): Promise<void> {
   if (elapsedMs < idleBoundMs) return
-  const times = await slowness()
-  assert.ok(elapsedMs < idleBoundMs * times, `${what}: ${Math.round(elapsedMs)} ms, allowed ${idleBoundMs} ms on an idle machine and ${Math.round(idleBoundMs * times)} ms on this one, which is ${times.toFixed(1)} times slower right now`)
+  const times = await slowness(elapsedMs / idleBoundMs)
+  assert.ok(elapsedMs < idleBoundMs * times, `${what}: ${Math.round(elapsedMs)} ms, allowed ${idleBoundMs} ms on an idle machine and ${Math.round(idleBoundMs * times)} ms on this one, which is no more than ${times.toFixed(1)} times slower right now`)
 }
 
 /**
