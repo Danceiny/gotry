@@ -18,11 +18,12 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { HANG_GUARD_MS, assertNotEarly, assertPrompt, withGrowingLimit } from './busy-machine-helper.ts'
 import {
   LAVISH_AXI_VERSION,
   LavishLocalError,
@@ -155,7 +156,7 @@ if (command === 'server') {
     if (poll.exitCode) process.exitCode = poll.exitCode
   }
   const sleepMs = Number(poll.sleepMs || 0)
-  if (sleepMs > 0) setTimeout(finish, sleepMs)
+  if (sleepMs > 0) setTimeout(() => { writeFileSync(join(stateDir, 'poll.woke'), String(process.pid)); finish() }, sleepMs)
   else finish()
 } else if (command === 'end') {
   const end = cfg.end || {}
@@ -199,7 +200,7 @@ async function sessionFor(stateDir: string, extra: Record<string, unknown> = {})
     stateDir,
     defaultPollTimeoutMs: 300,
     maxPollTimeoutMs: 5_000,
-    commandTimeoutMs: 3_000,
+    commandTimeoutMs: HANG_GUARD_MS,
     ...extra,
   })
 }
@@ -242,7 +243,7 @@ async function readPid(stateDir: string, name: string): Promise<number | null> {
 }
 
 async function waitForHealth(port: number): Promise<boolean> {
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + HANG_GUARD_MS
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/health`)
@@ -298,6 +299,8 @@ function probeGroup(pgid: number): Probe {
     return { state: 'present' }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
+    // macOS: the last process of the group has ended, and this one, its parent, has not collected it yet.
+    if (code === 'EPERM') return { state: 'present' }
     return code === 'ESRCH'
       ? { state: 'absent' }
       : { state: 'error', detail: `group probe failed: ${code ?? String(error)}` }
@@ -782,24 +785,33 @@ try {
     expectFailure(await stderrOverflow.open(ARTIFACT), 'output-too-large')
     await stderrOverflow.stop()
 
-    const hang = await controlSession('hang', {}, { defaultPollTimeoutMs: 200, maxPollTimeoutMs: 1_000, commandTimeoutMs: 400 })
-    ok((await hang.open(ARTIFACT)).ok === true, 'the fixture opens before the hang probe')
-    const hangStateDir = hang.state().stateDir
-    await writeControl(hangStateDir, { poll: { sleepMs: 60_000 } })
-    const startedAt = Date.now()
-    expectFailure(await hang.poll(ARTIFACT), 'command-timeout')
-    ok(Date.now() - startedAt < 5_000, 'the adapter deadline fires long before the fixture would wake')
-    const pollPid = await readPid(hangStateDir, 'poll.pid')
-    ok(pollPid !== null, 'the hanging poll recorded its pid')
-    if (pollPid !== null) ok(!isProcessAlive(pollPid), 'the timed-out poll process group was reaped')
+    // One limit for both commands: `open` has to fit into it, and `poll` has to be up when it ends.
+    await withGrowingLimit(400, 'a command limit that ends a hanging poll', async (commandTimeoutMs) => {
+      const hang = await controlSession('hang', {}, { defaultPollTimeoutMs: 200, maxPollTimeoutMs: 1_000, commandTimeoutMs })
+      const hangStateDir = hang.state().stateDir
+      const opened = await hang.open(ARTIFACT)
+      if (!opened.ok && opened.code === 'command-timeout') { await hang.stop(); return undefined }
+      ok(opened.ok === true, 'the fixture opens before the hang probe')
+      await writeControl(hangStateDir, { poll: { sleepMs: HANG_GUARD_MS } })
+      const startedAt = Date.now()
+      expectFailure(await hang.poll(ARTIFACT), 'command-timeout')
+      const elapsedMs = Date.now() - startedAt
+      assertNotEarly(elapsedMs, commandTimeoutMs, 'a poll that the adapter deadline ended')
+      const pollPid = await readPid(hangStateDir, 'poll.pid')
+      if (!pollPid) { await hang.stop(); return undefined }
+      ok(await readPid(hangStateDir, 'poll.woke') === null, 'the adapter deadline fires long before the fixture would wake')
+      await assertPrompt(elapsedMs, commandTimeoutMs + 4_600, 'a poll that the adapter deadline ended')
+      ok(!isProcessAlive(pollPid), 'the timed-out poll process group was reaped')
 
-    const unknownOutcome = expectFailure(await hang.poll(ARTIFACT), 'poll-outcome-unknown')
-    ok(unknownOutcome.detail.length > 0, 'the unknown-outcome refusal explains itself')
+      const unknownOutcome = expectFailure(await hang.poll(ARTIFACT), 'poll-outcome-unknown')
+      ok(unknownOutcome.detail.length > 0, 'the unknown-outcome refusal explains itself')
 
-    const stopAfterTimeout = await hang.stop()
-    ok(stopAfterTimeout.ok === true, `stop still works after a timeout: ${JSON.stringify(stopAfterTimeout)}`)
-    const hangServerPid = await readPid(hangStateDir, 'server.pid')
-    if (hangServerPid !== null) ok(!isProcessAlive(hangServerPid), 'the owned server is reaped after a timeout stop')
+      const stopAfterTimeout = await hang.stop()
+      ok(stopAfterTimeout.ok === true, `stop still works after a timeout: ${JSON.stringify(stopAfterTimeout)}`)
+      const hangServerPid = await readPid(hangStateDir, 'server.pid')
+      if (hangServerPid !== null) ok(!isProcessAlive(hangServerPid), 'the owned server is reaped after a timeout stop')
+      return true
+    })
   }
 
   // -------------------------------------------------------------------------
@@ -1235,6 +1247,14 @@ try {
   const errors = suitePrimary === undefined ? [...deferredCleanupErrors] : [asError(suitePrimary), ...deferredCleanupErrors]
   try {
     errors.push(...await reapAllOwnedFixtures())
+    // A check that failed did not stop its session, and the server of that one runs in a group of its own.
+    for (const name of suitePrimary === undefined ? [] : await readdir(workRoot)) {
+      const pid = await readPid(join(workRoot, name), 'server.pid')
+      if (pid === null) continue
+      // Most of these ended long ago, and the number can be somebody else's by now.
+      const { stdout } = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
+      if (stdout.includes(workRoot)) signalGroup(pid, 'SIGKILL')
+    }
   } catch (error) {
     errors.push(asError(error))
   }

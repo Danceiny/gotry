@@ -18,6 +18,7 @@ import { BOOKING_COPILOT_MAX_OPERATIONS, BOOKING_FULL_JOURNEY_ACTION_KINDS, BOOK
 import { validateBookingSurface } from '../src/booking-surface/validation.ts'
 import type { BookingIntentProjection } from '../src/booking-surface/booking-intent.ts'
 import { normalizeBookingErrorCode, safeBookingErrorMessage } from '../src/booking-surface/error-codes.ts'
+import { assertPrompt, HANG_GUARD_MS, until, within } from './busy-machine-helper.ts'
 
 for (const [raw, code] of [
   ['planner_invalid_tool_arguments', 'PLANNER_SCHEMA_SHAPE_INVALID'],
@@ -172,9 +173,8 @@ if (process.argv[2] === '--dispatch-log-child') {
 }
 
 async function assertDispatchRejectionStderr(): Promise<void> {
-  const script = fileURLToPath(import.meta.url)
-  const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const child = spawn(process.execPath, [tsx, script, '--dispatch-log-child'], {
+  // Not through the `tsx` command: it gives its child 60 ms to say that a SIGTERM arrived, and kills it if it does not.
+  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), '--dispatch-log-child'], {
     cwd: process.cwd(), env: {
       GOTRY_SESSION_LIVE: '0',
       GOTRY_HBCLI_LIVE: '0',
@@ -185,20 +185,19 @@ async function assertDispatchRejectionStderr(): Promise<void> {
   const stderrChunks: Buffer[] = []
   child.stdout.on('data', (chunk: Buffer) => { stdoutChunks.push(Buffer.from(chunk)) })
   child.stderr.on('data', (chunk: Buffer) => { stderrChunks.push(Buffer.from(chunk)) })
-  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })))
+  let stoppedAt = 0
+  let exitedAt = 0
+  const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.once('exit', (code, signal) => { exitedAt = Date.now(); resolve({ code, signal }) }))
   const cases = [
     ['task-329-known', 'WORKSPACE_MISMATCH', 'workspace_mismatch'],
     ['task-329-unknown', 'PLANNER_FAILED', 'UNCLASSIFIED'],
     ['task-329-suffixed', 'WORKSPACE_MISMATCH', 'UNCLASSIFIED'],
   ] as const
   try {
-    const deadline = Date.now() + 10_000
-    while (!Buffer.concat(stdoutChunks).toString('utf8').includes('READY ')) {
-      if (Date.now() > deadline) throw new Error(`dispatch_log_child_not_ready:${Buffer.concat(stderrChunks).toString('utf8')}`)
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-    const port = Number(Buffer.concat(stdoutChunks).toString('utf8').match(/READY (\d+)/)?.[1])
-    assert.ok(Number.isInteger(port) && port > 0)
+    const ready = () => /READY (\d+)\n/.exec(Buffer.concat(stdoutChunks).toString('utf8'))
+    await until(() => ready() !== null || child.exitCode !== null || child.signalCode !== null, 'the dispatch log child to listen', 10_000)
+    const port = Number(ready()?.[1])
+    assert.ok(Number.isInteger(port) && port > 0, `dispatch_log_child_not_ready:${Buffer.concat(stderrChunks).toString('utf8')}`)
     const headers = { [AUTHORIZATION_HEADER]: ['Bearer', dispatchFixtureAuth].join(' '), 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
     for (const [taskId, expectedCode, expectedReason] of cases) {
       const response = await fetch(`http://127.0.0.1:${port}/a2a/booking-copilot/turn`, { method: 'POST', headers, body: JSON.stringify(turn(taskId)) })
@@ -210,11 +209,12 @@ async function assertDispatchRejectionStderr(): Promise<void> {
       }
     }
   } finally {
+    stoppedAt = Date.now()
     child.kill('SIGTERM')
     let timeout: NodeJS.Timeout | undefined
     const gracefullyExited = await Promise.race([
       exit,
-      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 1_000) }),
+      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), HANG_GUARD_MS) }),
     ])
     if (timeout) clearTimeout(timeout)
     if (gracefullyExited === null) {
@@ -224,6 +224,7 @@ async function assertDispatchRejectionStderr(): Promise<void> {
   }
   const childExit = await exit
   assert.deepEqual(childExit, { code: 0, signal: null }, 'dispatch log fixture shuts down cleanly')
+  await assertPrompt(exitedAt - stoppedAt, 1_000, 'dispatch log fixture shuts down')
   const stderrBytes = Buffer.concat(stderrChunks)
   const stderr = stderrBytes.toString('utf8')
   const entries = stderr.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, string>)
@@ -1100,7 +1101,9 @@ const server = await startBookingCopilotServer({
   plannerFactory: (initial: BookingCopilotTaskState) => { factoryCalls++; return { next: async ({ turn, task: current }) => { plannerCalls++; if (turn.kind === 'user.turn' && turn.request.approval && !approvalPlannerDeferred) { approvalPlannerDeferred = true; resolveApprovalPlannerEntered(); await approvalPlannerRelease } const decision: BookingPlannerDecision = { kind: 'operation', action: { ...action(`server-action-${plannerCalls}`, current.revision), contextRef: current.contextRef }, intent: searchResultsIntent }; return [decision] } } },
 })
 const endpoint = `http://127.0.0.1:${server.port}/a2a/booking-copilot/turn`
-const headers = { authorization: 'Bearer v2-server-key', 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
+// One connection per request: this process does seconds of other work between two of them, and the server ends a
+// connection that was idle for 5 s, which a request sent on it at that moment does not survive.
+const headers = { authorization: 'Bearer v2-server-key', connection: 'close', 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
 const ingress = { schemaVersion: 'booking.surface', kind: 'user.turn.ingress', requestKey: 'ingress-request-1', taskHandle: 'opaque-task-handle-1', surfaceHint: 'tenant', workspace: { schemaVersion: 'booking.surface', revision: 0, locale: 'en-US', currency: 'AED', searchDraft: {}, results: { status: 'idle' }, visibleHotels: [], loadedOffers: [], shortlistedOfferRefs: [] }, request: { text: 'find hotels in Dubai' } }
 const missingTurnLedgerEvents = serverRuntime['ledger'].countEvents()
 const missingIngress = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ ...ingress, requestKey: undefined }) })
@@ -1183,17 +1186,11 @@ await approvalPlannerEntered
 const concurrentApprovalPromises = ['approval-concurrent-a', 'approval-concurrent-b'].map((requestKey) => fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ ...approvedIngress, requestKey }) }))
 let concurrentApprovalResponses: Response[] | undefined
 let concurrentApprovalFailure: unknown
-let rejectConcurrentTimeout!: (reason?: unknown) => void
-const concurrentTimeout = setTimeout(() => rejectConcurrentTimeout(new Error('concurrent approval replay joined the in-flight planner')), 2_000)
 try {
-  concurrentApprovalResponses = await Promise.race([
-    Promise.all(concurrentApprovalPromises),
-    new Promise<never>((_resolve, reject) => { rejectConcurrentTimeout = reject }),
-  ])
+  concurrentApprovalResponses = await within(Promise.all(concurrentApprovalPromises), 'the answers to concurrent replays of an approval, which must not join the planner in flight', 2_000)
 } catch (cause) {
   concurrentApprovalFailure = cause
 } finally {
-  clearTimeout(concurrentTimeout)
   releaseApprovalPlanner()
 }
 const approvedResponse = await approvedResponsePromise

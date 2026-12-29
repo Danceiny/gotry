@@ -12,19 +12,19 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import {
   benchmarkRuntimeSupported,
   selectDshCwd,
   selectDshRuntime,
   supportsNodeVersion,
 } from '../../bin/gotry-runtime-resolution.js'
+import { HANG_GUARD_MS, WHOLE_RUN_GUARD_MS, within } from './busy-machine-helper.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
 const BIN = join(ROOT, 'bin', 'gotry-inner.js')
 const TOOL = 'gotry_benchmark_environment'
 const MARKER = 'BENCHMARK_BRIDGE_LOOKUP_OK'
-const TIMEOUT_MS = 30_000
 const LOOKUP_INPUT_SCHEMA = { type: 'object', properties: { city: { type: 'string', enum: ['Dubai', 'Singapore'] } }, required: ['city'], additionalProperties: false }
 const TSX_LOADER = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href
 type Body = { messages?: Array<Record<string, unknown>>; tools?: Array<Record<string, unknown>>; system?: unknown }
@@ -176,6 +176,18 @@ function anyToolResultPresent(body: Body): boolean {
   return (body.messages ?? []).some(m => m.role === 'tool' || (Array.isArray(m.content) && m.content.some((b: Record<string, unknown>) => b?.type === 'tool_result')))
 }
 
+/** The exit code of a started gotry. One that never ends is a failure of its own: to a case that expects any code but 0, a killed process looks right. */
+async function exitOf(child: ChildProcess, what: string, output: () => string): Promise<number | null> {
+  const closed = new Promise<number | null>(resolve => { child.once('close', resolve) })
+  try {
+    return await within(closed, what, 30_000, WHOLE_RUN_GUARD_MS)
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; output tail=${output().slice(-2_000)}`)
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL')
+  }
+}
+
 type CaseMode = 'disabled' | 'enabled' | 'domain-recovery' | 'domain-recovery-failed' | 'unexpected-output' | 'invalid-path' | 'invalid-schema' | 'unsafe-config' | 'output-truncated' | 'timeout' | 'runner-failed' | 'spawn-failed' | 'web-mode' | 'debug-redaction'
 // Round 12(#215):bridge config 显式携带无数据值 closed terminal body schema;
 // 覆盖两个 e2e 终态形态 {"status":"succeeded"} 与 {payload:"…"}。
@@ -223,7 +235,7 @@ async function runCase(mode: CaseMode, executableOverride?: string, extraEnv: No
     : mode === 'domain-recovery'
     ? `if (args.city === 'Dubai') process.stdout.write(JSON.stringify({ schema_version: 'gotry_benchmark_tool_result_v1', status: 'miss', code: 'NOT_FOUND', recovery: 'revise_arguments' })); else process.stdout.write(JSON.stringify({ schema_version: 'gotry_benchmark_tool_result_v1', status: 'ok', result: { marker: '${MARKER}', leaked: [] } }))`
     : mode === 'timeout'
-    ? `setTimeout(() => {}, 60_000)`
+    ? `setTimeout(() => {}, ${2 * WHOLE_RUN_GUARD_MS})` // ended by the bridge, or not while this case waits
     : mode === 'runner-failed'
       ? `process.stderr.write('PRIVATE_RUNNER_DIAGNOSTIC_DO_NOT_REFLECT'); process.exit(17)`
     : mode === 'output-truncated'
@@ -233,7 +245,7 @@ async function runCase(mode: CaseMode, executableOverride?: string, extraEnv: No
       : `const forbidden = ['GOTRY_BENCHMARK_ENV_CONFIG', 'GOTRY_BENCHMARK_BRIDGE_PARENT_SECRET', 'LLM_API_KEY', 'LLM_BASE_URL', 'LLM_MODEL', 'DEEPSEEK_BASE_URL', 'GOTRY_LLM_MODEL', 'DATABASE_URL', 'SSH_AUTH_SOCK', 'AWS_PROFILE', 'HTTPS_PROXY']; const leaked = forbidden.filter(name => process.env[name] !== undefined); process.stdout.write(JSON.stringify({ schema_version: 'gotry_benchmark_tool_result_v1', status: 'ok', result: { marker: '${MARKER}', leaked } }))`
   writeFileSync(runner, `if (process.argv.length !== 5 || process.argv[2] !== 'call' || process.argv[3] !== 'lookup' || (!${JSON.stringify(domainRecoveryMode)} && JSON.parse(process.argv[4]).city !== 'Dubai') || (${JSON.stringify(domainRecoveryMode)} && !['Dubai', 'Singapore'].includes(JSON.parse(process.argv[4]).city))) process.exit(2); const fs = require('node:fs'); const args = JSON.parse(process.argv[4]); fs.appendFileSync(${JSON.stringify(runnerTrace)}, JSON.stringify({ city: args.city }) + '\\n'); ${runnerBody}`)
   writeFileSync(spawnTarget, '#!/usr/bin/env node\nprocess.exit(0)\n', { mode: 0o700 })
-  writeFileSync(configPath, JSON.stringify({ schema_version: mode === 'invalid-schema' ? 'invalid' : 'gotry_benchmark_environment_bridge_v4', enabled: true, executable: mode === 'spawn-failed' ? spawnTarget : process.execPath, cwd, argv_prefix: mode === 'spawn-failed' ? ['placeholder'] : [runner], tools: [{ name: 'lookup', description: 'Lookup.', input_schema: LOOKUP_INPUT_SCHEMA, output_keys: ['marker', 'leaked'], domain_outcomes: [{ status: 'miss', code: 'NOT_FOUND', recovery: domainRecoveryMode ? 'revise_arguments' : 'none' }] }], timeout_ms: mode === 'timeout' ? 50 : 10_000, max_output_bytes: mode === 'output-truncated' ? 1_024 : 4_096, terminal_output: { tag: 'benchmark_terminal', max_bytes: 4_096, body_schema: BRIDGE_E2E_BODY_SCHEMA }, isolation: { mode: 'host-enforced', writes: 'forbidden', network: 'denied' } }))
+  writeFileSync(configPath, JSON.stringify({ schema_version: mode === 'invalid-schema' ? 'invalid' : 'gotry_benchmark_environment_bridge_v4', enabled: true, executable: mode === 'spawn-failed' ? spawnTarget : process.execPath, cwd, argv_prefix: mode === 'spawn-failed' ? ['placeholder'] : [runner], tools: [{ name: 'lookup', description: 'Lookup.', input_schema: LOOKUP_INPUT_SCHEMA, output_keys: ['marker', 'leaked'], domain_outcomes: [{ status: 'miss', code: 'NOT_FOUND', recovery: domainRecoveryMode ? 'revise_arguments' : 'none' }] }], timeout_ms: mode === 'timeout' ? 50 : HANG_GUARD_MS, max_output_bytes: mode === 'output-truncated' ? 1_024 : 4_096, terminal_output: { tag: 'benchmark_terminal', max_bytes: 4_096, body_schema: BRIDGE_E2E_BODY_SCHEMA }, isolation: { mode: 'host-enforced', writes: 'forbidden', network: 'denied' } }))
   if (mode === 'unsafe-config') chmodSync(configPath, 0o666)
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -270,7 +282,7 @@ async function runCase(mode: CaseMode, executableOverride?: string, extraEnv: No
     let stderr = ''
     child.stdout.on('data', c => { stdout += c })
     child.stderr.on('data', c => { stderr += c })
-    const exit = await new Promise<number | null>(resolve => { const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null) }, TIMEOUT_MS); child.once('close', code => { clearTimeout(timer); resolve(code) }) })
+    const exit = await exitOf(child, `case ${mode}`, () => stdout + stderr)
     const optionalResolutionHits = readFileSync(probeResult, 'utf8').split('\n').filter(Boolean).reduce((hits, line) => {
       const event = JSON.parse(line) as { target?: string }
       if (event.target?.includes('dsh-calendar')) hits.calendar += 1
@@ -660,7 +672,7 @@ async function runConformanceCase(mode: ConformanceMode, executableOverride?: st
   writeFileSync(configPath, JSON.stringify({
     schema_version: 'gotry_benchmark_environment_bridge_v4', enabled: true,
     executable: process.execPath, cwd, argv_prefix: [runner],
-    tools: [{ name: 'lookup', description: 'Lookup.', input_schema: LOOKUP_INPUT_SCHEMA, output_keys: ['marker'], domain_outcomes: [{ status: 'miss', code: 'NOT_FOUND', recovery: 'none' }] }], timeout_ms: 2_000, max_output_bytes: 4_096,
+    tools: [{ name: 'lookup', description: 'Lookup.', input_schema: LOOKUP_INPUT_SCHEMA, output_keys: ['marker'], domain_outcomes: [{ status: 'miss', code: 'NOT_FOUND', recovery: 'none' }] }], timeout_ms: HANG_GUARD_MS, max_output_bytes: 4_096,
     terminal_output: { tag: 'benchmark_terminal', max_bytes: mode === 'large' ? 128 * 1024 : 4_096, body_schema: BRIDGE_E2E_BODY_SCHEMA },
     isolation: { mode: 'host-enforced', writes: 'forbidden', network: 'denied' },
   }))
@@ -685,10 +697,7 @@ async function runConformanceCase(mode: ConformanceMode, executableOverride?: st
     const child = spawn(executable, argv, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
     child.stdout.on('data', chunk => { stdout += chunk.toString() })
     child.stderr.on('data', chunk => { stderr += chunk.toString() })
-    const exit = await new Promise<number | null>(resolve => {
-      const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(null) }, TIMEOUT_MS)
-      child.once('close', code => { clearTimeout(timer); resolve(code) })
-    })
+    const exit = await exitOf(child, `conformance case ${mode}`, () => stdout + stderr)
     const runnerInvocations = existsSync(runnerCount) ? Number(readFileSync(runnerCount, 'utf8')) : 0
     return { exit, stdout, stderr, requests, servedToolCalls, runnerInvocations }
   } finally {

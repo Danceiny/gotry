@@ -270,9 +270,14 @@ try {
     provider.mode = 'stall'
     const before = provider.hits.length
     const port = createOpenAICompatLlm(undefined, CLOCK, { timeoutMs: STALL_TIMEOUT_MS })
+    // 参照：先起一个同样长的定时器。同一进程的定时器按到期先后触发，机器多慢都不变。毫秒数不行：首次 fetch 的同步部分
+    // 在忙机器上能占两百毫秒，而 rejection() 在它之后才开始计时，量到的就比预算短。
+    let budgetOver = false
+    const budget = setTimeout(() => { budgetOver = true }, STALL_TIMEOUT_MS)
     const { error, elapsedMs } = await rejection('stalled provider / per-call timeoutMs', port.polishQuestion(QUESTION))
+    clearTimeout(budget)
     assertTimeoutFailure(error, STALL_TIMEOUT_MS)
-    assert.ok(elapsedMs >= STALL_TIMEOUT_MS - 50, `rejected after ${elapsedMs.toFixed(0)}ms: must not fire before the budget`)
+    assert.ok(budgetOver, 'must not fire before the budget: a timer of the same length, started first, had not fired yet')
     assert.ok(elapsedMs < HANG_BOUND_MS, `rejected after ${elapsedMs.toFixed(0)}ms: must settle inside the budget, not at the hang bound`)
     assertUntouched(port.usage, 'stalled provider')
     await until('the stalled request reached the fixture (a real stall, not a refused connection)', () => provider.hits.length === before + 1)

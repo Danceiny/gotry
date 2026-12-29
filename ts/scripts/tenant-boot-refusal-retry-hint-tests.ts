@@ -38,8 +38,9 @@ import { validateBookingSurfaceEvent } from '../src/booking-surface/validation.t
 import type { BootAdmissionEvent } from '../src/tenant-seam/boot-admission.ts'
 import { startLlmCredentialBroker } from '../src/tenant-seam/llm-broker.ts'
 import { ObservabilityHub } from '../src/tenant-state/observability.ts'
+import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, until, within } from './busy-machine-helper.ts'
 import {
-  keyNamesOf, makeFleet, makePlanner, makeService, ROOMY, rowsOf, sseEvents, userTurn, type Reply,
+  keyNamesOf, makeFleet, makePlanner, makeService, ROOMY, rowsOf, sseEvents, unhurriedPlannerLimits, userTurn, type Reply,
 } from './tenant-seam-test-kit.ts'
 
 // Every managed port registers a process-exit hook.
@@ -73,14 +74,6 @@ function errorEventOf(reply: Reply): ErrorEvent {
   const error = sseEvents(reply.text).map((entry) => entry.data).find((event) => event.kind === 'error')
   assert.ok(error && error.kind === 'error', `expected an error event, got ${reply.text.slice(0, 400)}`)
   return error as ErrorEvent
-}
-
-async function waitFor(condition: () => boolean, timeoutMs: number, what: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for: ${what}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 /** Every process below this one, the process itself and the `ps` that read the table left out. */
@@ -287,6 +280,9 @@ await check('E1 real provider, planner, port and broker: the second tenant is tu
       dshBin: HANGING_RUNTIME,
       warmup: 'once',
       env: { PATH: process.env.PATH, DEEPSEEK_PROVIDER: 'gateway-chat', DEEPSEEK_MODEL: 'probe-model' },
+      // They hold them until this check closes the planners, not until some budget of theirs is over.
+      ...UNHURRIED_PLANNER,
+      resourceLimits: unhurriedPlannerLimits(),
     },
     undefined,
     {
@@ -300,8 +296,8 @@ await check('E1 real provider, planner, port and broker: the second tenant is tu
   const realFleet = makeFleet(join(scratch, 'real'), cleanups)
   const realService = await makeService(realFleet, 'real', cleanups, { provider })
   const holder = realService.post(userTurn('task-e1-holder', 'ctx-e1-holder', 'find hotels as alice'), 'cred-acme-alice').then((reply) => reply, () => undefined)
-  await waitFor(() => provider.snapshot!()?.booting === 2, 15_000, 'the first tenant\'s two trees to hold every boot slot')
-  await waitFor(() => hangingTrees() === 2, 15_000, 'two real trees to be starting')
+  await until(() => provider.snapshot!()?.booting === 2, 'the first tenant\'s two trees to hold every boot slot', 15_000)
+  await until(() => hangingTrees() === 2, 'two real trees to be starting', 15_000)
   assert.equal(hangingTrees(), 2, 'two real trees are starting and neither will ever finish its handshake')
 
   const refused = await realService.post(userTurn('task-e1', 'ctx-e1', 'find hotels as bob'), 'cred-acme-bob')
@@ -322,13 +318,16 @@ await check('E1 real provider, planner, port and broker: the second tenant is tu
   assert.equal(provider.snapshot!()!.refused, 1)
   assert.equal(realService.quotas.snapshot().globalActiveTurns, 1, 'the refused turn\'s permit is gone with its response; the holder still holds its own')
 
-  await realService.close()
-  await holder
-  const deadline = Date.now() + 15_000
+  // A closing service waits for its turns first, and the holder's would go on until its own limit. So the planners go first.
+  await within(provider.close(), 'closing the planners')
+  await within(holder, 'the end of the turn that held the slots')
+  await within(realService.close(), 'closing the service')
+  const closed = Date.now()
   while (portTrees().length > 0) {
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for this check's trees to be gone: still running ${JSON.stringify(portTrees())}`)
+    if (Date.now() - closed >= HANG_GUARD_MS) throw new Error(`timed out waiting for this check's trees to be gone: still running ${JSON.stringify(portTrees())}`)
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
+  await assertPrompt(Date.now() - closed, 15_000, 'the trees of this check to be gone')
   assert.equal(hangingTrees(), 0, 'no tree of the runtime that never answered is left running')
   assert.deepEqual(portTrees(), [], 'and no managed worker of a real port either')
 })

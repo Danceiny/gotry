@@ -10,7 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { HANG_GUARD_MS, untilFile, within } from './busy-machine-helper.ts'
 import { ensureLedger } from '../src/state-ledger.ts'
 import { BookingCopilotTaskRuntime } from '../src/booking-surface/runtime.ts'
 import type { BookingWorkspaceSnapshot, UserTurn } from '../src/booking-surface/contracts.ts'
@@ -33,48 +35,33 @@ const child = childIndex >= 0
 const childRoot = child ? process.argv[childIndex + 1]! : undefined
 const childMode = child ? process.argv[childIndex + 2] as Mode : undefined
 const childVariant = child ? process.argv[childIndex + 3]! : undefined
+const childLeader = child ? process.argv[childIndex + 4] : undefined
 
-function sleepWhile(predicate: () => boolean, timeoutMs = 10_000): void {
-  const deadline = Date.now() + timeoutMs
+function sleepWhile(predicate: () => boolean): void {
+  const deadline = Date.now() + HANG_GUARD_MS
   while (!predicate()) {
     if (Date.now() > deadline) throw new Error('proof_barrier_timeout')
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
   }
 }
 
-function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs
-    const poll = () => {
-      if (existsSync(path)) return resolve()
-      if (Date.now() > deadline) return reject(new Error(`proof_file_timeout:${path}`))
-      setTimeout(poll, 5)
-    }
-    poll()
-  })
-}
-
-function runChild(root: string, mode: Mode, variant: string): Promise<{ event?: { sequence: number }; error?: string }> {
+/**
+ * With a `leader`, the worker comes once that one is inside its transaction.
+ * Not through the `tsx` command: a kill would end that one only, and leave the worker it has started.
+ */
+async function runChild(root: string, mode: Mode, variant: string, stop: AbortSignal, leader?: string): Promise<{ event?: { sequence: number }; error?: string }> {
   const script = fileURLToPath(import.meta.url)
-  const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const processChild = spawn(process.execPath, [tsx, script, '--child', root, mode, variant], {
-    cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'],
+  const processChild = spawn(process.execPath, [...process.execArgv, script, '--child', root, mode, variant, ...(leader ? [leader] : [])], {
+    cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], signal: stop, killSignal: 'SIGKILL',
   })
   let output = ''
+  processChild.on('error', (error) => { output += `worker_error:${error.message}` })
   processChild.stdout.on('data', (chunk) => { output += chunk.toString() })
   processChild.stderr.on('data', (chunk) => { output += chunk.toString() })
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      processChild.kill('SIGKILL')
-      reject(new Error(`child_timeout:${mode}:${variant}:${output}`))
-    }, 15_000)
-    processChild.on('exit', (code) => {
-      clearTimeout(timer)
-      if (code !== 0) return reject(new Error(`child_exit_${code}:${mode}:${variant}:${output}`))
-      try { resolve(JSON.parse(output.trim().split('\n').at(-1)!)) }
-      catch (error) { reject(new Error(`child_output_invalid:${mode}:${variant}:${output}:${error}`)) }
-    })
-  })
+  const code = await within(new Promise<number | null>((resolve) => { processChild.on('close', resolve) }), `the worker ${variant} of ${mode} to end`, 15_000)
+  if (code !== 0) throw new Error(`child_exit_${code}:${mode}:${variant}:${output}`)
+  try { return JSON.parse(output.trim().split('\n').at(-1)!) }
+  catch (error) { throw new Error(`child_output_invalid:${mode}:${variant}:${output}:${error}`) }
 }
 
 if (child) {
@@ -84,7 +71,7 @@ if (child) {
   const ledger = ensureLedger(root)
   const runtime = new BookingCopilotTaskRuntime(ledger)
   writeFileSync(join(root, `started-${mode}-${variant}`), 'started')
-  sleepWhile(() => existsSync(join(root, 'start')))
+  sleepWhile(() => existsSync(join(root, childLeader ? `ready-${mode}-${childLeader}` : 'start')))
 
   // The old implementation read the task outside its write transaction. This
   // barrier makes both workers hold the same stale fold before either append;
@@ -101,6 +88,7 @@ if (child) {
     return state
   }
 
+  if (childLeader) writeFileSync(join(root, `trying-${mode}-${variant}`), 'trying')
   try {
     if (mode === 'user-turn') runtime.startTask({ ...turn, turnId: `seq-${variant}-turn` })
     const event = runtime.emitEvent(taskId, { kind: 'status', status: 'working' })
@@ -112,32 +100,33 @@ if (child) {
     ledger.close()
   }
 } else {
-  async function run(mode: Mode): Promise<void> {
+  /** Two workers write to the same task: `first` is inside its transaction when `second` tries to enter one. */
+  async function run(mode: Mode, first: string, second: string): Promise<void> {
     const root = mkdtempSync(join(tmpdir(), `gotry-event-sequence-${mode}-`))
     mkdirSync(root, { recursive: true })
     const ledger = ensureLedger(root)
     new BookingCopilotTaskRuntime(ledger).startTask(turn)
     ledger.close()
 
-    const children = [runChild(root, mode, 'left'), runChild(root, mode, 'right')]
+    const stop = new AbortController()
+    const ended = Promise.all([runChild(root, mode, first, stop.signal), runChild(root, mode, second, stop.signal, first)])
+    const marker = (name: string): Promise<string> => Promise.race([
+      untilFile(join(root, name), `the worker marker ${name}`, 10_000),
+      ended.then(() => { throw new Error(`children_ended_without:${name}`) }),
+    ])
     try {
-      await Promise.all([
-        waitForFile(join(root, `started-${mode}-left`)),
-        waitForFile(join(root, `started-${mode}-right`)),
-      ])
+      await Promise.all([marker(`started-${mode}-${first}`), marker(`started-${mode}-${second}`)])
       writeFileSync(join(root, 'start'), 'start')
-      await Promise.race([
-        waitForFile(join(root, `ready-${mode}-left`)),
-        waitForFile(join(root, `ready-${mode}-right`)),
-      ])
-      await new Promise((resolve) => setTimeout(resolve, 250))
+      await marker(`ready-${mode}-${first}`)
+      await marker(`trying-${mode}-${second}`)
+      await sleep(150)
       assert.equal(
-        existsSync(join(root, `ready-${mode}-left`)) && existsSync(join(root, `ready-${mode}-right`)),
+        existsSync(join(root, `ready-${mode}-${second}`)),
         false,
         `${mode} workers both derived state before the first transaction committed`,
       )
       writeFileSync(join(root, 'release'), 'release')
-      const results = await Promise.all(children)
+      const results = await ended
       assert.deepEqual(results.map((result) => result.error), [undefined, undefined])
 
       const check = ensureLedger(root)
@@ -155,11 +144,12 @@ if (child) {
       }
       check.close()
     } finally {
+      stop.abort() // after a failure a worker may still be waiting for its marker
       rmSync(root, { recursive: true, force: true })
     }
   }
 
-  await run('emit')
-  await run('user-turn')
+  await run('emit', 'left', 'right')
+  await run('user-turn', 'right', 'left')
   console.log('BOOKING COPILOT EVENT SEQUENCE CONCURRENCY PROOF: emit/user-turn multi-process sequence unique and strictly monotonic')
 }

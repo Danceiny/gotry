@@ -38,6 +38,7 @@ import {
   type DshPlannerRunPort,
 } from '../src/booking-surface/dsh-planner.ts'
 import { PlannerBootAdmissionRefused, PlannerBootGate, type BootLease } from '../src/tenant-seam/boot-admission.ts'
+import { UNHURRIED_PLANNER, until } from './busy-machine-helper.ts'
 
 // Every managed port registers a process-exit hook.
 process.setMaxListeners(100)
@@ -60,14 +61,6 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
     return error
   }
   throw new assert.AssertionError({ message: 'expected the promise to reject' })
-}
-
-async function waitFor(condition: () => boolean, timeoutMs: number, label: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for: ${label}`)
-    await sleep(10)
-  }
 }
 
 /** A gate that remembers how many trees each caller asked for, which is what the port decided before it queued. */
@@ -107,22 +100,19 @@ const freshStateRoot = (): string => mkdtempSync(join(scratch, 'state-'))
 
 /** A port on a runtime that never comes up, so its trees stay exactly as they were started until the port closes. */
 async function heldPort(extra: Partial<DshEmbeddedBookingPlannerOptions> = {}): Promise<DshPlannerRunPort> {
-  const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, dshBin: HANGING_RUNTIME, ...extra })
+  const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, dshBin: HANGING_RUNTIME, ...UNHURRIED_PLANNER, ...extra })
   ports.push(port)
   return port
 }
 
-/** Processes that are this process's own children right now, the `ps` that reads the table left out. */
+/**
+ * The workers that are this process's own children right now. Other children do not count: the product asks `ps` about
+ * every new worker, and that `ps` is a child too, listed as `<defunct>` when it ends while this process waits for the table.
+ */
 function childCount(): number {
-  const table = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
-  const own = new RegExp(`^\\s*\\d+\\s+${process.pid}\\s+(.*)$`)
-  let count = 0
-  for (const line of table.split('\n')) {
-    const command = own.exec(line)?.[1]?.trim().split(/\s+/)[0]
-    if (command === undefined || command === 'ps' || command.endsWith('/ps')) continue
-    count += 1
-  }
-  return count
+  const table = execFileSync('/bin/ps', ['-A', '-o', 'ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
+  const ownWorker = new RegExp(`^\\s*${process.pid}\\s.*dsh-worker`)
+  return table.split('\n').filter((line) => ownWorker.test(line)).length
 }
 
 /** The planner's own scratch directories, which exist from the moment a port is created until it is closed. */
@@ -314,10 +304,10 @@ await check('S2 off and always are what they were: the environment variable alon
 await check('S3 the warm-up tree of the first port really comes up: its slot goes back on its own, while the task tree still holds its own', async () => {
   resetReplicaWarmupAttempt()
   const gate = new PlannerBootGate({ maxConcurrentBoots: 8, maxWaitMs: 30_000 })
-  const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, warmup: 'once', bootAdmission: gate })
+  const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, warmup: 'once', bootAdmission: gate, ...UNHURRIED_PLANNER })
   ports.push(port)
   assert.equal(gate.snapshot().booting, 2, 'the task tree and its warm-up tree hold one slot each')
-  await waitFor(() => gate.snapshot().booting === 1, 20_000, 'the warm-up tree\'s slot to come back')
+  await until(() => gate.snapshot().booting === 1, 'the warm-up tree\'s slot to come back', 20_000)
   assert.equal(replicaWarmupAttempted(), true)
   await port.close()
   assert.equal(gate.snapshot().booting, 0)
@@ -366,7 +356,7 @@ await check('L2 closing a port reaps its warm-up tree with its task tree, and no
   await spawnSettled()
   assert.equal(childCount() - before, 2)
   await port.close()
-  await waitFor(() => childCount() <= before, 10_000, 'both trees to be gone')
+  await until(() => childCount() <= before, 'both trees to be gone', 10_000)
   const after = childCount()
   await sleep(200)
   assert.equal(childCount(), after, 'and nothing was started afterwards')
@@ -390,7 +380,7 @@ await check('L3 a port that was refused by the gate, or abandoned while it waite
   assert.equal(replicaWarmupAttempted(), false, 'and the replica\'s attempt is still there')
   const controller = new AbortController()
   const waiting = createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, warmup: 'once', bootAdmission: gate, llmTickets: tickets }, { signal: controller.signal })
-  await waitFor(() => gate.snapshot().queued === 1, 5_000, 'the second caller to queue')
+  await until(() => gate.snapshot().queued === 1, 'the second caller to queue', 5_000)
   controller.abort()
   const abandoned = await rejection(waiting)
   assert.ok(abandoned instanceof PlannerBootAdmissionRefused)

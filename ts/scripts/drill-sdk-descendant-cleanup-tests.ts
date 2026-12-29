@@ -47,11 +47,12 @@ import { dirname, join, resolve } from 'node:path'
 
 import { HarnessClient, DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 import { spawnOwnedChild, signalOwnedChild, isOwnedProcessGroupEmpty, terminateOwnedChild } from '../../bin/gotry-process-liveness.js'
+import { assertPrompt, HANG_GUARD_MS } from './busy-machine-helper.ts'
 
 const DRILL_LABEL = 'simulated_trigger_drill'
 const TS_DIR = resolve(import.meta.dirname, '..')
 const REPO_ROOT = resolve(TS_DIR, '..')
-const SUITE_BUDGET_MS = 90_000
+const SUITE_BUDGET_MS = 3 * HANG_GUARD_MS
 const FLIP = 'IF THIS FLIPS, #422 premise changed'
 
 const require_ = createRequire(import.meta.url)
@@ -80,6 +81,11 @@ function ok(condition: unknown, message: string): void {
 
 function eq(actual: unknown, expected: unknown, message: string): void {
   ok(actual === expected, `${message} (actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)})`)
+}
+
+/** `assertPrompt`, recorded like every other check of this drill. */
+async function prompt(elapsedMs: number, idleBoundMs: number, message: string): Promise<void> {
+  try { await assertPrompt(elapsedMs, idleBoundMs, message); pass += 1 } catch (error) { ok(false, (error as Error).message) }
 }
 
 function observe(line: string): void {
@@ -145,13 +151,16 @@ function reapIfOwned(pid: number | null | undefined): void {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-async function waitFor(predicate: () => boolean, budgetMs: number): Promise<boolean> {
-  const deadline = Date.now() + budgetMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
+/** Whether it happened; on an idle machine it must not take more than `idleBoundMs`. */
+async function waitFor(predicate: () => boolean, idleBoundMs: number): Promise<boolean> {
+  const started = Date.now()
+  const deadline = started + HANG_GUARD_MS
+  while (!predicate()) {
+    if (Date.now() >= deadline) return false
     await sleep(10)
   }
-  return predicate()
+  await prompt(Date.now() - started, idleBoundMs, 'what the next check waited for')
+  return true
 }
 
 function readPid(path: string): number | null {
@@ -284,8 +293,8 @@ interface TreeObservation {
   grandchild: number | null
 }
 
-async function awaitTree(fixtures: FixtureSet, budgetMs = 8_000): Promise<TreeObservation> {
-  await waitFor(() => readPid(fixtures.leaderPidFile) !== null && readPid(fixtures.descendantPidFile) !== null && readPid(fixtures.grandchildPidFile) !== null, budgetMs)
+async function awaitTree(fixtures: FixtureSet): Promise<TreeObservation> {
+  await waitFor(() => readPid(fixtures.leaderPidFile) !== null && readPid(fixtures.descendantPidFile) !== null && readPid(fixtures.grandchildPidFile) !== null, 8_000)
   const tree = {
     leader: readPid(fixtures.leaderPidFile),
     descendant: readPid(fixtures.descendantPidFile),
@@ -363,7 +372,7 @@ try {
       closeMs = Date.now() - startedAt
 
       eq(await waitFor(() => !pidAlive(tree.leader), 2_000), true, 'S2-8 the SDK dispose ladder really reaped the direct child it owns')
-      ok(closeMs < 4_000, `S2-9 close() is bounded: ${closeMs}ms against a runtime that ignores SIGTERM and answers nothing`)
+      await prompt(closeMs, 4_000, 'S2-9 close() is bounded against a runtime that ignores SIGTERM and answers nothing')
 
       // THE #422 QUESTION, answered against 0.2.0-rc.2.
       const descendantSurvived = pidAlive(tree.descendant)
@@ -391,9 +400,9 @@ try {
       dshHome: join(root, 'dsh-home'),
       processCwd: root,
       env: fixtures.env,
-      initializeTimeoutMs: 2_000,
-      shutdownTimeoutMs: 1_000,
-      disposeEofGraceMs: 1_500,
+      initializeTimeoutMs: HANG_GUARD_MS,
+      shutdownTimeoutMs: HANG_GUARD_MS,
+      disposeEofGraceMs: HANG_GUARD_MS,
       disposeGraceMs: 500,
     })
     let tree: TreeObservation = { leader: null, descendant: null, grandchild: null }
@@ -407,7 +416,7 @@ try {
       await client.close()
       const closeMs = Date.now() - startedAt
       eq(await waitFor(() => !pidAlive(tree.leader), 2_000), true, 'S3-3 the cooperative leader exited on the shutdown/stdin-EOF tier')
-      ok(closeMs < 2_500, `S3-4 the cooperative teardown is faster than the forced one: ${closeMs}ms`)
+      await prompt(closeMs, 2_500, 'S3-4 the cooperative teardown sits out no tier of the ladder')
       eq(pidAlive(tree.descendant), true, `S3-5 PINNED: a COOPERATIVE clean exit also leaves the descendant running — the gap is ownership, not signal strength. ${FLIP}`)
       eq(pidAlive(tree.grandchild), true, `S3-6 PINNED: and the grandchild. ${FLIP}`)
       observe(`S3 cooperative teardown ${closeMs}ms: leader exited cleanly, descendant alive=${pidAlive(tree.descendant)}, grandchild alive=${pidAlive(tree.grandchild)}`)
@@ -430,9 +439,9 @@ try {
       cwd: root,
       processCwd: root,
       env: fixtures.env,
-      initializeTimeoutMs: 2_000,
-      shutdownTimeoutMs: 1_000,
-      disposeEofGraceMs: 1_500,
+      initializeTimeoutMs: HANG_GUARD_MS,
+      shutdownTimeoutMs: HANG_GUARD_MS,
+      disposeEofGraceMs: HANG_GUARD_MS,
       disposeGraceMs: 500,
     })
     let tree: TreeObservation = { leader: null, descendant: null, grandchild: null }
@@ -463,7 +472,8 @@ try {
       dshHome: join(root, 'dsh-home'),
       processCwd: root,
       env: { PATH: process.env.PATH ?? '' },
-      initializeTimeoutMs: 1_000,
+      // The runtime is gone before it could answer; the limit must not be what reports it.
+      initializeTimeoutMs: HANG_GUARD_MS,
       shutdownTimeoutMs: 200,
       disposeEofGraceMs: 200,
       disposeGraceMs: 300,
@@ -481,7 +491,7 @@ try {
     const failMs = Date.now() - startedAt
     await client.close()
     eq(errorName, 'TransportClosedError', `S5-1 PINNED: a missing dshBin surfaces as TransportClosedError, not a hang and not a silent success. ${FLIP}`)
-    ok(failMs < 3_000, `S5-2 the missing-binary failure is bounded: ${failMs}ms`)
+    await prompt(failMs, 3_000, 'S5-2 the missing-binary failure is bounded')
     // The precise semantics #422 asks to document: a missing binary is NOT an
     // ENOENT spawn error. Because `dshBin` is launched as `node <path>`, node
     // itself exits 1 and the SDK reports a transport closure; the real cause
@@ -502,7 +512,7 @@ try {
       dshHome: join(root, 'dsh-home'),
       processCwd: root,
       env: fixtures.env,
-      initializeTimeoutMs: 2_000,
+      initializeTimeoutMs: HANG_GUARD_MS,
       shutdownTimeoutMs: 500,
       disposeEofGraceMs: 800,
       disposeGraceMs: 400,
@@ -554,7 +564,7 @@ try {
       const cleanupMs = Date.now() - startedAt
       eq(await waitFor(() => !pidAlive(tree.leader) && !pidAlive(tree.descendant) && !pidAlive(tree.grandchild), 2_000), true, 'S7-5 CONTROL: bounded group cleanup reaped the leader AND the TERM-ignoring descendant AND the grandchild')
       eq(isOwnedProcessGroupEmpty(groupPid), true, 'S7-6 CONTROL: the private process group is observably empty')
-      ok(cleanupMs < 4_000, `S7-7 CONTROL: cleanup is bounded: ${cleanupMs}ms`)
+      await prompt(cleanupMs, 4_000, 'S7-7 CONTROL: cleanup is bounded')
       observe(`S7 CONTROL ARM (bin/gotry-process-liveness.js): private group cleanup in ${cleanupMs}ms left zero survivors — the guarantee the SDK direct transport does not provide`)
     } finally {
       signalOwnedChild(child, 'SIGKILL', groupPid)

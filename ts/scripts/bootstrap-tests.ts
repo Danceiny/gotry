@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname, delimiter } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runDoctorChecks as diagnose } from '../capabilities/doctor.ts'
+import { HANG_GUARD_MS, assertNotEarly, assertPrompt, until, untilGone, withGrowingLimit } from './busy-machine-helper.ts'
 
 const repoRoot = join(import.meta.dirname, '..', '..')
 const bootstrap = join(repoRoot, 'bin', 'gotry-bootstrap.js')
@@ -54,7 +55,7 @@ function runBootstrap(extraArgs: string[], extraEnv: Record<string, string>, boo
   try {
     const out = execFileSync('node', [bootstrapPath, ...extraArgs], {
       encoding: 'utf-8',
-      timeout: 60_000,
+      timeout: HANG_GUARD_MS,
       env: { ...process.env, ...extraEnv },
     })
     return { code: 0, out }
@@ -207,7 +208,7 @@ console.log('9. calendar 子命令(setup 状态面 on/off/status + doctor 三态
   const sumHome = mkdtempSync(join(tmpdir(), 'gotry-sum-test-'))
   const r = spawnSync('node', [bootstrap, 'doctor', '--summary'], {
     encoding: 'utf-8',
-    timeout: 60_000,
+    timeout: HANG_GUARD_MS,
     env: { ...process.env, HOME: sumHome },
   })
   assert.equal(r.status, 0, `doctor --summary 应恒 exit 0(不挡启动),实际 ${r.status}\n${r.stderr}`)
@@ -693,11 +694,11 @@ console.log('20. E2E launch-boundary(orchestrateWebLaunch × yes/no/non-TTY/part
 //     21c(POSIX 信号,仅非 win32):不喂答案,onboarding 阻塞等输入;先观察到 prompt,向父进程单独发
 //       SIGTERM,等终止 → 断言 TMPDIR 无 gotry-onboarding-* 与 gotry-cordis-* 残留、进程组无残留子进程、
 //       假 dsh 未被调用。超时 = FAIL(非 skip)。win32 仅跳过信号子例。
-//     21d(生产 onboarding 超时上界):TTY eligible + GOTRY_ONBOARDING_CHILD_TIMEOUT_MS=1000 + 不喂输入 →
-//       onboarding 挂起;断言 1s 超时后 inner 继续 web(假 dsh 启动)、无 gotry-onboarding-* 残留、exit 0。
+//     21d(生产 onboarding 超时上界):TTY eligible + GOTRY_ONBOARDING_CHILD_TIMEOUT_MS=1000 起步 + 不喂输入 →
+//       onboarding 挂起;断言超时后 inner 继续 web(假 dsh 启动)、无 gotry-onboarding-* 残留、exit 0。
 //     21f(POSIX yes 安装期间信号):喂 "y" 进入真实 setupHbcli → fake bash installer 睡眠;只向父进程
 //       SIGTERM,断言 inner/onboarding/bootstrap/installer 子树 bounded reap,假 dsh 未启动,无 temp/process 残留。
-//     21g(POSIX yes 安装期间 onboarding timeout):喂 "y" 进入 stubborn fake installer,等 child ready 后由 5s timeout 触发,
+//     21g(POSIX yes 安装期间 onboarding timeout):喂 "y" 进入 stubborn fake installer,等 child ready 后由 5s 起步的 timeout 触发,
 //       断言 outer grace 覆盖 bootstrap installer TERM+SIGKILL budget,installer 子树死净且继续 web。
 function buildPkgFixture(tmpRoot: string) {
   const pkgRoot = join(tmpRoot, 'pkg')
@@ -735,12 +736,19 @@ await sleep(Number.parseInt(process.env.FAKE_DSH_SLEEP_MS || '1500', 10))
 process.exit(0)
 `)
   // fixture-local CJS preload:让 inner 与 bootstrap 子进程认为 stdin 是 TTY,使 onboarding 走可 prompt 路径。
+  // onboarding 子进程另外记下自己的 pid;不是被信号结束、而是自己走到退出的,再记一行。
   // 仅作用于本临时 fixture,不复制/修改生产代码。
   const preloadPath = join(pkgRoot, 'fixture-tty-preload.cjs')
+  const onboardingLogPath = join(tmpRoot, 'onboarding.log')
   writeFileSync(preloadPath,
 `'use strict'
 // fixture-only: make spawned children think stdin is a TTY so onboarding is eligible.
 try { Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true }) } catch (e) {}
+if (process.argv.includes('onboarding')) {
+  const { appendFileSync } = require('node:fs')
+  appendFileSync(${JSON.stringify(onboardingLogPath)}, 'pid ' + process.pid + '\\n')
+  process.once('exit', (code) => appendFileSync(${JSON.stringify(onboardingLogPath)}, 'ended by itself, code ' + code + '\\n'))
+}
 `)
   const cwdDir = join(tmpRoot, 'cwd')
   const homeDir = join(tmpRoot, 'home')
@@ -751,7 +759,7 @@ try { Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable:
   mkdirSync(tmpDir, { recursive: true })
   mkdirSync(emptyDir, { recursive: true })
   const safePath = `${dirname(process.execPath)}${delimiter}${emptyDir}`
-  return { pkgRoot, pkgBin, markerPath, preloadPath, cwdDir, homeDir, tmpDir, safePath }
+  return { pkgRoot, pkgBin, markerPath, preloadPath, onboardingLogPath, cwdDir, homeDir, tmpDir, safePath }
 }
 
 function addSleepingInstallerFixture(tmpRoot: string, fixture: ReturnType<typeof buildPkgFixture>) {
@@ -814,9 +822,14 @@ function spawnInner(fixture: ReturnType<typeof buildPkgFixture>, opts: { tty: bo
 function collectOutput(child: FixtureChild) {
   const stdoutRef = { s: '' }
   let stderr = ''
+  let onboardingLimitCameAt: number | undefined
   child.stdout!.on('data', (c: Buffer) => { stdoutRef.s += c.toString('utf8') })
-  child.stderr!.on('data', (c: Buffer) => { stderr += c.toString('utf8') })
-  return { stdoutRef, getStderr: () => stderr }
+  child.stderr!.on('data', (c: Buffer) => {
+    stderr += c.toString('utf8')
+    // onboarding 的时限到了：inner 先写这一行，再发 TERM。
+    if (stderr.includes('onboarding child timeout after')) onboardingLimitCameAt ??= performance.now()
+  })
+  return { stdoutRef, getStderr: () => stderr, onboardingLimitCameAt: () => onboardingLimitCameAt }
 }
 
 function waitForChildCloseEvent(child: FixtureChild, ms: number) {
@@ -852,7 +865,7 @@ function rejectAfterFixtureReap(child: FixtureChild, reject: (reason?: unknown) 
 }
 
 // 等待 stdout 出现真实 onboarding prompt(证明 bootstrap 真的跑了 prompt 路径);超时 FAIL(非 skip)。
-function waitForPrompt(child: FixtureChild, stdoutRef: { s: string }, label: string, ms = 30_000) {
+function waitForPrompt(child: FixtureChild, stdoutRef: { s: string }, label: string, ms = HANG_GUARD_MS) {
   return new Promise<void>((resolve, reject) => {
     let done = false
     const cleanup = () => {
@@ -883,7 +896,7 @@ function waitForPrompt(child: FixtureChild, stdoutRef: { s: string }, label: str
   })
 }
 
-function waitForStdout(child: FixtureChild, stdoutRef: { s: string }, needle: string, label: string, ms = 30_000) {
+function waitForStdout(child: FixtureChild, stdoutRef: { s: string }, needle: string, label: string, ms = HANG_GUARD_MS) {
   return new Promise<void>((resolve, reject) => {
     let done = false
     const cleanup = () => {
@@ -914,7 +927,7 @@ function waitForStdout(child: FixtureChild, stdoutRef: { s: string }, needle: st
   })
 }
 
-function waitForFileText(child: FixtureChild, filePath: string, needle: string, stdoutRef: { s: string }, label: string, ms = 30_000) {
+function waitForFileText(child: FixtureChild, filePath: string, needle: string, stdoutRef: { s: string }, label: string, ms = HANG_GUARD_MS) {
   return new Promise<void>((resolve, reject) => {
     let done = false
     const cleanup = () => {
@@ -962,36 +975,33 @@ function processGroupId(pid: number) {
   }
 }
 
-async function waitForGone(label: string, pid: number, ms = 1_000) {
-  const deadline = Date.now() + ms
-  while (pidAlive(pid)) {
-    if (Date.now() >= deadline) throw new Error(`${label}: pid=${pid} 在 ${ms}ms 内仍存活`)
-    await new Promise<void>((resolve) => setImmediate(resolve))
-  }
-}
-
 function processGroupAlive(groupId: number) {
   try { process.kill(-groupId, 0); return true } catch { return false }
 }
 
+// inner 退出后，它的进程组里不能再有任何进程。机器忙时内核回收也要排队，所以等到没有为止；真有残留就一直在，到时限报错。
+const untilGroupGone = (child: FixtureChild, what: string) => until(() => !processGroupAlive(child.pid!), what, 500)
+
 // 创建完成 promise(必须在事件触发前创建,故在 spawn 后立即调用)。21a/21c 用 close 等流排空;
 // mode='exit' 在 exit 后立即 destroy 流(有 detached grandchild 持 stderr 管道,避免悬挂)。带超时兜底:
 // 超时则 SIGKILL 整个进程组 + destroy 流并 resolve(timedOut:true)——由调用方断言,永不 reject。
-function runFixture(child: FixtureChild, mode: 'close' | 'exit', _label: string, ms = 30_000) {
+function runFixture(child: FixtureChild, mode: 'close' | 'exit', _label: string, ms = HANG_GUARD_MS) {
   return new Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean }>((resolve) => {
     let done = false
+    let timedOut = false
     const destroyStreams = () => { try { child.stdout!.destroy() } catch { /* ignore */ } try { child.stderr!.destroy() } catch { /* ignore */ } }
-    const finish = (info: { exitCode: number | null; signal: string | null; timedOut?: boolean }) => {
+    const finish = (info: { exitCode: number | null; signal: string | null }) => {
       if (done) return
       done = true
       clearTimeout(t)
-      resolve({ exitCode: info.exitCode, signal: info.signal, timedOut: !!info.timedOut })
+      resolve({ exitCode: info.exitCode, signal: info.signal, timedOut })
     }
     const t = setTimeout(() => {
+      timedOut = true                                      // 下面的 kill 会先引来 exit/close,那也算超时
       void (async () => {
         await reapFixture(child)
         destroyStreams()
-        finish({ exitCode: null, signal: null, timedOut: true })
+        finish({ exitCode: null, signal: null })
       })()
     }, ms)
     // 所有 waiter 在调用后立即挂上，避免先 await exit 再错过 close；21a 的完成条件是 close。
@@ -1016,6 +1026,10 @@ async function reapFixture(child: FixtureChild) {
   return reap
 }
 
+// 发给 inner 一个 SIGTERM 到它退出，空闲机器上的上限：它自己的清理预算是 5s TERM + 1s KILL + 2s 重发信号的兜底。
+// 从发信号那一刻量起：fixture 启动、出 prompt 用了多久与此无关。
+const SIGNAL_TO_EXIT_MS = 15_000
+
 // 20g. prompt waiter 超时本身必须完成进程组清理,不能把 kill/reap 责任留给调用方 finally。
 //     父进程先启动并报告同组 grandchild;清理验证等待父/后代都消失,不依赖固定 sleep 调度。
 if (process.platform === 'win32') {
@@ -1033,7 +1047,7 @@ if (process.platform === 'win32') {
   const stdoutRef = { s: '' }
   child.stdout!.on('data', (chunk: Buffer) => { stdoutRef.s += chunk.toString('utf8') })
   try {
-    await waitForStdout(child, stdoutRef, 'grandchild-ready ', '20g', 1_000)
+    await waitForStdout(child, stdoutRef, 'grandchild-ready ', '20g')
     const grandchildPid = Number(stdoutRef.s.match(/grandchild-ready (\d+)/)?.[1])
     assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1, `20g: 必须报告有效 grandchild pid\n${stdoutRef.s}`)
     assert.equal(pidAlive(grandchildPid), true, `20g: grandchild(pid=${grandchildPid}) 必须在 waiter 前存活`)
@@ -1042,8 +1056,8 @@ if (process.platform === 'win32') {
     assert.ok(parentGroup, `20g: 无法读取 parent(pid=${child.pid!}) PGID`)
     assert.equal(grandchildGroup, parentGroup, `20g: parent/grandchild 必须同组(parent=${parentGroup},grandchild=${grandchildGroup})`)
     await assert.rejects(waitForPrompt(child, stdoutRef, '20g', 0), /未在 0ms 内观察到 onboarding prompt/)
-    await waitForGone('20g parent', child.pid!, 1_000)
-    await waitForGone('20g grandchild', grandchildPid, 1_000)
+    await untilGone(child.pid!, '20g parent', 1_000)
+    await untilGone(grandchildPid, '20g grandchild', 1_000)
     assert.equal(pidAlive(child.pid!), false, '20g: prompt waiter 失败后 parent 必须消失')
     assert.equal(pidAlive(grandchildPid), false, '20g: prompt waiter 失败后 grandchild 必须消失')
     assert.equal(processGroupAlive(parentGroup!), false, `20g: process group(${parentGroup}) 必须无残留成员`)
@@ -1074,7 +1088,7 @@ console.log('20g. prompt waiter timeout → active same-group grandchild + bound
     await assert.rejects(waitForPrompt(fakeChild, stdoutRef, '20h', 0), /未在 0ms 内观察到 onboarding prompt/)
     await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(unhandled, null, '20h: cleanup timeout/failure 不得产生 unhandled rejection')
-    assert.ok(Date.now() - started < 1_500, '20h: cleanup timeout 必须有界返回')
+    await assertPrompt(Date.now() - started, 1_500, '20h: cleanup timeout 必须有界返回')
   } finally {
     process.off('unhandledRejection', onUnhandled)
   }
@@ -1159,24 +1173,26 @@ if (process.platform === 'win32') {
     const { stdoutRef, getStderr } = collectOutput(child)
     // 完成 promise 必须在 process.kill 之前创建,避免错过 'exit'/'close' 事件。
     // 信号时未到 launchWeb → 无 detached doctor grandchild → 等 close 排空流。
-    const done = runFixture(child, 'close', '21c', 15_000)
+    const done = runFixture(child, 'close', '21c')
     // 先观察到真实 prompt(证明 onboarding 子进程真的在等输入)
     await waitForPrompt(child, stdoutRef, '21c')
     // 不喂答案,onboarding 阻塞等输入;向父进程(inner)单独发 SIGTERM
+    const signalled = Date.now()
     process.kill(child.pid!, 'SIGTERM')
     const res = await done
     assert.equal(res.timedOut, false, '21c: inner 应在超时前响应 SIGTERM 终止(超时=FAIL,非 skip)')
-    // 给 OS 一点回收时间
-    await new Promise((r) => setTimeout(r, 500))
+    await assertPrompt(Date.now() - signalled, SIGNAL_TO_EXIT_MS, '21c: 从 SIGTERM 到 inner 退出')
     // TMPDIR 无残留 gotry-onboarding-* 与 gotry-cordis-*(信号路径清理)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
     assert.equal(leftoverOnboard.length, 0, `21c: 信号路径清了 result 目录,残留: ${leftoverOnboard.join(',')}`)
     assert.equal(leftoverCordis.length, 0, `21c: 信号路径清了 patch 目录,残留: ${leftoverCordis.join(',')}`)
-    // 进程组无残留子进程
-    let groupAlive = true
-    try { process.kill(-child.pid!, 0) } catch { groupAlive = false }
-    assert.equal(groupAlive, false, '21c: inner 退出后进程组无残留子进程')
+    await untilGroupGone(child, '21c: inner 退出后进程组无残留子进程')
+    // onboarding 子进程不在这个组里。它没了也可能只是因为 inner 一退出、测试进程就关掉了那根标准输入管道,提示读到结尾便自己退出,
+    // 所以要看它是怎么结束的:被转发的信号结束,就只留下 pid 那一行。
+    const onboarding = readFileSync(fixture.onboardingLogPath, 'utf-8')
+    assert.match(onboarding, /^pid \d+\n$/, `21c: onboarding 子进程必须由转发的 SIGTERM 结束,而不是等 inner 退出后自己退出\n${onboarding}`)
+    await untilGone(Number(onboarding.slice('pid '.length)), '21c: onboarding 子进程', 500)
     // 信号时还在 onboarding,未到 launchWeb → 假 dsh 未被调用
     assert.ok(!existsSync(fixture.markerPath), '21c: 信号时未到 web 启动,假 dsh 未被调用')
     void getStderr
@@ -1206,32 +1222,31 @@ if (process.platform === 'win32') {
       },
     })
     const { stdoutRef, getStderr } = collectOutput(child)
-    const done = runFixture(child, 'close', '21f', 15_000)
+    const done = runFixture(child, 'close', '21f')
     await waitForPrompt(child, stdoutRef, '21f')
     child.stdin!.write('y\n')
     await waitForStdout(child, stdoutRef, '开始自动配置可安装项', '21f')
     await waitForFileText(child, installer.installerMarkerPath, 'stubborn-child-ready ', stdoutRef, '21f')
+    const signalled = Date.now()
     process.kill(child.pid!, 'SIGTERM')
     const res = await done
     const stderr = getStderr()
     assert.equal(res.timedOut, false, `21f: yes 安装期间 parent SIGTERM 应有界终止\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
     assert.ok(res.signal === 'SIGTERM' || res.exitCode === 143, `21f: 父进程应以 SIGTERM 或 143 fallback 终止,实际 code=${res.exitCode},signal=${res.signal}\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
-    await new Promise((r) => setTimeout(r, 500))
+    await assertPrompt(Date.now() - signalled, SIGNAL_TO_EXIT_MS, '21f: 从 SIGTERM 到 inner 退出')
     const installerLog = readFileSync(installer.installerMarkerPath, 'utf-8')
     assert.match(installerLog, /bash-start \d+/, '21f: fake bash installer 已启动')
     assert.match(installerLog, /bash-term-ignored \d+/, `21f: fake installer 必须忽略 TERM,证明后续依赖 SIGKILL group\n${installerLog}`)
     assert.match(installerLog, /child-term-ignored \d+/, `21f: stubborn child 必须已装好 handler 并忽略 TERM\n${installerLog}`)
     const sleepPid = Number((installerLog.match(/sleep-pid (\d+)/) ?? [])[1])
     assert.ok(Number.isInteger(sleepPid) && sleepPid > 1, `21f: installer log 应记录 sleep 子进程 pid\n${installerLog}`)
-    assert.equal(pidAlive(sleepPid), false, `21f: fake installer 的 sleep 子进程应已被 reap(pid=${sleepPid})\n${installerLog}`)
+    await untilGone(sleepPid, '21f: fake installer 的 sleep 子进程', 500)
     assert.ok(!installerLog.includes('bash-finished'), `21f: 安装器不应自然跑完\n${installerLog}`)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
     assert.equal(leftoverOnboard.length, 0, `21f: yes 安装信号路径清了 result 目录,残留: ${leftoverOnboard.join(',')}`)
     assert.equal(leftoverCordis.length, 0, `21f: yes 安装信号路径清了 patch 目录,残留: ${leftoverCordis.join(',')}`)
-    let groupAlive = true
-    try { process.kill(-child.pid!, 0) } catch { groupAlive = false }
-    assert.equal(groupAlive, false, '21f: yes 安装信号后 inner 进程组无残留子进程')
+    await untilGroupGone(child, '21f: yes 安装信号后 inner 进程组无残留子进程')
     assert.ok(!existsSync(fixture.markerPath), '21f: 信号时仍在安装,onboarding 未到 web 启动,假 dsh 未被调用')
   } finally {
     if (child) await reapFixture(child)
@@ -1241,14 +1256,16 @@ if (process.platform === 'win32') {
 }
 
 // 21g. POSIX yes 安装期间 onboarding timeout:outer grace 必须覆盖 bootstrap installer TERM+SIGKILL budget。
+//      时限必须到，但要晚于安装器子进程就绪；先到的那一轮什么也说明不了，时限加倍重来。
 if (process.platform === 'win32') {
   console.log('21g. POSIX yes-path installer timeout cleanup(SKIP on win32:POSIX 安装器进程组子例不适用,平台限制)')
-} else {
+} else await withGrowingLimit(5_000, '21g: 安装器的子进程在 onboarding 时限之前就绪', async (limitMs) => {
   const tmpRoot = mkdtempSync(join(tmpdir(), 'gotry-pkg-21g-'))
   let child: FixtureChild | null = null
   try {
     const fixture = buildPkgFixture(tmpRoot)
     const installer = addSleepingInstallerFixture(tmpRoot, fixture)
+    const started = performance.now()
     child = spawnInner(fixture, {
       tty: true,
       env: {
@@ -1256,61 +1273,80 @@ if (process.platform === 'win32') {
         GOTRY_SETUP_REACH: '0',
         GOTRY_SETUP_SIDEBAR: '0',
         GOTRY_TEST_INSTALLER_MARKER: installer.installerMarkerPath,
-        GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: '5000',
+        GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: String(limitMs),
       },
     })
-    const { stdoutRef, getStderr } = collectOutput(child)
-    const done = runFixture(child, 'exit', '21g', 30_000)
-    await waitForPrompt(child, stdoutRef, '21g')
-    child.stdin!.write('y\n')
-    await waitForStdout(child, stdoutRef, '开始自动配置可安装项', '21g')
-    await waitForFileText(child, installer.installerMarkerPath, 'stubborn-child-ready ', stdoutRef, '21g')
+    const { stdoutRef, getStderr, onboardingLimitCameAt } = collectOutput(child)
+    const done = runFixture(child, 'exit', '21g')
+    try {
+      await waitForPrompt(child, stdoutRef, '21g')
+      child.stdin!.write('y\n')
+      await waitForStdout(child, stdoutRef, '开始自动配置可安装项', '21g')
+      await waitForFileText(child, installer.installerMarkerPath, 'stubborn-child-ready ', stdoutRef, '21g')
+    } catch (error) {
+      const cameAt = onboardingLimitCameAt()
+      if (cameAt === undefined) throw error
+      assertNotEarly(cameAt - started, limitMs, '21g: onboarding')
+      return undefined
+    }
     const res = await done
+    assertNotEarly((onboardingLimitCameAt() ?? 0) - started, limitMs, '21g: onboarding')
     const stderr = getStderr()
     assert.equal(res.timedOut, false, `21g: accepted install timeout 后应继续 web,不应整体超时\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
     assert.equal(res.exitCode, 0, `21g: accepted install timeout 后 inner 继续 web 应 exit 0\nstderr:\n${stderr.slice(-1200)}\nstdout:\n${stdoutRef.s.slice(-800)}`)
-    assert.match(stderr, /onboarding child timeout after 5000ms; continuing to web/, '21g: stderr 应含精简 timeout 诊断')
+    assert.match(stderr, new RegExp(`onboarding child timeout after ${limitMs}ms; continuing to web`), '21g: stderr 应含精简 timeout 诊断')
     assert.ok(existsSync(fixture.markerPath), '21g: timeout 后应继续到 fake dsh web')
     const lines = readFileSync(fixture.markerPath, 'utf-8').split('\n').filter((l) => l.trim())
     assert.equal(lines.length, 1, '21g: fake dsh 恰好启动一次')
-    await new Promise((r) => setTimeout(r, 500))
     const installerLog = readFileSync(installer.installerMarkerPath, 'utf-8')
+    // TERM 先到、子进程后就绪的那一轮同样不算：日志里的先后说明了一切。
+    const firstTerm = installerLog.indexOf('term-ignored')
+    if (firstTerm >= 0 && firstTerm < installerLog.indexOf('stubborn-child-ready')) return undefined
     assert.match(installerLog, /bash-start \d+/, '21g: fake bash installer 已启动')
     assert.match(installerLog, /bash-term-ignored \d+/, `21g: fake installer 必须忽略 TERM,证明 timeout 依赖 SIGKILL group\n${installerLog}`)
     assert.match(installerLog, /child-term-ignored \d+/, `21g: stubborn child 必须已装好 handler 并忽略 TERM\n${installerLog}`)
     const sleepPid = Number((installerLog.match(/sleep-pid (\d+)/) ?? [])[1])
     assert.ok(Number.isInteger(sleepPid) && sleepPid > 1, `21g: installer log 应记录 stubborn 子进程 pid\n${installerLog}`)
-    assert.equal(pidAlive(sleepPid), false, `21g: timeout 后 stubborn installer 子进程应已被 reap(pid=${sleepPid})\n${installerLog}`)
+    await untilGone(sleepPid, '21g: timeout 后 stubborn installer 子进程', 500)
     assert.ok(!installerLog.includes('bash-finished'), `21g: stubborn 安装器不应自然跑完\n${installerLog}`)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
     assert.equal(leftoverOnboard.length, 0, `21g: timeout yes 安装路径清了 result 目录,残留: ${leftoverOnboard.join(',')}`)
     assert.equal(leftoverCordis.length, 0, `21g: timeout yes 安装路径清了 patch 目录,残留: ${leftoverCordis.join(',')}`)
-    let groupAlive = true
-    try { process.kill(-child.pid!, 0) } catch { groupAlive = false }
-    assert.equal(groupAlive, false, '21g: timeout yes 安装后 inner 进程组无残留子进程')
+    await untilGroupGone(child, '21g: timeout yes 安装后 inner 进程组无残留子进程')
   } finally {
     if (child) await reapFixture(child)
     try { rmSync(tmpRoot, { recursive: true, force: true }) } catch { /* ignore */ }
   }
   console.log('21g. POSIX yes-path installer timeout cleanup(onboarding timeout during fake hbcli install → installer SIGKILL group + web continues)OK')
-}
+  return true
+})
 
-// 21d. 生产 onboarding 超时上界:TTY eligible + 注入 1000ms 超时 + 不喂输入 → onboarding 挂起被 SIGTERM/SIGKILL,
+// 21d. 生产 onboarding 超时上界:TTY eligible + 注入 1000ms 起步的超时 + 不喂输入 → onboarding 挂起被 SIGTERM/SIGKILL,
 //     inner 继续 web(prompted:false),无 result 目录残留,exit 0。证明超时不挡 web、不留进程/目录。
-{
+//     超时必须到，但要晚于 prompt 出现；先到的那一轮不算，时限加倍重来。
+await withGrowingLimit(1_000, '21d: prompt 在 onboarding 时限之前出现', async (limitMs) => {
   const tmpRoot = mkdtempSync(join(tmpdir(), 'gotry-pkg-21d-'))
   let child: FixtureChild | null = null
   try {
     const fixture = buildPkgFixture(tmpRoot)
-    child = spawnInner(fixture, { tty: true, env: { GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: '1000' } })
-    const { stdoutRef, getStderr } = collectOutput(child)
+    const started = performance.now()
+    child = spawnInner(fixture, { tty: true, env: { GOTRY_ONBOARDING_CHILD_TIMEOUT_MS: String(limitMs) } })
+    const { stdoutRef, getStderr, onboardingLimitCameAt } = collectOutput(child)
     // 超时后 prompted:false → runSummary 跑 detached doctor(持 stderr);用 'exit' + destroy 避免悬挂。
-    const done = runFixture(child, 'exit', '21d', 30_000)
+    const done = runFixture(child, 'exit', '21d')
     // 先观察到 prompt(证明 onboarding 真的进入了可 prompt 路径并在等输入)
-    await waitForPrompt(child, stdoutRef, '21d')
-    // 不喂输入:1s 后 inner 超时杀 onboarding 子,继续 web
+    try {
+      await waitForPrompt(child, stdoutRef, '21d')
+    } catch (error) {
+      const cameAt = onboardingLimitCameAt()
+      if (cameAt === undefined) throw error
+      assertNotEarly(cameAt - started, limitMs, '21d: onboarding')
+      return undefined
+    }
+    // 不喂输入:时限一到 inner 就杀 onboarding 子,继续 web
     const res = await done
+    assertNotEarly((onboardingLimitCameAt() ?? 0) - started, limitMs, '21d: onboarding')
     const stdout = stdoutRef.s
     const stderr = getStderr()
     assert.equal(res.timedOut, false, `21d: 超时后应继续 web 并正常退出而非整体超时\nstderr:\n${stderr.slice(-1200)}`)
@@ -1318,22 +1354,20 @@ if (process.platform === 'win32') {
     assert.ok(existsSync(fixture.markerPath), '21d: onboarding 超时后 inner 继续 web → 假 dsh 被调用(超时不挡 web)')
     const lines = readFileSync(fixture.markerPath, 'utf-8').split('\n').filter((l) => l.trim())
     assert.equal(lines.length, 1, '21d: 假 dsh 恰好被调用一次')
-    assert.match(stderr, /onboarding child timeout after 1000ms; continuing to web/, '21d: stderr 应含精简 timeout 诊断')
+    assert.match(stderr, new RegExp(`onboarding child timeout after ${limitMs}ms; continuing to web`), '21d: stderr 应含精简 timeout 诊断')
     // 超时路径清了 result 目录(finally)
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
     assert.equal(leftoverOnboard.length, 0, `21d: 超时路径清了 result 目录,残留: ${leftoverOnboard.join(',')}`)
     assert.equal(leftoverCordis.length, 0, `21d: 超时后正常退出清了 patch 目录,残留: ${leftoverCordis.join(',')}`)
-    await new Promise((r) => setTimeout(r, 500))
-    let groupAlive = true
-    try { process.kill(-child.pid!, 0) } catch { groupAlive = false }
-    assert.equal(groupAlive, false, '21d: 超时后进程组无残留子进程')
+    await untilGroupGone(child, '21d: 超时后进程组无残留子进程')
+    return true
   } finally {
     if (child) await reapFixture(child)
     try { rmSync(tmpRoot, { recursive: true, force: true }) } catch { /* ignore */ }
   }
-}
-console.log('21d. onboarding 超时上界(1000ms 注入 → 杀子继续 web,无残留,exit 0)OK')
+})
+console.log('21d. onboarding 超时上界(注入短时限 → 杀子继续 web,无残留,exit 0)OK')
 
 // 21e. POSIX later-lifecycle signal:先拒绝 onboarding,等假 dsh 已启动,只打父进程 SIGTERM。
 //      证明信号转发监听器没有在 onboarding 后过早注销,仍会终止活跃 dsh 子进程并清 patch/result。
@@ -1344,12 +1378,14 @@ if (process.platform === 'win32') {
   let child: FixtureChild | null = null
   try {
     const fixture = buildPkgFixture(tmpRoot)
-    child = spawnInner(fixture, { tty: true, env: { FAKE_DSH_SLEEP_MS: '30000' } })
+    // 假 dsh 要活得比 untilGroupGone 等得久,否则它自己醒来退出也会被当成被清掉。
+    child = spawnInner(fixture, { tty: true, env: { FAKE_DSH_SLEEP_MS: String(2 * HANG_GUARD_MS) } })
     const { stdoutRef, getStderr } = collectOutput(child)
-    const done = runFixture(child, 'close', '21e', 15_000)
+    const done = runFixture(child, 'close', '21e')
     await waitForPrompt(child, stdoutRef, '21e')
     child.stdin!.write('n\n')
     await waitForStdout(child, stdoutRef, '[fake-dsh] web launch', '21e')
+    const signalled = Date.now()
     process.kill(child.pid!, 'SIGTERM')
     const res = await done
     const stderr = getStderr()
@@ -1357,14 +1393,12 @@ if (process.platform === 'win32') {
     assert.ok(res.signal === 'SIGTERM' || res.exitCode === 143, `21e: 父进程应以 SIGTERM 或 143 fallback 终止,实际 code=${res.exitCode},signal=${res.signal}\nstderr:\n${stderr.slice(-1200)}`)
     const lines = readFileSync(fixture.markerPath, 'utf-8').split('\n').filter((l) => l.trim())
     assert.equal(lines.length, 1, '21e: 假 dsh 恰好启动一次')
-    await new Promise((r) => setTimeout(r, 500))
+    await assertPrompt(Date.now() - signalled, SIGNAL_TO_EXIT_MS, '21e: 从 SIGTERM 到 inner 退出')
     const leftoverOnboard = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-onboarding-'))
     const leftoverCordis = readdirSync(fixture.tmpDir).filter((n) => n.startsWith('gotry-cordis-'))
     assert.equal(leftoverOnboard.length, 0, `21e: later-lifecycle 信号后无 result 目录残留: ${leftoverOnboard.join(',')}`)
     assert.equal(leftoverCordis.length, 0, `21e: later-lifecycle 信号后无 patch 目录残留: ${leftoverCordis.join(',')}`)
-    let groupAlive = true
-    try { process.kill(-child.pid!, 0) } catch { groupAlive = false }
-    assert.equal(groupAlive, false, '21e: later-lifecycle 信号后进程组无残留子进程')
+    await untilGroupGone(child, '21e: later-lifecycle 信号后进程组无残留子进程')
   } finally {
     if (child) await reapFixture(child)
     try { rmSync(tmpRoot, { recursive: true, force: true }) } catch { /* ignore */ }

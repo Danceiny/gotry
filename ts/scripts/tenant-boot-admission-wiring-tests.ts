@@ -44,7 +44,8 @@ import { startLlmCredentialBroker } from '../src/tenant-seam/llm-broker.ts'
 import { DEFAULT_QUOTA_POLICY, deriveSeamTenant, QuotaExceededError, StaticOrganizationKeyring, TenantQuotas } from '../src/tenant-seam/index.ts'
 import { ObservabilityHub } from '../src/tenant-state/observability.ts'
 import { MetricsSink } from '../src/tenant-state/metrics-sink.ts'
-import { makeFleet, makeService, MODEL, PRICE_TABLE, ROOMY, searchRunDecision, tenantOf, userTurn, type Service } from './tenant-seam-test-kit.ts'
+import { HANG_GUARD_MS, until } from './busy-machine-helper.ts'
+import { makeFleet, makeService, MODEL, PRICE_TABLE, ROOMY, searchRunDecision, tenantOf, unhurriedPlannerLimits, userTurn, type Service } from './tenant-seam-test-kit.ts'
 
 // Every managed port registers a process-exit hook.
 process.setMaxListeners(100)
@@ -503,13 +504,7 @@ const errorCodeOf = (text: string): string | undefined => text
   .find((event) => event.kind === 'error')?.error?.code
 
 /** Waits until the holder's planner exists, which is the moment the gate has no slot left. */
-async function untilHolderExists(created: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5_000
-  while (!created()) {
-    if (Date.now() >= deadline) throw new Error('the holder\'s planner was never built')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
+const untilHolderExists = (created: () => boolean): Promise<void> => until(created, 'the holder\'s planner to be built', 5_000)
 
 await check('M1 a turn the gate refused before it started anything is charged nothing: no tree, no call, no worst case', async () => {
   let holderOptions: DshEmbeddedBookingPlannerOptions | undefined
@@ -578,6 +573,8 @@ await check('R1 the real planner of the tenant form still writes its `[booking-c
   const provider = createDshTenantPlannerProvider({
     llmTickets: broker,
     env: { PATH: process.env.PATH, DEEPSEEK_PROVIDER: 'gateway-chat', DEEPSEEK_MODEL: 'probe-model' },
+    resourceLimits: unhurriedPlannerLimits(),
+    cleanupDeadlineMs: HANG_GUARD_MS,
   })
   const service = await makeService(fleet, 'r1', cleanups, {
     provider: {

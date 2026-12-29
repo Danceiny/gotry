@@ -18,12 +18,23 @@ import {
   createRealRunPort,
   resolveRealRunPortConfig,
   DSH_EMBEDDED_BOOKING_TOOL_NAMES,
+  PLANNER_BOOT_BUDGET_MS,
+  PLANNER_TURN_TIMEOUT_MS,
   type DshPlannerTurnMetric,
   type DshPlannerRunPort,
 } from '../src/booking-surface/dsh-planner.ts'
 import { bookingDigest, type BookingActionCheckpoint, type BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import type { BookingCopilotTurn, BookingReadAction, BookingWorkspaceSnapshot } from '../src/booking-surface/contracts.ts'
 import { throwWithCleanupFailures } from './booking-copilot-cleanup-proof-helper.ts'
+import { assertNotEarly, assertPrompt, HANG_GUARD_MS, silentTurnLimits, UNHURRIED_PLANNER, within, withGrowingLimit } from './busy-machine-helper.ts'
+
+/**
+ * The real runs of this regression are given all the time they need. While they had the limits of a deployment, 5 s for a
+ * start and 12 s for a turn, they also noticed a runtime that had become too slow for these limits, by failing. This file
+ * asserts it instead, for each of its starts and right after it, while the machine is as busy as it was.
+ */
+const assertStartFits = (bootMs: number, which: string): Promise<void> =>
+  assertPrompt(bootMs, PLANNER_BOOT_BUDGET_MS, `${which} is over within the boot budget of a deployment`)
 
 const action = {
   schemaVersion: 'booking.surface',
@@ -96,8 +107,7 @@ function objectKeys(value: unknown): string[] {
 const requests: Array<{ headers: Record<string, string | string[] | undefined>; body: any }> = []
 let modelCall = 0
 let continuationServed = false
-let observeStalledRequest!: () => void
-const stalledRequestObserved = new Promise<void>((resolve) => { observeStalledRequest = resolve })
+const stalledRequests: string[] = []
 const modelServer = createServer((req, res) => {
   const parts: Buffer[] = []
   req.on('data', (part: Buffer) => parts.push(part))
@@ -107,7 +117,7 @@ const modelServer = createServer((req, res) => {
     modelCall += 1
     if (JSON.stringify(body).includes('STALL_PROVIDER_PROOF')) {
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
-      observeStalledRequest()
+      stalledRequests.push(JSON.stringify(body))
       return
     }
     // Script by request content, not call order: the prose-only retry budget
@@ -218,7 +228,7 @@ function runCleanupNegativeControl(): void {
   const nodeBinary = process.execPath
   const tsxCli = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
   const helper = fileURLToPath(new URL('./booking-copilot-cleanup-proof-helper.ts', import.meta.url))
-  const child = spawnSync(nodeBinary, [tsxCli, helper, '--negative-control'], { encoding: 'utf8', timeout: 5_000 })
+  const child = spawnSync(nodeBinary, [tsxCli, helper, '--negative-control'], { encoding: 'utf8', timeout: HANG_GUARD_MS })
   assert.equal(child.error, undefined, `cleanup negative control spawned with ${nodeBinary}`)
   assert.equal(child.signal, null, 'cleanup negative control exits before its bound')
   assert.equal(child.status, 0, `cleanup negative control passed: ${child.stderr}`)
@@ -282,10 +292,11 @@ try {
       HOTELBYTE_TOKEN: 'must-not-enter-dsh',
     },
     maxTokens: 512,
+    ...UNHURRIED_PLANNER, // none of these turns is about a limit
     onMetric: (metric) => plannerMetrics.push(metric),
   })
   const session = planner.plannerFactory(task)
-  const decisions = await session.next({ turn, task })
+  const decisions = await within(session.next({ turn, task }), 'the first turn')
   assert.equal(decisions.length, 1)
   assert.equal(decisions[0]?.kind, 'operation')
   if (decisions[0]?.kind !== 'operation') throw new Error('real dsh did not materialize a booking operation')
@@ -315,6 +326,8 @@ try {
   // the provider window it shares.
   assert.equal(plannerMetrics[0]?.bootMode, 'started', 'a turn that owns a fresh runtime reports its own boot')
   assert.ok(Number.isSafeInteger(plannerMetrics[0]?.bootMs) && plannerMetrics[0]!.bootMs! > 0, 'the turn records the measured initialize cost')
+  await assertStartFits(plannerMetrics[0]!.bootMs!, 'the first start of a real runtime')
+  await assertPrompt(plannerMetrics[0]!.elapsedMs, PLANNER_TURN_TIMEOUT_MS, 'a real turn, the start of its runtime included, is answered within the turn timeout of a deployment')
   // 0.2.0-rc.2 Messages 线型:system 不在 messages 里,是请求体顶层 system 字段。
   const firstSystem = requests[0]!.body.system
   assert.ok(typeof firstSystem === 'string' && firstSystem.length > 0, 'first model request carries a system message produced by dsh system-prompt')
@@ -345,7 +358,8 @@ try {
   // 0.2.0-rc.2 认证头随线型变化(authorization Bearer 或 x-api-key);断言凭据到达,不锁单一头部。
   assert.ok(requests[0]!.headers.authorization === 'Bearer fixture-model-key' || requests[0]!.headers['x-api-key'] === 'fixture-model-key', 'provider credential reaches the provider via the standard auth header')
   assert.ok(!JSON.stringify(requests).includes('must-not-enter-dsh'), 'BFF and portal credentials never enter the dsh model transport')
-  const proseDecisions = await session.next({ turn, task })
+  const proseDecisions = await within(session.next({ turn, task }), 'the turn that is answered in prose', PLANNER_TURN_TIMEOUT_MS)
+  await assertStartFits(plannerMetrics[1]!.bootMs!, 'the start of the runtime of the second turn')
   assert.equal(proseDecisions[0]?.kind, 'error', 'assistant prose without a tool call never becomes a decision')
   const continuation: BookingCopilotTurn = {
     schemaVersion: 'booking.surface' as const, kind: 'action.receipt.continuation' as const, taskId: task.taskId, workspace,
@@ -354,7 +368,12 @@ try {
   }
   const continuationWorkspace = { ...workspace, revision: 1, results: { status: 'ready' as const, resultCount: 1 } }
   const boundContinuation = { ...continuation, workspace: continuationWorkspace }
-  const continuationDecisions = await session.next({ turn: boundContinuation, task: { ...task, revision: 1, workspaceSnapshot: continuationWorkspace, lastCompletedAction: completedCheckpoint(decisions[0].action, task.lastTurnId!), lastReceipt: continuation.kind === 'action.receipt.continuation' ? continuation.receipt : undefined } })
+  const continuationDecisions = await within(
+    session.next({ turn: boundContinuation, task: { ...task, revision: 1, workspaceSnapshot: continuationWorkspace, lastCompletedAction: completedCheckpoint(decisions[0].action, task.lastTurnId!), lastReceipt: continuation.kind === 'action.receipt.continuation' ? continuation.receipt : undefined } }),
+    'the turn that continues from a receipt',
+    PLANNER_TURN_TIMEOUT_MS,
+  )
+  await assertStartFits(plannerMetrics[2]!.bootMs!, 'the start of the runtime of the third turn')
   assert.deepEqual(continuationDecisions, [{ kind: 'terminal', terminal: { status: 'completed', summary: 'search_results_ready', factRefs: [] } }], 'real dsh materializes terminal status and summary from the authoritative receipt')
 
   // Real SDK/subprocess timeout proof: the user-visible decision deadline is
@@ -379,49 +398,59 @@ try {
   // This case measures a provider stall, after the SAME task-owned port has
   // completed real SDK initialize. Cold-start timeout is covered separately
   // by booking-copilot-dsh-readiness-proof.ts without relaxing this deadline.
-  const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
-  process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
-  try {
-    stalledPort = await createRealRunPort({
-      stateRoot,
-      env: {
-        PATH: process.env.PATH,
-        DEEPSEEK_API_KEY: 'fixture-model-key',
-        DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
-      },
-      maxTokens: 512,
-    })
-  } finally {
-    if (priorWarmup === undefined) delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
-    else process.env.GOTRY_BOOKING_COPILOT_WARMUP = priorWarmup
-  }
-  await stalledPort.warmup!()
-  const readyStalledPort = stalledPort
-  stalledPlanner = await createDshEmbeddedBookingPlanner({
-    runPortFactory: () => readyStalledPort,
-    turnTimeoutMs: 1_500,
+  // An initialized runtime gets to its provider in a small part of the time that a start takes here.
+  const stalled = await withGrowingLimit(Math.max(1_000, plannerMetrics[0]!.bootMs!), 'a real provider that is reached and then stalls', async (limitMs) => {
+    const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
+    process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
+    let realPort: DshPlannerRunPort
+    try {
+      realPort = await createRealRunPort({
+        stateRoot,
+        env: {
+          PATH: process.env.PATH,
+          DEEPSEEK_API_KEY: 'fixture-model-key',
+          DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
+        },
+        maxTokens: 512,
+        bootBudgetMs: HANG_GUARD_MS,
+        cleanupDeadlineMs: HANG_GUARD_MS,
+      })
+    } finally {
+      if (priorWarmup === undefined) delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
+      else process.env.GOTRY_BOOKING_COPILOT_WARMUP = priorWarmup
+    }
+    stalledPort = realPort
+    await within(realPort.warmup!(), 'the initialize of the stalled runtime')
+    await assertStartFits(realPort.bootObservation!()!.initializeMs, 'the start of the runtime that is to stall')
+    const limits = silentTurnLimits(limitMs)
+    const children = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
+    // The teardown is held back until the decision is there: a decision that waited for it would never come.
+    let letTeardownGo!: () => void
+    const teardownMayGo = new Promise<void>((resolve) => { letTeardownGo = resolve })
+    const heldPort: DshPlannerRunPort = { ...realPort, close: async () => { await teardownMayGo; await realPort.close() } }
+    stalledPlanner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => heldPort, ...limits })
+    const request = { text: `STALL_PROVIDER_PROOF ${limitMs}` }
+    const startedAt = Date.now()
+    const decisions = await within(
+      stalledPlanner.plannerFactory(stalledTask).next({ turn: { ...stalledTurn, request }, task: stalledTask }),
+      'the decision of the stalled turn, without awaiting teardown',
+    ).finally(letTeardownGo)
+    const responseMs = Date.now() - startedAt
+    assertNotEarly(responseMs, limitMs, 'the stalled turn')
+    const cleanupStartedAt = Date.now()
+    await within(stalledPlanner.close(), 'the teardown of the stalled runtime')
+    stalledPlanner = undefined
+    const cleanupMs = Date.now() - cleanupStartedAt
+    if (!stalledRequests.some((body) => body.includes(request.text))) return undefined
+    return { turnTimeoutMs: limits.turnTimeoutMs, children, decisions, responseMs, cleanupMs }
   })
-  const stalledStartedAt = Date.now()
-  const stalledDecisionPromise = stalledPlanner.plannerFactory(stalledTask).next({ turn: stalledTurn, task: stalledTask })
-  await Promise.race([
-    stalledRequestObserved,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('real stalled provider was not reached')), 5_000)),
-  ])
-  const stalledChildren = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
+  assert.equal(stalled.decisions[0]?.kind, 'error')
+  assert.equal(stalled.decisions[0]?.kind === 'error' ? stalled.decisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
+  await assertPrompt(stalled.responseMs, 2 * stalled.turnTimeoutMs, `real stalled provider returns the typed deadline of ${stalled.turnTimeoutMs} ms`)
+  await assertPrompt(stalled.cleanupMs, 3_000, 'real stalled dsh cleanup stays inside the per-turn teardown budget')
   if (childrenBefore !== null) {
-    assert.ok(stalledChildren.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
-  }
-  const stalledDecisions = await stalledDecisionPromise
-  const stalledResponseMs = Date.now() - stalledStartedAt
-  assert.equal(stalledDecisions[0]?.kind, 'error')
-  assert.equal(stalledDecisions[0]?.kind === 'error' ? stalledDecisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
-  assert.ok(stalledResponseMs < 3_000, `real stalled provider returns the typed deadline without awaiting teardown (${stalledResponseMs}ms)`)
-  const cleanupStartedAt = Date.now()
-  await stalledPlanner.close()
-  stalledPlanner = undefined
-  assert.ok(Date.now() - cleanupStartedAt < 3_000, 'real stalled dsh cleanup stays inside the per-turn teardown budget')
-  if (childrenBefore !== null) {
-    assert.ok(stalledChildren.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
+    assert.ok(stalled.children.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
+    assert.ok(stalled.children.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
   }
 } catch (error) {
   bodyFailed = true
@@ -429,9 +458,9 @@ try {
 }
 
 await throwWithCleanupFailures(bodyFailed, bodyError, [
-  async () => { await stalledPlanner?.close() },
-  async () => { await stalledPort?.close() },
-  async () => { await planner?.close() },
+  async () => { if (stalledPlanner) await within(stalledPlanner.close(), 'the cleanup of the stalled planner') },
+  async () => { if (stalledPort) await within(stalledPort.close(), 'the cleanup of the stalled port') },
+  async () => { if (planner) await within(planner.close(), 'the cleanup of the planner', 3_000) },
   async () => {
     modelServer.closeAllConnections()
     await new Promise<void>((resolve, reject) => modelServer.close((error) => error ? reject(error) : resolve()))

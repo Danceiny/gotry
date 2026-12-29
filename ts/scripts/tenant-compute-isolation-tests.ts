@@ -22,9 +22,10 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -50,10 +51,12 @@ import {
   parsePsTable,
   ProcessTableUnavailableError,
   ProcessTreeGovernor,
+  readPsTable,
   sharedProcessTreeGovernor,
   treeOf,
   type ProcessRow,
 } from '../src/tenant-seam/process-governor.ts'
+import { assertPrompt, HANG_GUARD_MS, until, untilFile, untilGone, within } from './busy-machine-helper.ts'
 
 const MIB = 1024 * 1024
 // Every managed port registers a process-exit hook; this suite builds more of them than a service ever holds at once.
@@ -91,24 +94,6 @@ function harness(table: () => ProcessRow[] | Promise<ProcessRow[]>, extra: { max
 
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true } catch { return false }
-}
-
-async function waitFor(condition: () => boolean, timeoutMs: number, label: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for: ${label}`)
-    await sleep(20)
-  }
-}
-
-/** A call that must come back: when it does not, the check fails with this message instead of the suite stalling. */
-async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not come back within ${ms} ms`)), ms) })])
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function rejection(promise: Promise<unknown>): Promise<unknown> {
@@ -280,7 +265,7 @@ await check('G14 the timer drives sampling on its own, and close() stops it', as
   const governor = new ProcessTreeGovernor({ intervalMs: 15, table: async () => { reads += 1; return [row(100, ME, 900)] }, kill: (pids) => { killed.push([...pids]) } })
   let told = 0
   governor.watch({ rootPid: 100, parentPid: ME }, { maxRssBytes: MIB }, () => { told += 1 })
-  await waitFor(() => told === 1, 2_000, 'the timer to sample')
+  await until(() => told === 1, 'the timer to sample', 2_000)
   assert.deepEqual(killed, [[100]])
   const readsAtBreach = reads
   await sleep(80)
@@ -333,10 +318,10 @@ await check('G16 a sampler that cannot see fails closed: a watched root missing 
   const hung = harness(() => new Promise<ProcessRow[]>(() => undefined), { maxBlindTicks: 2, tableTimeoutMs: 20 })
   const hungTold: string[] = []
   hung.governor.watch({ rootPid: 100, parentPid: ME }, { maxRssBytes: 100 * MIB }, (breach) => hungTold.push(breach.kind))
-  await within(hung.governor.tick(), 2_000, 'a tick over a table that never answers')
-  await within(hung.governor.tick(), 2_000, 'a second tick over a table that never answers')
+  await within(hung.governor.tick(), 'a tick over a table that never answers', 2_000)
+  await within(hung.governor.tick(), 'a second tick over a table that never answers', 2_000)
   assert.deepEqual(hungTold, ['blind'], 'a table that never settles is raced against a timer, so ticks go on and the count rises')
-  await within(assert.rejects(hung.governor.probe(), ProcessTableUnavailableError, 'and the probe is raced the same way: a table that never answers is not "can see"'), 2_000, 'the probe of a table that never answers')
+  await within(assert.rejects(hung.governor.probe(), ProcessTableUnavailableError, 'and the probe is raced the same way: a table that never answers is not "can see"'), 'the probe of a table that never answers', 2_000)
   assert.throws(() => new ProcessTreeGovernor({ maxBlindTicks: 0 }), RangeError)
   assert.throws(() => new ProcessTreeGovernor({ tableTimeoutMs: 0 }), RangeError)
 })
@@ -348,33 +333,38 @@ console.log('P  ports (real processes)')
 const scratch = mkdtempSync(join(tmpdir(), 'gotry-compute-isolation-'))
 const ports: ManagedDshRunPort[] = []
 function portOf(options: ConstructorParameters<typeof ManagedDshRunPort>[0] = {}): ManagedDshRunPort {
-  const port = new ManagedDshRunPort({ workerPath: FIXTURE, graceMs: 50, ...options })
+  const port = new ManagedDshRunPort({ workerPath: FIXTURE, graceMs: 50, cleanupDeadlineMs: HANG_GUARD_MS, ...options })
   ports.push(port)
   return port
 }
-function pidFileEnv(name: string, extra: Record<string, string> = {}): { env: NodeJS.ProcessEnv; read: () => number } {
+function pidFileEnv(name: string, extra: Record<string, string> = {}): { env: NodeJS.ProcessEnv; pid: () => Promise<number> } {
   const file = join(scratch, `${name}.pid`)
-  return { env: { ...process.env, TENANT_FIXTURE_PID_FILE: file, ...extra }, read: () => Number(readFileSync(file, 'utf8')) }
+  return { env: { ...process.env, TENANT_FIXTURE_PID_FILE: file, ...extra }, pid: async () => Number(await untilFile(file, 'the worker pid file', 5_000)) }
 }
-async function readPid(read: () => number): Promise<number> {
-  await waitFor(() => { try { return read() > 0 } catch { return false } }, 5_000, 'the worker pid file')
-  return read()
+/** The children of this process that were started as planner workers with this heap ceiling. */
+function realWorkers(heapMb: number): string[] {
+  return execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
+    .split('\n').filter((line) => new RegExp(`^\\s*\\d+\\s+${process.pid}\\s+`).test(line) && line.includes(`--max-old-space-size=${heapMb}`))
 }
 
-const fast = new ProcessTreeGovernor({ intervalMs: 100 })
+// The trees below can be seen and are over a limit. On a busy machine `ps` can miss its own time limit several times in
+// a row, which is a breach of another kind (G16, P11), so here the number of blind ticks is one that no check reaches.
+const NEVER_BLIND = { maxBlindTicks: 1_000_000 }
+const fast = new ProcessTreeGovernor({ intervalMs: 100, ...NEVER_BLIND })
 
 await check('P1 a worker that leaks off-heap memory is killed once its tree is over the limit, with a typed reason', async () => {
   const worker = pidFileEnv('memory')
   const port = portOf({ env: worker.env, limits: { maxRssBytes: 300 * MIB, governor: fast } })
-  const pid = await readPid(worker.read)
+  const pid = await worker.pid()
   const started = Date.now()
-  const error = await within(rejection(port.run('memory', { sessionId: 'p1' })), 30_000, 'a run whose worker leaks past its limit')
+  const error = await within(rejection(port.run('memory', { sessionId: 'p1' })), 'a run whose worker leaks past its limit')
+  const elapsed = Date.now() - started
+  await untilGone(pid, 'the worker', 5_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'memory')
   assert.equal(error.breach.limit, 300 * MIB)
   assert.ok(error.breach.observed > 300 * MIB)
-  assert.ok(Date.now() - started < 15_000, 'the kill is prompt')
-  await waitFor(() => !alive(pid), 5_000, 'the worker to be gone')
+  await assertPrompt(elapsed, 15_000, 'the kill is prompt')
   const again = await rejection(port.run('ok', { sessionId: 'p1' }))
   assert.ok(again instanceof ManagedDshResourceLimitError, 'the port stays failed with the same reason')
 })
@@ -382,11 +372,12 @@ await check('P1 a worker that leaks off-heap memory is killed once its tree is o
 await check('P2 a runaway grandchild counts against the tree: the whole tree is killed, not just the worker', async () => {
   const worker = pidFileEnv('grandchild')
   const port = portOf({ env: worker.env, limits: { maxRssBytes: 300 * MIB, governor: fast } })
-  const pid = await readPid(worker.read)
+  const pid = await worker.pid()
   const spawned = await port.run('memory-in-child', { sessionId: 'p2' })
   const childPid = (spawned.events[0] as { childPid: number }).childPid
   assert.ok(alive(childPid))
-  await waitFor(() => !alive(childPid) && !alive(pid), 15_000, 'the grandchild and the worker to be gone')
+  await untilGone(childPid, 'the grandchild', 15_000)
+  await untilGone(pid, 'the worker', 5_000)
   const error = await rejection(port.run('ok', { sessionId: 'p2' }))
   assert.ok(error instanceof ManagedDshResourceLimitError)
   assert.equal(error.breach.kind, 'memory')
@@ -395,17 +386,17 @@ await check('P2 a runaway grandchild counts against the tree: the whole tree is 
 await check('P3 a worker that spins is killed once its tree is over the CPU limit', async () => {
   const worker = pidFileEnv('cpu')
   const port = portOf({ env: worker.env, limits: { maxCpuSeconds: 1, governor: fast } })
-  const pid = await readPid(worker.read)
-  const error = await within(rejection(port.run('cpu', { sessionId: 'p3' })), 30_000, 'a run whose worker spins past its limit')
+  const pid = await worker.pid()
+  const error = await within(rejection(port.run('cpu', { sessionId: 'p3' })), 'a run whose worker spins past its limit', 30_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'cpu')
-  await waitFor(() => !alive(pid), 5_000, 'the worker to be gone')
+  await untilGone(pid, 'the worker', 5_000)
 })
 
 await check('P4 the V8 heap ceiling reaches the worker, and a worker that exhausts it is a typed resource-limit death', async () => {
   const worker = pidFileEnv('heap')
   const port = portOf({ env: worker.env, limits: { heapMb: 64 } })
-  await readPid(worker.read)
+  await worker.pid()
   const error = await rejection(port.run('heap', { sessionId: 'p4' }))
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'heap')
@@ -424,34 +415,38 @@ await check('P4 the V8 heap ceiling reaches the worker, and a worker that exhaus
 await check('P5 a line that never ends is cut off at the cap: typed, and this process does not grow with it', async () => {
   const worker = pidFileEnv('flood')
   const port = portOf({ env: worker.env, limits: { maxLineChars: MIB } })
-  const pid = await readPid(worker.read)
+  const pid = await worker.pid()
   const before = process.memoryUsage().rss
-  const error = await within(rejection(port.run('flood', { sessionId: 'p5' })), 30_000, 'a run whose worker writes a line that never ends')
+  const error = await within(rejection(port.run('flood', { sessionId: 'p5' })), 'a run whose worker writes a line that never ends', 30_000)
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'output')
   assert.equal(error.breach.limit, MIB)
   assert.ok(error.breach.observed > MIB)
-  await waitFor(() => !alive(pid), 5_000, 'the worker to be gone')
+  await untilGone(pid, 'the worker', 5_000)
   const grown = process.memoryUsage().rss - before
   assert.ok(grown < 128 * MIB, `the parent grew by ${Math.round(grown / MIB)} MiB while a 256 MiB line was written`)
 })
 
-await check('P6 a runaway does not move its neighbours: another port answers promptly while it leaks, and after it is killed', async () => {
+await check('P6 a runaway does not move its neighbours: another port answers while it leaks, and after it is killed', async () => {
+  // This governor samples only when it is told to, so nothing ends the runaway before its neighbour has answered.
+  const governor = new ProcessTreeGovernor({ intervalMs: 3_600_000, ...NEVER_BLIND })
   const hot = pidFileEnv('hot')
-  const hotPort = portOf({ env: hot.env, limits: { maxRssBytes: 300 * MIB, governor: fast } })
-  const neighbour = portOf({ limits: { maxRssBytes: 300 * MIB, governor: fast } })
-  await readPid(hot.read)
-  const runaway = rejection(hotPort.run('memory', { sessionId: 'p6-hot' }))
-  const latencies: number[] = []
+  const hotPort = portOf({ env: hot.env, limits: { maxRssBytes: 300 * MIB, governor } })
+  const neighbour = portOf({ limits: { maxRssBytes: 300 * MIB, governor } })
+  const hotPid = await hot.pid()
+  let ended = false
+  const runaway = rejection(hotPort.run('memory', { sessionId: 'p6-hot' })).finally(() => { ended = true })
+  const leaked = async () => treeOf(await readPsTable().catch(() => []), { rootPid: hotPid, parentPid: process.pid })?.rssBytes ?? 0
+  await until(async () => await leaked() > 300 * MIB, 'the runaway to be over its limit')
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const started = Date.now()
-    const result = await neighbour.run('ok', { sessionId: `p6-${attempt}` })
-    latencies.push(Date.now() - started)
+    const result = await within(neighbour.run('ok', { sessionId: `p6-${attempt}` }), 'the neighbour\'s run while the other leaks', 10_000)
     assert.equal(result.finalResponse, 'ok')
   }
-  assert.ok(Math.max(...latencies) < 10_000, `the neighbour answered in ${latencies.join(', ')} ms while the other leaked`)
-  assert.ok(await within(runaway, 30_000, 'the runaway worker\'s run') instanceof ManagedDshResourceLimitError)
-  assert.equal((await neighbour.run('ok', { sessionId: 'p6-after' })).finalResponse, 'ok', 'the neighbour is still served after the kill')
+  assert.equal(ended, false, 'the neighbour was not made to wait for the end of the runaway')
+  await until(async () => { await governor.tick(); return ended }, 'the runaway to be killed', 30_000)
+  assert.ok(await runaway instanceof ManagedDshResourceLimitError)
+  const after = await within(neighbour.run('ok', { sessionId: 'p6-after' }), 'the neighbour\'s run after the kill', 10_000)
+  assert.equal(after.finalResponse, 'ok', 'the neighbour is still served after the kill')
 })
 
 await check('P7 without limits nothing changes: no ceiling in the environment, nothing watched, the shared governor idle', async () => {
@@ -481,22 +476,27 @@ await check('P8 closing a port stops its watch; a port whose limits are not posi
 
 await check('P10 a governor that was asked for and never attached says so; one that attached is silent', async () => {
   const silentLines: string[] = []
-  const silent = portOf({
-    env: { ...process.env, TENANT_FIXTURE_NO_LIFECYCLE: '1' },
-    limits: { maxRssBytes: 1_000 * MIB, attachDeadlineMs: 150, governor: fast },
-    bootLog: (line: string) => silentLines.push(line),
-  })
-  await waitFor(() => silentLines.length > 0, 5_000, 'the missing governor to be reported')
-  assert.match(silentLines[0]!, /^RESOURCE_GOVERNOR_UNATTACHED \{"role":"unspecified","afterMs":150\}$/)
-  void silent
   const attachedLines: string[] = []
-  const attached = portOf({ limits: { maxRssBytes: 1_000 * MIB, attachDeadlineMs: 150, governor: fast }, bootLog: (line: string) => attachedLines.push(line) })
-  await attached.run('ok', { sessionId: 'p10' })
-  await sleep(400)
-  assert.deepEqual(attachedLines, [])
   const heapOnly: string[] = []
-  portOf({ env: { ...process.env, TENANT_FIXTURE_NO_LIFECYCLE: '1' }, limits: { heapMb: 64, attachDeadlineMs: 150 }, bootLog: (line: string) => heapOnly.push(line) })
-  await sleep(400)
+  // The deadline passes when this check says so: after the worker that attaches has done it, however long it took to start.
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    portOf({
+      env: { ...process.env, TENANT_FIXTURE_NO_LIFECYCLE: '1' },
+      limits: { maxRssBytes: 1_000 * MIB, attachDeadlineMs: 150, governor: fast },
+      bootLog: (line: string) => silentLines.push(line),
+    })
+    const attached = portOf({ limits: { maxRssBytes: 1_000 * MIB, attachDeadlineMs: 150, governor: fast }, bootLog: (line: string) => attachedLines.push(line) })
+    portOf({ env: { ...process.env, TENANT_FIXTURE_NO_LIFECYCLE: '1' }, limits: { heapMb: 64, attachDeadlineMs: 150 }, bootLog: (line: string) => heapOnly.push(line) })
+    await attached.run('ok', { sessionId: 'p10' })
+    mock.timers.tick(149)
+    assert.deepEqual(silentLines, [], 'not before its deadline')
+    mock.timers.tick(1)
+  } finally {
+    mock.timers.reset()
+  }
+  assert.deepEqual(silentLines, ['RESOURCE_GOVERNOR_UNATTACHED {"role":"unspecified","afterMs":150}'])
+  assert.deepEqual(attachedLines, [])
   assert.deepEqual(heapOnly, [], 'a heap ceiling needs no sampler, so nothing is missing')
   assert.throws(() => new ManagedDshRunPort({ workerPath: FIXTURE, limits: { attachDeadlineMs: 0 } }), RangeError)
 })
@@ -505,8 +505,8 @@ await check('P11 a worker that reports a process that is not its own is not left
   const worker = pidFileEnv('liar', { TENANT_FIXTURE_LIE_PID: '1' })
   const watcher = new ProcessTreeGovernor({ intervalMs: 50, maxBlindTicks: 3 })
   const port = portOf({ env: worker.env, limits: { maxRssBytes: 1_000 * MIB, governor: watcher } })
-  const pid = await readPid(worker.read)
-  await waitFor(() => !alive(pid), 10_000, 'the worker whose tree could not be seen to be torn down')
+  const pid = await worker.pid()
+  await untilGone(pid, 'the worker whose tree could not be seen', 10_000)
   const error = await rejection(port.run('ok', { sessionId: 'p11' }))
   assert.ok(error instanceof ManagedDshResourceLimitError, `expected a resource-limit error, got ${String(error)}`)
   assert.equal(error.breach.kind, 'blind')
@@ -514,7 +514,7 @@ await check('P11 a worker that reports a process that is not its own is not left
 })
 
 await check('P9 the planner hands its limits to the real worker: the ceiling is on its command line and its tree is watched until the port closes', async () => {
-  const governor = new ProcessTreeGovernor({ intervalMs: 3_600_000 })
+  const governor = new ProcessTreeGovernor({ intervalMs: 3_600_000, table: async () => [row(process.pid, 1, 50)] })
   const stateRoot = mkdtempSync(join(scratch, 'real-port-'))
   const previousWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
   process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
@@ -523,12 +523,10 @@ await check('P9 the planner hands its limits to the real worker: the ceiling is 
       stateRoot,
       env: { PATH: process.env.PATH, DEEPSEEK_API_KEY: 'unused-key', DEEPSEEK_BASE_URL: 'http://127.0.0.1:9/v1', DEEPSEEK_PROVIDER: 'gateway-chat', DEEPSEEK_MODEL: 'probe-model' },
       resourceLimits: { heapMb: 77, maxRssBytes: 4_000 * MIB, governor },
+      cleanupDeadlineMs: HANG_GUARD_MS,
     })
-    await port.warmup!()
-    const table = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
-    const workers = table.split('\n').filter((line) => new RegExp(`^\\s*\\d+\\s+${process.pid}\\s+`).test(line) && line.includes('--max-old-space-size=77'))
-    assert.equal(workers.length, 1, 'one real worker, started with the ceiling on its command line')
-    assert.equal(governor.size, 1, 'and its tree is watched')
+    await until(() => governor.size === 1, 'the tree of the real worker to be watched')
+    assert.equal(realWorkers(77).length, 1, 'one real worker, started with the ceiling on its command line')
     await port.close()
     assert.equal(governor.size, 0, 'closing the port ends the watch')
   } finally {
@@ -618,11 +616,11 @@ await check('D2 end to end: a real worker tree that leaks inside a real planner 
   const metrics: DshPlannerTurnMetric[] = []
   const planner = await createDshEmbeddedBookingPlanner({
     runPortFactory: () => {
-      created = createManagedDshRunPort({ workerPath: FIXTURE, graceMs: 50, env: worker.env, limits: { maxRssBytes: 300 * MIB, governor: fast } })
+      created = createManagedDshRunPort({ workerPath: FIXTURE, graceMs: 50, cleanupDeadlineMs: HANG_GUARD_MS, env: worker.env, limits: { maxRssBytes: 300 * MIB, governor: fast } })
       return created
     },
-    turnTimeoutMs: 60_000,
-    stallSoftBudgetMs: 60_000,
+    turnTimeoutMs: HANG_GUARD_MS,
+    stallSoftBudgetMs: HANG_GUARD_MS,
     onMetric: (metric) => metrics.push(metric),
   } as DshEmbeddedBookingPlannerOptions)
   const started = Date.now()
@@ -633,8 +631,8 @@ await check('D2 end to end: a real worker tree that leaks inside a real planner 
   assert.equal(decision.error.code, 'PLANNER_FAILED')
   assert.equal(decision.error.retryable, false)
   assert.equal(metrics[0]?.outcome, 'resource_limit')
-  assert.ok(Date.now() - started < 30_000)
-  await waitFor(() => !alive(worker.read()), 5_000, 'the planner worker to be gone')
+  await assertPrompt(Date.now() - started, 30_000, 'the turn is answered when its worker is killed, not at its deadline')
+  await untilGone(await worker.pid(), 'the planner worker', 5_000)
   await planner.close()
 })
 
@@ -655,17 +653,14 @@ await check('D4 limits that need a sampler are checked before the first child st
 
 await check('D5 every real port checks that the sampler can see before it starts a child, not only the first tenant: a blind sampler starts nothing', async () => {
   const blind = new ProcessTreeGovernor({ table: async () => [] })
-  const children = (): number => execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
-    .split('\n').filter((line) => new RegExp(`^\\s*\\d+\\s+${process.pid}\\s*$`).test(line)).length
-  const before = children()
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await assert.rejects(createRealRunPort({
       stateRoot: mkdtempSync(join(scratch, 'blind-port-')),
       env: { PATH: process.env.PATH, DEEPSEEK_API_KEY: 'unused-key', DEEPSEEK_BASE_URL: 'http://127.0.0.1:9/v1', DEEPSEEK_PROVIDER: 'gateway-chat', DEEPSEEK_MODEL: 'probe-model' },
-      resourceLimits: { maxRssBytes: 1_000 * MIB, governor: blind },
+      resourceLimits: { heapMb: 78, maxRssBytes: 1_000 * MIB, governor: blind },
     }), ProcessTableUnavailableError)
   }
-  assert.equal(children(), before, 'no child was started')
+  assert.deepEqual(realWorkers(78), [], 'no child was started')
 })
 
 await check('D3 the tenant planner provider hands every tenant the default ceilings, and a deployment can set its own', async () => {

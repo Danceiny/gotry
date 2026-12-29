@@ -32,7 +32,6 @@ async function main() {
   const startup = await import(pathToFileURL(startupPath).href)
   const config = startup.resolveBookingCopilotStartupConfig(process.env)
   const handle = await startup.startBookingCopilotFromEnvironment(process.env)
-  process.stderr.write(`[gotry-booking-copilot] listening on http://${config.host}:${handle.port}/a2a/booking-copilot/turn\n`)
 
   let stopping = false
   const stop = () => {
@@ -45,6 +44,7 @@ async function main() {
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  process.stderr.write(`[gotry-booking-copilot] listening on http://${config.host}:${handle.port}/a2a/booking-copilot/turn\n`)
 }
 
 main().catch((error) => {

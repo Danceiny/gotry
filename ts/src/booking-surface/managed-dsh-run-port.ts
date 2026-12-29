@@ -78,6 +78,8 @@ export interface ManagedDshRunPortOptions {
   cwd?: string
   workerPath?: string
   graceMs?: number
+  /** How long `close()` waits for the whole tree to be gone before it fails. Absent: four times `graceMs`, at least 1 s. */
+  cleanupDeadlineMs?: number
   cleanupRole?: 'task' | 'warmer'
   env?: NodeJS.ProcessEnv
   /** Resource ceilings for the worker tree. Absent: none, as before. */
@@ -137,7 +139,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
   constructor(options: ManagedDshRunPortOptions = {}) {
     const defaultWorker = join(dirname(fileURLToPath(import.meta.url)), 'dsh-worker.js')
     const workerPath = options.workerPath ?? (existsSync(defaultWorker) ? defaultWorker : defaultWorker.replace(/\.js$/, '.ts'))
-    const { workerPath: _worker, graceMs = 500, cleanupRole, env, groupObserver, bootLog, onBoot, limits, ...harnessOptions } = options
+    const { workerPath: _worker, graceMs = 500, cleanupDeadlineMs = Math.max(1_000, graceMs * 4), cleanupRole, env, groupObserver, bootLog, onBoot, limits, ...harnessOptions } = options
     assertPositiveLimit('heapMb', limits?.heapMb)
     assertPositiveLimit('maxRssBytes', limits?.maxRssBytes)
     assertPositiveLimit('maxCpuSeconds', limits?.maxCpuSeconds)
@@ -187,7 +189,7 @@ export class ManagedDshRunPort implements DshPlannerRunPort {
       // Credentials are already in the managed worker environment. Never copy
       // them into the JSON-lines protocol or a thrown worker error.
       this.harnessOptions = harnessOptions
-      this.cleanupDeadlineMs = Math.max(1_000, graceMs * 4)
+      this.cleanupDeadlineMs = cleanupDeadlineMs
     } catch (error) {
       // A constructor that throws hands back no port, so nobody will ever close it — and its own runtime context would
       // then keep this process's `exit` hook (and any tree that did start) for the rest of the process's life. Take the

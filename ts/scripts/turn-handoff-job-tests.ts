@@ -12,8 +12,10 @@ import { writeTurnHandoffTicket, writeTicketJson, listTurnHandoffTickets } from 
 import { startTurnHandoffJob } from '../src/turn-handoff-job.ts'
 import { pathToFileURL } from 'node:url'
 import { execFileSync } from 'node:child_process'
+import { mock } from 'node:test'
 import { listArtifacts, readArtifact } from '../capabilities/artifacts.ts'
 import { apply } from '../src/index.ts'
+import { assertNotEarly, assertPrompt, HANG_GUARD_MS, until, untilFile, withGrowingLimit, within } from './busy-machine-helper.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'gotry-native-handoff-'))
 const ctx = new Context()
@@ -34,7 +36,7 @@ try {
   assert.equal(jobs.list(owner.id)[0].label.includes(ticket.id), true, 'native UI jobs carry the durable ticket identity')
   assert.deepEqual(jobs.list(SessionId('foreign')), [], 'another session cannot see the task')
   const jobId = JobId(running.jobId!)
-  assert.equal((await jobs.wait(jobId, 10_000, owner.id)).status, 'completed')
+  assert.equal((await within(jobs.wait(jobId, HANG_GUARD_MS, owner.id), 'the end of the first job', 10_000)).status, 'completed')
   const views = await listTurnHandoffTickets(root)
   assert.equal(views[0].status, 'settled')
   assert.ok(views[0].deliverablePath)
@@ -58,11 +60,12 @@ try {
   assert.equal((await startTurnHandoffJob(ctx, settled, owner, root)).status, 'settled')
   assert.equal(jobs.list(owner.id).length, before, 'terminal replay must not start more work')
 
-  writeFileSync(planner, `setTimeout(()=>console.log('must not complete'),60000)`)
+  // From here on a planner only ends because it is ended: by itself it would outlive every wait in this file.
+  writeFileSync(planner, `setTimeout(()=>console.log('must not complete'),${2 * HANG_GUARD_MS})`)
   const pending = await writeTurnHandoffTicket(root, 'cancel', { workspaceCwd: root })
   const cancellable = await startTurnHandoffJob(ctx, pending, owner, root)
   jobs.kill(JobId(cancellable.jobId!), owner.id)
-  assert.equal((await jobs.wait(JobId(cancellable.jobId!), 10_000, owner.id)).status, 'killed')
+  assert.equal((await within(jobs.wait(JobId(cancellable.jobId!), HANG_GUARD_MS, owner.id), 'the end of a cancelled job', 10_000)).status, 'killed')
   const cancelled = (await listTurnHandoffTickets(root)).find(item => item.id === pending.id)!
   assert.equal(cancelled.status, 'failed', 'cancellation must settle the durable ticket')
   assert.match(cancelled.error!, /cancelled/)
@@ -99,16 +102,13 @@ try {
       if (mode === 'cancel') jobs.kill(heldJobId, owner.id)
       settleDirect()
       if (mode === 'cleanup-error') {
-        assert.equal((await jobs.wait(heldJobId, 10_000, owner.id)).status, 'failed')
+        assert.equal((await within(jobs.wait(heldJobId, HANG_GUARD_MS, owner.id), 'the end of a job whose cleanup cannot be observed', 10_000)).status, 'failed')
         assert.equal(terminationRequested, true, 'cleanup observation failure must still request termination')
         assert.match((await listTurnHandoffTickets(root)).find(item => item.id === heldTicket.id)!.error!, /managed-range cleanup could not be confirmed.*synthetic range observation failure/, 'cleanup failure is explicit, never a stopped-process claim')
         continue
       }
       const activeStatus = mode === 'cancel' ? 'stopping' : 'running'
-      const waitBy = Date.now() + 2000
-      while (!rangeWaited && jobs.list(owner.id).find(job => job.id === heldJobId)?.status === activeStatus && Date.now() < waitBy) {
-        await new Promise(resolve => setTimeout(resolve, 10))
-      }
+      await until(() => rangeWaited || jobs.list(owner.id).find(job => job.id === heldJobId)?.status !== activeStatus, `${mode}: the job to join the process range, or to settle without it`, 2_000)
       assert.equal(rangeWaited, true, `${mode}: direct exit must join the host-owned process range`)
       assert.equal(jobs.list(owner.id).find(job => job.id === heldJobId)?.status, activeStatus, `${mode}: native outcome cannot settle while the managed range is live`)
       assert.equal((await listTurnHandoffTickets(root)).find(item => item.id === heldTicket.id)!.status, 'running', `${mode}: durable settlement waits for managed-range quiescence too`)
@@ -116,7 +116,7 @@ try {
     } finally {
       settleDirect()
       releaseRange()
-      if (heldJobId) await jobs.wait(heldJobId, 10_000, owner.id)
+      if (heldJobId) await jobs.wait(heldJobId, HANG_GUARD_MS, owner.id)
       subprocess.spawn = actualSpawn
     }
     if (mode === 'direct-error') {
@@ -125,58 +125,129 @@ try {
     }
   }
 
-  writeFileSync(planner, `setTimeout(()=>console.log('late'),60000)`)
-  process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS = '50'
-  const timeoutTicket = await writeTurnHandoffTicket(root, 'timeout', { workspaceCwd: root })
-  const timeoutJob = await startTurnHandoffJob(ctx, timeoutTicket, owner, root)
-  assert.equal((await jobs.wait(JobId(timeoutJob.jobId!), 10_000, owner.id)).status, 'failed')
-  assert.match((await listTurnHandoffTickets(root)).find(item => item.id === timeoutTicket.id)!.error!, /timed out/)
-  delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
+  // The collector ends its planner at the limit, cleans up after it and settles the ticket itself ("timed out"). The job
+  // ends a collector that does not come back, 12 s after that limit: any sooner, it would end one that is still at it.
+  // The clock belongs to this check and moves only when it says so, so the speed of the machine does not matter.
+  {
+    const actualSpawn = subprocess.spawn
+    let terminations = 0
+    let endCollector!: () => void
+    const collectorGone = new Promise<{ exitCode: number; signal: null }>(resolve => { endCollector = () => resolve({ exitCode: 1, signal: null }) })
+    subprocess.spawn = () => ({
+      stdin: undefined, stdout: undefined, stderr: undefined, control: undefined,
+      done: collectorGone, collected: {}, terminate() { terminations += 1; endCollector() }, terminateForHostExit() {},
+      async waitForExit() { return true },
+    })
+    const silentTicket = await writeTurnHandoffTicket(root, 'a collector that does not come back', { workspaceCwd: root })
+    let silentJobId: ReturnType<typeof JobId> | undefined
+    process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS = '1000'
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      silentJobId = JobId((await startTurnHandoffJob(ctx, silentTicket, owner, root)).jobId!)
+      mock.timers.tick(1_000 + 11_999)
+      assert.equal(terminations, 0, 'the collector has 12 s after the limit of its planner to settle the ticket itself')
+      mock.timers.tick(1)
+      assert.equal(terminations, 1, 'a collector that does not come back in those 12 s is ended by the job')
+    } finally {
+      mock.timers.reset()
+      subprocess.spawn = actualSpawn
+      delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
+      endCollector()
+      if (silentJobId) await jobs.wait(silentJobId, HANG_GUARD_MS, owner.id)
+    }
+    assert.equal(jobs.list(owner.id).find(job => job.id === silentJobId)?.status, 'failed', 'the job ends with its collector')
+  }
+
+  /**
+   * The collector ends its planner after `limitMs`. The bound of the job (above) counts the start of the collector too: on
+   * a slow machine it came first, and the ticket said "cancelled". The cases below are not about that bound, so the job is
+   * given a limit that does not come.
+   */
+  const withPlannerLimit = async <T>(limitMs: number, run: () => Promise<T>): Promise<T> => {
+    const actualSpawn = subprocess.spawn
+    process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS = String(HANG_GUARD_MS)
+    subprocess.spawn = spec => {
+      assert.equal(spec.env?.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS, String(HANG_GUARD_MS), 'the job tells its collector the limit of the host')
+      return actualSpawn.call(subprocess, { ...spec, env: { ...spec.env, GOTRY_HANDOFF_PLANNER_TIMEOUT_MS: String(limitMs) } })
+    }
+    try { return await run() } finally {
+      subprocess.spawn = actualSpawn
+      delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
+    }
+  }
+
+  writeFileSync(planner, `setTimeout(()=>console.log('late'),${2 * HANG_GUARD_MS})`)
+  await withPlannerLimit(50, async () => {
+    const timeoutTicket = await writeTurnHandoffTicket(root, 'timeout', { workspaceCwd: root })
+    const timeoutJob = await startTurnHandoffJob(ctx, timeoutTicket, owner, root)
+    assert.equal((await within(jobs.wait(JobId(timeoutJob.jobId!), HANG_GUARD_MS, owner.id), 'the end of a job whose planner ran out of time', 10_000)).status, 'failed')
+    assert.match((await listTurnHandoffTickets(root)).find(item => item.id === timeoutTicket.id)!.error!, /timed out/)
+  })
 
   // Match gotry-inner's detached DSH child, inherited pipes and real TERM
   // forwarding bound. Its child ignores TERM, requiring wrapper-owned KILL.
   if (process.platform !== 'win32') {
     const pidFile = join(root, 'descendant.pid')
     const readyFile = join(root, 'descendant.ready')
+    const stopFile = join(root, 'planner.stopped-at')
     const lifecycle = pathToFileURL(join(import.meta.dirname, '..', '..', 'bin', 'gotry-process-liveness.js')).href
     const childCode = `const fs=require('node:fs');process.on('SIGTERM',()=>{});fs.writeFileSync(${JSON.stringify(readyFile)},'ready');setInterval(()=>{},1000)`
     writeFileSync(planner, `
       import {writeFileSync} from 'node:fs';
       import {spawnOwnedChild,terminateOwnedChild} from ${JSON.stringify(lifecycle)};
+      let stopping=false;
+      process.on('SIGTERM',()=>{if(stopping)return;stopping=true;writeFileSync(${JSON.stringify(stopFile)},String(Date.now()));void terminateOwnedChild({child,groupPid}).then(()=>process.exit(143))});
       const {child,groupPid}=spawnOwnedChild(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:['ignore','inherit','inherit']});
       writeFileSync(${JSON.stringify(pidFile)},String(child.pid));
-      let stopping=false;
-      process.on('SIGTERM',()=>{if(stopping)return;stopping=true;void terminateOwnedChild({child,groupPid}).then(()=>process.exit(143))});
       setInterval(()=>{},1000);
     `)
-    for (const mode of ['timeout', 'cancel'] as const) {
-      rmSync(readyFile, { force: true })
-      rmSync(pidFile, { force: true })
-      if (mode === 'timeout') process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS = '1000'
-      else delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
+    /** Ends one such job; `undefined` if its limit ran out before the stubborn child was up and known, which proves nothing. */
+    const endNestedJob = async (mode: 'timeout' | 'cancel', limitMs = 0): Promise<true | undefined> => {
+      for (const file of [readyFile, pidFile, stopFile]) rmSync(file, { force: true })
       const nestedTicket = await writeTurnHandoffTicket(root, `nested ${mode}`, { workspaceCwd: root })
+      const startedAt = Date.now()
       const nestedJob = await startTurnHandoffJob(ctx, nestedTicket, owner, root)
-      const readyBy = Date.now() + 5000
-      while (!existsSync(readyFile) && Date.now() < readyBy) await new Promise(resolve => setTimeout(resolve, 20))
-      assert.ok(existsSync(readyFile), 'detached stubborn child actually started')
-      const pid = Number(readFileSync(pidFile, 'utf8'))
-      descendants.push(pid)
-      if (mode === 'cancel') jobs.kill(JobId(nestedJob.jobId!), owner.id)
-      const terminal = await jobs.wait(JobId(nestedJob.jobId!), 15_000, owner.id)
+      if (mode === 'cancel') {
+        await untilFile(readyFile, 'the detached stubborn child', 5_000)
+        await untilFile(pidFile, 'the pid of the detached child')
+        jobs.kill(JobId(nestedJob.jobId!), owner.id)
+      }
+      const terminal = await within(jobs.wait(JobId(nestedJob.jobId!), HANG_GUARD_MS, owner.id), `${mode}: the end of the job`, mode === 'cancel' ? 15_000 : Infinity)
+      const endedAt = Date.now()
+      const childWasUp = existsSync(readyFile)
+      const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0
+      if (pid > 0) {
+        descendants.push(pid)
+        try {
+          assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' })
+        } catch {
+          // Only a failure asks `ps`: it can take seconds, and would give the child that much more time to go.
+          const processRows = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8', timeout: HANG_GUARD_MS })
+            .split('\n').filter(line => Number(line.trim().split(/\s+/)[2]) === pid)
+          assert.fail(`${mode} cannot report terminal while the detached planner child is alive; group members=${JSON.stringify(processRows)}`)
+        }
+      }
       assert.equal(terminal.status, mode === 'cancel' ? 'killed' : 'failed')
-      const processRows = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8', timeout: 2000 })
-        .split('\n').filter(line => Number(line.trim().split(/\s+/)[2]) === pid)
-      assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' }, `${mode} cannot report terminal while the detached planner child is alive; group members=${JSON.stringify(processRows)}`)
       const view = (await listTurnHandoffTickets(root)).find(item => item.id === nestedTicket.id)!
       assert.equal(view.status, 'failed')
       assert.match(view.error!, mode === 'cancel' ? /cancelled/ : /timed out/)
+      if (!childWasUp || pid === 0) return undefined
+      if (mode === 'timeout') {
+        // The planner is told to stop when its limit is over. The rest is the collector's, and has to fit into the 12 s
+        // that the job gives it (above).
+        const stoppedAt = Number(readFileSync(stopFile, 'utf8'))
+        assertNotEarly(stoppedAt - startedAt, limitMs, 'the planner')
+        await assertPrompt(endedAt - stoppedAt, 12_000, 'the collector cleans up after its planner and settles the ticket')
+      }
+      return true
     }
-    delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
+    await withGrowingLimit(1_000, 'a planner limit that ends a stubborn child', limitMs => withPlannerLimit(limitMs, () => endNestedJob('timeout', limitMs)))
+    assert.equal(await endNestedJob('cancel'), true, 'the cancelled job had its stubborn child up and known')
   }
 
   // A fresh host can reuse a native counter id. Its new job must never make
   // an older persisted running ticket look active or offer the wrong controls.
-  writeFileSync(planner, `setTimeout(()=>console.log('late'),60000)`)
+  writeFileSync(planner, `setTimeout(()=>console.log('late'),${2 * HANG_GUARD_MS})`)
   const freshTicket = await writeTurnHandoffTicket(root, 'new host trip', { workspaceCwd: root })
   const fresh = await startTurnHandoffJob(ctx, freshTicket, owner, root)
   const stale = await writeTurnHandoffTicket(root, 'old interrupted trip', { workspaceCwd: root })
@@ -193,7 +264,7 @@ try {
   const newQuery = await listTool!.execute({ ticketId: fresh.id }, { agent: owner }) as { summary: string }
   assert.match(newQuery.summary, /后台任务/, 'exact current ticket still has live controls')
   jobs.kill(JobId(fresh.jobId!), owner.id)
-  await jobs.wait(JobId(fresh.jobId!), 15_000, owner.id)
+  await within(jobs.wait(JobId(fresh.jobId!), HANG_GUARD_MS, owner.id), 'the end of the fresh job', 15_000)
 
   const unhosted = new Context()
   const waiting = await writeTurnHandoffTicket(root, 'no execution services')
@@ -212,6 +283,6 @@ try {
   delete process.env.GOTRY_HANDOFF_PLANNER_BIN
   delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
   for (const pid of descendants) { try { process.kill(-pid, 'SIGKILL') } catch {} }
-  await ctx.fiber.dispose()
+  await within(ctx.fiber.dispose(), 'the end of the job registry and the process runtime')
   rmSync(root, { recursive: true, force: true })
 }

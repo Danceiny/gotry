@@ -1,6 +1,6 @@
 {
   "suite": "scripts/tenant-compute-isolation-tests.ts",
-  "timeoutMs": 120000,
+  "timeoutMs": 300000,
   "mutations": [
     {
       "id": "K1",

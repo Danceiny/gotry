@@ -30,6 +30,7 @@ import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.t
 import type { BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import { createDshTenantPlannerProvider } from '../src/booking-surface/startup.ts'
 import { LlmCredentialBroker, startLlmCredentialBroker, type LlmUsageReport } from '../src/tenant-seam/llm-broker.ts'
+import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, until, within } from './busy-machine-helper.ts'
 import { MODEL, ROOMY, makeFleet, makePlanner, makeService, tenantOf, userTurn } from './tenant-seam-test-kit.ts'
 
 const REAL_KEY = 'sk-REAL-upstream-key-must-never-reach-a-child'
@@ -187,9 +188,8 @@ await check('B5 a stream is relayed as it arrives, not held until the end', asyn
   const ticket = broker.issue()
   const response = await fetch(`${ticket.baseUrl}/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${ticket.token}`, 'content-type': 'application/json' }, body: '{"model":"m"}' })
   const reader = response.body!.getReader()
-  const first = await Promise.race([reader.read(), sleep(3_000).then(() => 'late' as const)])
-  assert.notEqual(first, 'late', 'the first frame arrived while the upstream was still holding the rest')
-  assert.match(new TextDecoder().decode((first as ReadableStreamReadResult<Uint8Array>).value), /first/)
+  const first = await within(reader.read(), 'the first frame, while the upstream is still holding the rest', 3_000)
+  assert.match(new TextDecoder().decode(first.value), /first/)
   release()
   let rest = ''
   for (let part = await reader.read(); !part.done; part = await reader.read()) rest += new TextDecoder().decode(part.value)
@@ -377,23 +377,22 @@ await check('B20 revoking a ticket stops what it has in flight: the stream break
   const reader = response.body!.getReader()
   await reader.read()
   ticket.revoke()
-  await Promise.race([closed, sleep(3_000).then(() => { throw new Error('the upstream request outlived its revoked ticket') })])
+  await within(closed, 'the end of the upstream request of a revoked ticket', 3_000)
   await assert.rejects(async () => { for (;;) { const part = await reader.read(); if (part.done) throw new Error('the stream ended cleanly') } }, /terminated|aborted|ECONNRESET|socket|fetch failed/i)
 
   // And before the upstream has answered at all: the child is told the ticket is gone, at once, and the request upstream is cancelled.
   let heldClosed!: () => void
   const heldGone = new Promise<void>((resolve) => { heldClosed = resolve })
-  const held = await setup((_req, res) => { res.on('close', heldClosed) })
+  // The broker's own patience with an upstream that says nothing would cancel it too, after 60 s.
+  const held = await setup((_req, res) => { res.on('close', heldClosed) }, { upstreamTimeoutMs: 2 * HANG_GUARD_MS })
   const early = held.broker.issue()
   const pending = chat(early.baseUrl, early.token)
-  const arrival = Date.now() + 3_000
-  while (held.up.seen.length === 0 && Date.now() < arrival) await sleep(10)
-  assert.equal(held.up.seen.length, 1, 'the request reached the upstream, which holds it')
+  await until(() => held.up.seen.length > 0, 'the request to reach the upstream, which holds it', 3_000)
   early.revoke()
-  const answer = await Promise.race([pending, sleep(3_000).then(() => { throw new Error('a revoked ticket still waits on the upstream') })])
+  const answer = await within(pending, 'the answer to a revoked ticket, which does not wait for the upstream', 3_000)
   assert.equal(answer.status, 401)
   assert.equal(await code(answer), 'ticket_invalid')
-  await Promise.race([heldGone, sleep(3_000).then(() => { throw new Error('the held upstream request outlived its revoked ticket') })])
+  await within(heldGone, 'the end of the held upstream request of a revoked ticket', 3_000)
 })
 
 await check('B21 the port handed to a child cannot be used to exhaust this process: connections are capped and one that never sends headers is dropped', async () => {
@@ -440,7 +439,7 @@ await check('B11 a child that goes away takes its upstream request with it', asy
   const response = await fetch(`${ticket.baseUrl}/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${ticket.token}`, 'content-type': 'application/json' }, body: '{"model":"m"}', signal: abort.signal })
   await response.body!.getReader().read()
   abort.abort()
-  await Promise.race([closed, sleep(3_000).then(() => { throw new Error('the upstream request outlived its child') })])
+  await within(closed, 'the end of the upstream request of a child that went away', 3_000)
 })
 
 await check('B12 usage is metered from a stream and from a plain response, with the cache mapping the adapter uses; bad numbers are not metered', async () => {
@@ -555,8 +554,7 @@ await check('B17 usage is metered at [DONE], not at the end of the upstream body
   for await (const chunk of adapter.stream({ provider: 'gateway-chat', model: 'deepseek-v4-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) void chunk
   assert.equal(reports.length, 1, 'the report was in before the child could see the end of the stream')
   assert.deepEqual(reports[0]!.usage, { inputTokens: 2_000, outputTokens: 500, cacheReadTokens: 1_000 })
-  const deadline = Date.now() + 3_000
-  while (broker.stats().forwarded < 1 && Date.now() < deadline) await sleep(10)
+  await until(() => broker.stats().forwarded > 0, 'the stream to be counted', 3_000)
   assert.equal(broker.stats().forwarded, 1, 'a stream that delivered [DONE] was complete')
   assert.equal(broker.stats().upstreamFailures, 0, 'and a child that cancels after it is not an upstream failure')
   release()
@@ -650,7 +648,7 @@ await check('C5 a ticket replaces the key and base URL in what the child is give
     assert.equal(governed.DEEPSEEK_API_KEY, ticket.token)
     assert.equal(governed.DEEPSEEK_BASE_URL, ticket.baseUrl)
   } finally {
-    for (const port of ports) await port.close().catch(() => undefined)
+    for (const port of ports) await within(port.close(), 'the cleanup of a port').catch(() => undefined)
     if (previous.base === undefined) delete process.env.LLM_BASE_URL
     else process.env.LLM_BASE_URL = previous.base
     if (previous.key === undefined) delete process.env.LLM_API_KEY
@@ -724,7 +722,7 @@ await check('C4 a real dsh run through the broker produces its decision, using o
     llmTickets: broker,
     model: 'deepseek-v4-flash',
     maxTokens: 512,
-    turnTimeoutMs: 60_000,
+    ...UNHURRIED_PLANNER, // this run is about the credential, not about a limit
     // The environment offers the real key AND the real upstream address. A child that used either would bypass the broker.
     env: { PATH: process.env.PATH, DEEPSEEK_API_KEY: REAL_KEY, DEEPSEEK_BASE_URL: `${up.url}/v1`, DEEPSEEK_PROVIDER: 'gateway-chat' },
   } as DshEmbeddedBookingPlannerOptions)
@@ -736,7 +734,9 @@ await check('C4 a real dsh run through the broker produces its decision, using o
     workspace: task.workspaceSnapshot!,
     request: { text: '执行当前酒店搜索' },
   }
+  const started = performance.now()
   const decisions = await planner.plannerFactory(task).next({ task, turn })
+  const turnMs = performance.now() - started
   const decision = decisions[0]!
   assert.equal(decision.kind, 'operation', JSON.stringify(decision))
   if (decision.kind !== 'operation') throw new Error('unreachable')
@@ -745,7 +745,8 @@ await check('C4 a real dsh run through the broker produces its decision, using o
   assert.ok(up.seen.length >= 1)
   for (const request of up.seen) assert.equal(request.headers.authorization, `Bearer ${REAL_KEY}`, 'the upstream was only ever called by the broker, with the key')
   assert.equal(broker.stats().active, 1, 'the port\'s ticket is live while the port is')
-  await planner.close()
+  await assertPrompt(turnMs, 60_000, 'a real turn through the broker')
+  await within(planner.close(), 'the close of the planner')
   assert.equal(broker.stats().active, 0, 'closing the planner revoked its ticket')
 })
 
