@@ -32,7 +32,6 @@ async function main() {
   }
   const backend = await import(pathToFileURL(entryPath).href)
   const handle = await backend.startGotryBackendFromEnvironment(process.env)
-  process.stderr.write(`[gotry-backend] listening on http://127.0.0.1:${handle.port}; modules=${handle.moduleNames.join(',')}\n`)
 
   let stopping = false
   const stop = () => {
@@ -45,6 +44,7 @@ async function main() {
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  process.stderr.write(`[gotry-backend] listening on http://127.0.0.1:${handle.port}; modules=${handle.moduleNames.join(',')}\n`)
 }
 
 main().catch((error) => {

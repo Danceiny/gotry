@@ -8,13 +8,16 @@
  */
 
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { BOOKING_SURFACE_SCHEMA_SHA256, BOOKING_SURFACE_SCHEMA_VERSION, type BookingCopilotTurn, type BookingSurfaceEvent } from '../src/booking-surface/contracts.ts'
+import type { ManagedDshResourceLimits } from '../src/booking-surface/managed-dsh-run-port.ts'
 import { type BookingPlannerDecision, type BookingPlannerSession, type BookingPlannerSessionFactory } from '../src/booking-surface/runtime.ts'
 import { startBookingCopilotServer, type BookingCopilotServerHandle } from '../src/booking-surface/server.ts'
+import { DEFAULT_TENANT_PLANNER_RESOURCE_LIMITS } from '../src/booking-surface/startup.ts'
 import { BookingTenancy, sharedPlannerProvider, type TenantPlannerContext, type TenantPlannerProvider } from '../src/booking-surface/tenancy.ts'
 import { loadPriceTable } from '../src/llm-price-table.ts'
 import type { BookingIngressBinding, BookingIngressPrincipal, IngressTurn } from '../src/booking-surface/contracts.ts'
@@ -27,9 +30,11 @@ import {
   type QuotaPolicy,
   type SeamTenant,
 } from '../src/tenant-seam/index.ts'
+import { parsePsTable, ProcessTreeGovernor, PS_ARGS } from '../src/tenant-seam/process-governor.ts'
 import { DirDurableStore } from '../src/tenant-state/durable-store.ts'
 import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
 import { TenantRouter, type TenantHandle } from '../src/tenant-state/tenant-router.ts'
+import { HANG_GUARD_MS } from './busy-machine-helper.ts'
 import { ManualClock } from './tenant-state-test-kit.ts'
 
 export const TS_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..')
@@ -66,6 +71,22 @@ export const ROOMY: QuotaPolicy = {
   },
   globalConcurrentTurns: 64,
   unprovenInvocation: { tokens: 10_000, costUsd: 0.05 },
+}
+
+/**
+ * What a deployment gives the process trees of a tenant's planner, with a look at the process table that may take its time.
+ * The product starts no tree that it could not watch, and gives `ps` 3 s to show that it can. On this regression's machine
+ * a turn has failed on that while the machine was short of memory.
+ */
+export function unhurriedPlannerLimits(): ManagedDshResourceLimits {
+  const governor = new ProcessTreeGovernor({
+    tableTimeoutMs: HANG_GUARD_MS,
+    table: () => new Promise((resolve, reject) => {
+      execFile('/bin/ps', [...PS_ARGS], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } },
+        (error, stdout) => { if (error) reject(error); else resolve(parsePsTable(stdout)) })
+    }),
+  })
+  return { ...DEFAULT_TENANT_PLANNER_RESOURCE_LIMITS, governor }
 }
 
 export function tenantOf(credential: string): SeamTenant {

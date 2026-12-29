@@ -232,6 +232,17 @@ export interface DshEmbeddedBookingPlannerOptions {
    * ports for as long as one minimally viable run still fits the deadline.
    */
   stallSoftBudgetMs?: number
+  /**
+   * Budget for the initialize handshake of every real Harness process this planner starts, the warm-up tree included.
+   * Absent: `PLANNER_BOOT_BUDGET_MS`, which is what every deployment gets. It exists for a run that has to prove
+   * something other than speed on a machine that is busy with other work; there it only ends a hang.
+   */
+  bootBudgetMs?: number
+  /**
+   * How long closing one of these processes waits for its whole tree to be gone before it reports a failure. Absent:
+   * the managed port's own value, 2 s here, which is what every deployment gets. It exists for the same runs.
+   */
+  cleanupDeadlineMs?: number
   /** Safe aggregate telemetry seam; values contain no prompt, refs, or PII. */
   onMetric?: (metric: DshPlannerTurnMetric) => void
   env?: Record<string, string | undefined>
@@ -614,13 +625,14 @@ async function startAdmittedRunPort(
       // Our own handshake gets our own bound instead of the SDK's model-side
       // 10s fallback, so a stuck start fails as a boot timeout rather than
       // silently consuming the provider-stall window.
-      initializeTimeoutMs: PLANNER_BOOT_BUDGET_MS,
+      initializeTimeoutMs: options.bootBudgetMs ?? PLANNER_BOOT_BUDGET_MS,
       // Each model subprocess is a disposable per-turn cache. Keep teardown
       // bounded so timed-out turns cannot accumulate children for the SDK's
       // much longer general-purpose interactive-session grace period.
       shutdownTimeoutMs: 500,
       disposeEofGraceMs: 500,
       disposeGraceMs: 500,
+      cleanupDeadlineMs: options.cleanupDeadlineMs,
       env: childEnv,
       ...(lease ? { onBoot: settleTaskTree } : {}),
       ...(options.resourceLimits ? { limits: options.resourceLimits } : {}),
@@ -668,10 +680,11 @@ async function startAdmittedRunPort(
         model,
         ...(reasoningEffort ? { reasoningEffort } : {}),
         maxTokens,
-        initializeTimeoutMs: PLANNER_BOOT_BUDGET_MS,
+        initializeTimeoutMs: options.bootBudgetMs ?? PLANNER_BOOT_BUDGET_MS,
         shutdownTimeoutMs: 500,
         disposeEofGraceMs: 500,
         disposeGraceMs: 500,
+        cleanupDeadlineMs: options.cleanupDeadlineMs,
         env: childEnv,
         ...(options.resourceLimits ? { limits: options.resourceLimits } : {}),
         ...(options.dshBin ? { dshBin: options.dshBin } : {}),

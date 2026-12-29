@@ -54,6 +54,7 @@ import { DIDA_NETWORK_HINTS, DIDA_LOGIN_COOKIE_NAMES, DIDA_SITE_HOST } from '../
 import { evaluateDoubleSource, type SessionComparableRecord } from '../capabilities/session/benchmark.ts'
 import { BRIDGE_EVENTS_PATH } from '../src/backend/modules/session-search.ts'
 import { factsFromSessionTrain } from '../src/bookable-facts.ts'
+import { assertPrompt, until, within } from './busy-machine-helper.ts'
 
 const EXT_DIR = fileURLToPath(new URL('../../extension/', import.meta.url))
 const UNREF_CHILD = fileURLToPath(new URL('./fixtures/extension-bridge-unref-child.mjs', import.meta.url))
@@ -153,15 +154,12 @@ async function heartbeat(port: number): Promise<void> {
   await fetch(`http://127.0.0.1:${port}/health`, { headers: { origin: EXTENSION_ORIGIN } })
 }
 
-async function waitForParkedCount(port: number, expected: number, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+async function waitForParkedCount(port: number, expected: number): Promise<void> {
+  await until(async () => {
     const r = await fetch(`http://127.0.0.1:${port}/status`)
     const body = (await r.json()) as { parked?: number }
-    if (body.parked === expected) return
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  throw new Error(`/status 未在 ${timeoutMs}ms 内报告 parked=${expected}`)
+    return body.parked === expected
+  }, `/status 报告 parked=${expected}`)
 }
 
 async function assertParkedClientDoesNotPinHost(): Promise<void> {
@@ -171,39 +169,30 @@ async function assertParkedClientDoesNotPinHost(): Promise<void> {
   })
   let stderr = ''
   child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
-  let parkedRequest: Promise<{ job: FakeJob | null }> | null = null
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once('exit', (code, signal) => resolve({ code, signal }))
+  })
+  let parkedRequest: Promise<'answered' | 'cut off'> | null = null
   try {
-    const port = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('子进程扩展桥未在 2s 内监听')), 2_000)
+    const port = await within(new Promise<number>((resolve, reject) => {
       child.once('message', (message: unknown) => {
-        clearTimeout(timer)
         const data = message as { kind?: string; port?: number; summary?: string }
         if (data.kind === 'listening' && typeof data.port === 'number') resolve(data.port)
         else reject(new Error(data.summary ?? `子进程消息异常:${JSON.stringify(data)}`))
       })
-      child.once('exit', (code, signal) => {
-        clearTimeout(timer)
-        reject(new Error(`子进程过早退出 code=${code} signal=${signal} ${stderr}`))
-      })
-    })
+      void exited.then(({ code, signal }) => reject(new Error(`子进程过早退出 code=${code} signal=${signal} ${stderr}`)))
+    }), '子进程扩展桥开始监听')
 
-    parkedRequest = claimOnce(port, null).catch(() => ({ job: null }))
+    parkedRequest = claimOnce(port, null).then(() => 'answered' as const, () => 'cut off' as const)
     await waitForParkedCount(port, 1)
 
-    const exitP = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        child.kill()
-        reject(new Error('默认桥被 parked /jobs 长轮询钉住超过 1500ms'))
-      }, 1_500)
-      child.once('exit', (code, signal) => {
-        clearTimeout(timer)
-        resolve({ code, signal })
-      })
-    })
+    const released = Date.now()
     child.send({ kind: 'release' })
-    const exited = await exitP
-    assert.equal(exited.code, 0, `子进程应自然退出:${stderr}`)
-    assert.equal(exited.signal, null)
+    assert.deepEqual(await within(exited, '子进程退出'), { code: 0, signal: null }, `子进程应自然退出:${stderr}`)
+    const exitMs = Date.now() - released
+    // 被长轮询钉住的进程要活到轮询满 20s、作答之后才退;没被钉住的进程一退,轮询就断在半路,等不到回答。
+    assert.equal(await parkedRequest, 'cut off', '默认桥被 parked /jobs 长轮询钉住:进程活到了轮询得到回答')
+    await assertPrompt(exitMs, 1_500, '默认桥从放行到进程退出')
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill()
     if (parkedRequest) await parkedRequest

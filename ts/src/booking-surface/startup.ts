@@ -439,7 +439,6 @@ export async function startBookingCopilotFromEnvironment(
 
 async function runCli(): Promise<void> {
   const handle = await startBookingCopilotFromEnvironment()
-  process.stderr.write(`[gotry-booking-copilot] listening on http://127.0.0.1:${handle.port}/a2a/booking-copilot/turn\n`)
   let stopping = false
   const stop = () => {
     if (stopping) return
@@ -451,6 +450,7 @@ async function runCli(): Promise<void> {
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  process.stderr.write(`[gotry-booking-copilot] listening on http://127.0.0.1:${handle.port}/a2a/booking-copilot/turn\n`)
 }
 
 const invokedPath = process.argv[1] ? resolve(process.argv[1]) : ''

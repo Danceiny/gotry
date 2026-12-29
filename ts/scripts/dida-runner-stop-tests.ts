@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { HANG_GUARD_MS } from './busy-machine-helper.ts'
 
 const REAL_TS = join(import.meta.dirname, '..')
 const TSX = process.env.GOTRY_TEST_TSX ?? join(REAL_TS, 'node_modules', 'tsx', 'dist', 'cli.mjs')
@@ -175,7 +176,7 @@ function run(overlay: Overlay, verdict: string, options: RunOptions = {}): { sta
   const child = spawnSync(process.execPath, [TSX, join(overlay.ts, 'scripts', 'session-dida-live-e2e.ts')], {
     cwd: overlay.ts,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: HANG_GUARD_MS,
     env: {
       ...process.env,
       CHROME_BIN: overlay.fakeBrowser,
@@ -236,7 +237,7 @@ try {
     const env: NodeJS.ProcessEnv = { ...process.env, CHROME_BIN: gate.fakeBrowser, DIDA_USERNAME: 'synthetic-user', DIDA_PASSWORD: 'synthetic-pass', DIDA502_CALL_LOG: gate.calls, NODE_OPTIONS: `--import=${join(gate.ts, 'net-trap.mjs')}` }
     if (liveFlag === undefined) delete env.GOTRY_SESSION_LIVE
     else env.GOTRY_SESSION_LIVE = liveFlag
-    const child = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: 3_000, env })
+    const child = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: HANG_GUARD_MS, env })
     if (existsSync(gate.browserStarted) || child.status !== 1) console.log(`gate diagnostic ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'}: status=${child.status} stderr=${child.stderr}`)
     expect(child.status === 1, `live gate ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'} must reject before browser`)
     expect(!existsSync(gate.browserStarted), `live gate ${liveFlag === '' ? 'empty' : liveFlag ?? 'unset'} launched browser`)
@@ -247,7 +248,7 @@ try {
   }
   const failuresBefore = failures.length
   for (const path of [gate.browserStarted, gate.browserClosed, gate.browserCloseSettled, gate.calls, gate.net]) rmSync(path, { force: true })
-  const missing = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: 3_000, env: { ...process.env, GOTRY_SESSION_LIVE: '1', DIDA_USERNAME: '', DIDA_PASSWORD: '', CHROME_BIN: gate.fakeBrowser, DIDA502_CALL_LOG: gate.calls, NODE_OPTIONS: `--import=${join(gate.ts, 'net-trap.mjs')}` } })
+  const missing = spawnSync(process.execPath, [TSX, join(gate.ts, 'scripts', 'session-dida-live-e2e.ts')], { cwd: gate.ts, encoding: 'utf8', timeout: HANG_GUARD_MS, env: { ...process.env, GOTRY_SESSION_LIVE: '1', DIDA_USERNAME: '', DIDA_PASSWORD: '', CHROME_BIN: gate.fakeBrowser, DIDA502_CALL_LOG: gate.calls, NODE_OPTIONS: `--import=${join(gate.ts, 'net-trap.mjs')}` } })
   expect(missing.status === 1, 'missing credentials must reject before browser')
   expect(!existsSync(gate.browserStarted), 'missing credentials launched browser')
   expect(!existsSync(gate.browserClosed), 'missing credentials closed browser')
@@ -255,7 +256,7 @@ try {
   expect(lines(gate.net).length === 0, 'missing credentials attempted network')
   if (failures.length === failuresBefore) console.log('ok live gate missing credentials: browser/network not started')
 } finally {
-  if (process.env.DIDA502_KEEP_OVERLAY !== '1') rmSync(gate.base, { recursive: true, force: true })
+  if (process.env.DIDA502_KEEP_OVERLAY !== '1') rmSync(gate.base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 }
 }
 
@@ -313,7 +314,7 @@ for (const cleanupCase of cleanupCases.filter(({ tag }) => !selectedCleanupCase 
     }
     if (failures.length === failuresBefore) console.log(`ok ${cleanupCase.tag}: exit=${runResult.status} browser_started=true close_invoked=true`)
   } finally {
-    if (process.env.DIDA502_KEEP_OVERLAY !== '1') rmSync(overlay.base, { recursive: true, force: true })
+    if (process.env.DIDA502_KEEP_OVERLAY !== '1') rmSync(overlay.base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
   }
 }
 

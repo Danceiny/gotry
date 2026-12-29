@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { HANG_GUARD_MS, untilFile, within } from './busy-machine-helper.ts'
 import { ensureLedger } from '../src/state-ledger.ts'
 import { BookingCopilotTaskRuntime as StrictBookingCopilotTaskRuntime } from '../src/booking-surface/runtime.ts'
 import type { BookingIntentProjection } from '../src/booking-surface/booking-intent.ts'
@@ -15,7 +17,7 @@ const child = childIndex >= 0
 const root = child ? process.argv[childIndex + 1] : undefined
 const actionId = child ? process.argv[childIndex + 2] : undefined
 const variant = child ? process.argv[childIndex + 3] : undefined
-const release = root ? join(root, 'release') : ''
+const leader = child ? process.argv[childIndex + 4] : undefined
 
 const workspace: BookingWorkspaceSnapshot = {
   schemaVersion: 'booking.surface', contextRef: 'ctx-concurrency-opaque', surface: 'tenant', revision: 0,
@@ -52,9 +54,10 @@ if (process.argv.includes('--replay')) {
 if (child) {
   const ledger = ensureLedger(root!)
   const r = new StrictBookingCopilotTaskRuntime(ledger)
+  const hold = (marker: string): void => { const deadline = Date.now() + HANG_GUARD_MS; while (!existsSync(join(root!, marker))) { if (Date.now() > deadline) throw new Error(`no_marker:${marker}`); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10) } }
   writeFileSync(join(root!, `started-${variant}`), 'started')
-  const startDeadline = Date.now() + 10_000
-  while (!existsSync(join(root!, 'start'))) { if (Date.now() > startDeadline) throw new Error('child_start_timeout'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10) }
+  // The second worker comes once the first one is inside its transaction.
+  hold(leader ? `ready-${leader}` : 'start')
   const originalResume = r.resumeTask.bind(r)
   let firstPendingRead = true
   r.resumeTask = (taskId: string) => {
@@ -62,38 +65,38 @@ if (child) {
     if (firstPendingRead && state?.pendingAction) {
       firstPendingRead = false
       writeFileSync(join(root!, `ready-${variant}`), 'ready')
-      const deadline = Date.now() + 10_000
-      while (!existsSync(release)) { if (Date.now() > deadline) throw new Error('child_timeout'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10) }
+      hold('release')
     }
     return state
   }
+  if (leader) writeFileSync(join(root!, `trying-${variant}`), 'trying')
   try { r.continueWithReceipt(continuation(receipt(variant!))); console.log(JSON.stringify({ result: 'success', variant })) }
   catch (error) { console.log(JSON.stringify({ result: 'error', variant, error: error instanceof Error ? error.message : String(error) })) }
   ledger.close()
   process.exit(0)
 }
 
-function waitFor(predicate: () => boolean, timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => { const deadline = Date.now() + timeoutMs; const tick = () => predicate() ? resolve() : Date.now() > deadline ? reject(new Error('proof_timeout')) : setTimeout(tick, 10); tick() })
-}
 type WorkerResult = { result: string; variant?: string; error?: string }
-async function runPair(stateRoot: string, left: string, right: string): Promise<WorkerResult[]> {
+/** Two workers answer the same action: `first` is inside its transaction when `second` tries to enter one. */
+async function runPair(stateRoot: string, first: string, second: string): Promise<WorkerResult[]> {
   const script = fileURLToPath(import.meta.url)
   const args = [script, '--child', stateRoot, action.actionId]
   const tsxBin = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const children = [left, right].map((which) => spawn(tsxBin, [...args, which], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
+  const children = [[first], [second, first]].map((who) => spawn(tsxBin, [...args, ...who], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] }))
   const outputs = children.map(() => '')
   children.forEach((p, i) => { p.stdout.on('data', (b) => { outputs[i] += b.toString() }); p.stderr.on('data', (b) => { outputs[i] += b.toString() }); p.on('error', (e) => { outputs[i] += `spawn_error:${e.message}` }) })
+  const ended = Promise.all(children.map((p) => new Promise<void>((resolve, reject) => { p.on('close', (code) => { code === 0 ? resolve() : reject(new Error(`child_exit_${code}:${outputs.join('|')}`)) }) })))
+  const marker = (name: string) => Promise.race([untilFile(join(stateRoot, name), `the worker marker ${name}`), ended.then(() => { throw new Error(`children_ended_without:${name}:${outputs.join('|')}`) })])
   try {
-    await waitFor(() => existsSync(join(stateRoot, `started-${left}`)) && existsSync(join(stateRoot, `started-${right}`)), 10_000)
+    await Promise.all([marker(`started-${first}`), marker(`started-${second}`)])
     writeFileSync(join(stateRoot, 'start'), 'go')
-    await waitFor(() => existsSync(join(stateRoot, `ready-${left}`)) || existsSync(join(stateRoot, `ready-${right}`)), 10_000)
-    await new Promise((resolve) => setTimeout(resolve, 250))
-    assert.equal(existsSync(join(stateRoot, `ready-${left}`)) && existsSync(join(stateRoot, `ready-${right}`)), false, 'only one serialized pending read may pass the barrier')
-  }
-  catch (error) { children.forEach((p) => p.kill('SIGKILL')); throw new Error(`${error instanceof Error ? error.message : error}:${outputs.join('|')}`) }
-  writeFileSync(join(stateRoot, 'release'), 'go')
-  await Promise.all(children.map((p) => new Promise<void>((resolve, reject) => { const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('child_process_timeout')) }, 10_000); p.on('exit', (code) => { clearTimeout(t); code === 0 ? resolve() : reject(new Error(`child_exit_${code}:${outputs.join('|')}`)) }) })))
+    await marker(`ready-${first}`); await marker(`trying-${second}`)
+    await sleep(150)
+    assert.equal(existsSync(join(stateRoot, `ready-${second}`)), false, 'only one serialized pending read may pass the barrier')
+    writeFileSync(join(stateRoot, 'release'), 'go')
+    await within(ended, 'both workers to end')
+  } finally { children.forEach((p) => { if (p.exitCode === null) p.kill('SIGKILL') }) }
+  assert.equal(existsSync(join(stateRoot, `ready-${second}`)), false, 'the second worker never finds the action still pending')
   return outputs.map((out) => JSON.parse(out.trim().split('\n').at(-1)!))
 }
 
@@ -140,7 +143,7 @@ if (!child) {
     const loopLedger = ensureLedger(loopRoot)
     const loopRuntime = new StrictBookingCopilotTaskRuntime(loopLedger)
     loopRuntime.startTask(turn); loopRuntime.issueOperation('task-concurrency-opaque', action, searchResultsIntent)
-    const result = await runPair(loopRoot, 'a', 'b')
+    const result = await (round % 2 === 0 ? runPair(loopRoot, 'a', 'b') : runPair(loopRoot, 'b', 'a'))
     assert.equal(result.filter((x) => x.result === 'success').length, 1)
     assert.equal(result.filter((x) => x.error === 'receipt_conflict').length, 1)
     loopLedger.close(); rmSync(loopRoot, { recursive: true, force: true })
@@ -157,7 +160,8 @@ if (!child) {
   for (const replayVariant of ['same', 'conflict']) {
     const replayChild = spawn(tsxBin!, [fileURLToPath(import.meta.url), '--replay', replayRoot, replayVariant], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] })
     let replayOutput = ''; replayChild.stdout.on('data', (b) => { replayOutput += b.toString() }); replayChild.stderr.on('data', (b) => { replayOutput += b.toString() })
-    await new Promise<void>((resolve, reject) => { const timer = setTimeout(() => { replayChild.kill('SIGKILL'); reject(new Error('replay_timeout')) }, 10_000); replayChild.on('exit', (code) => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`replay_exit_${code}`)) }) })
+    const closed = new Promise<number | null>((resolve) => { replayChild.on('close', resolve) })
+    try { assert.equal(await within(closed, `the replay of ${replayVariant} to end`), 0, `replay_exit:${replayOutput}`) } finally { if (replayChild.exitCode === null) replayChild.kill('SIGKILL') }
     const replayResult = JSON.parse(replayOutput.trim().split('\n').at(-1)!) as { result: string; error?: string }
     assert.equal(replayResult.result, replayVariant === 'same' ? 'success' : 'error')
     if (replayVariant === 'conflict') assert.equal(replayResult.error, 'receipt_conflict')

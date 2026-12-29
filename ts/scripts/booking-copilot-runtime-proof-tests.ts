@@ -18,6 +18,7 @@ import { BOOKING_COPILOT_MAX_OPERATIONS, BOOKING_FULL_JOURNEY_ACTION_KINDS, BOOK
 import { validateBookingSurface } from '../src/booking-surface/validation.ts'
 import type { BookingIntentProjection } from '../src/booking-surface/booking-intent.ts'
 import { normalizeBookingErrorCode, safeBookingErrorMessage } from '../src/booking-surface/error-codes.ts'
+import { HANG_GUARD_MS, until } from './busy-machine-helper.ts'
 
 for (const [raw, code] of [
   ['planner_invalid_tool_arguments', 'PLANNER_SCHEMA_SHAPE_INVALID'],
@@ -172,9 +173,8 @@ if (process.argv[2] === '--dispatch-log-child') {
 }
 
 async function assertDispatchRejectionStderr(): Promise<void> {
-  const script = fileURLToPath(import.meta.url)
-  const tsx = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
-  const child = spawn(process.execPath, [tsx, script, '--dispatch-log-child'], {
+  // Not through the `tsx` command: it gives its child 60 ms to say that a SIGTERM arrived, and kills it if it does not.
+  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), '--dispatch-log-child'], {
     cwd: process.cwd(), env: {
       GOTRY_SESSION_LIVE: '0',
       GOTRY_HBCLI_LIVE: '0',
@@ -192,13 +192,10 @@ async function assertDispatchRejectionStderr(): Promise<void> {
     ['task-329-suffixed', 'WORKSPACE_MISMATCH', 'UNCLASSIFIED'],
   ] as const
   try {
-    const deadline = Date.now() + 10_000
-    while (!Buffer.concat(stdoutChunks).toString('utf8').includes('READY ')) {
-      if (Date.now() > deadline) throw new Error(`dispatch_log_child_not_ready:${Buffer.concat(stderrChunks).toString('utf8')}`)
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-    const port = Number(Buffer.concat(stdoutChunks).toString('utf8').match(/READY (\d+)/)?.[1])
-    assert.ok(Number.isInteger(port) && port > 0)
+    const ready = () => /READY (\d+)\n/.exec(Buffer.concat(stdoutChunks).toString('utf8'))
+    await until(() => ready() !== null || child.exitCode !== null || child.signalCode !== null, 'the dispatch log child to listen')
+    const port = Number(ready()?.[1])
+    assert.ok(Number.isInteger(port) && port > 0, `dispatch_log_child_not_ready:${Buffer.concat(stderrChunks).toString('utf8')}`)
     const headers = { [AUTHORIZATION_HEADER]: ['Bearer', dispatchFixtureAuth].join(' '), 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
     for (const [taskId, expectedCode, expectedReason] of cases) {
       const response = await fetch(`http://127.0.0.1:${port}/a2a/booking-copilot/turn`, { method: 'POST', headers, body: JSON.stringify(turn(taskId)) })
@@ -214,7 +211,7 @@ async function assertDispatchRejectionStderr(): Promise<void> {
     let timeout: NodeJS.Timeout | undefined
     const gracefullyExited = await Promise.race([
       exit,
-      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 1_000) }),
+      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), HANG_GUARD_MS) }),
     ])
     if (timeout) clearTimeout(timeout)
     if (gracefullyExited === null) {
@@ -1100,7 +1097,9 @@ const server = await startBookingCopilotServer({
   plannerFactory: (initial: BookingCopilotTaskState) => { factoryCalls++; return { next: async ({ turn, task: current }) => { plannerCalls++; if (turn.kind === 'user.turn' && turn.request.approval && !approvalPlannerDeferred) { approvalPlannerDeferred = true; resolveApprovalPlannerEntered(); await approvalPlannerRelease } const decision: BookingPlannerDecision = { kind: 'operation', action: { ...action(`server-action-${plannerCalls}`, current.revision), contextRef: current.contextRef }, intent: searchResultsIntent }; return [decision] } } },
 })
 const endpoint = `http://127.0.0.1:${server.port}/a2a/booking-copilot/turn`
-const headers = { authorization: 'Bearer v2-server-key', 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
+// One connection per request: this process does seconds of other work between two of them, and the server ends a
+// connection that was idle for 5 s, which a request sent on it at that moment does not survive.
+const headers = { authorization: 'Bearer v2-server-key', connection: 'close', 'content-type': 'application/json', 'x-booking-surface-version': BOOKING_SURFACE_SCHEMA_VERSION, 'x-booking-surface-schema-sha256': BOOKING_SURFACE_SCHEMA_SHA256 }
 const ingress = { schemaVersion: 'booking.surface', kind: 'user.turn.ingress', requestKey: 'ingress-request-1', taskHandle: 'opaque-task-handle-1', surfaceHint: 'tenant', workspace: { schemaVersion: 'booking.surface', revision: 0, locale: 'en-US', currency: 'AED', searchDraft: {}, results: { status: 'idle' }, visibleHotels: [], loadedOffers: [], shortlistedOfferRefs: [] }, request: { text: 'find hotels in Dubai' } }
 const missingTurnLedgerEvents = serverRuntime['ledger'].countEvents()
 const missingIngress = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify({ ...ingress, requestKey: undefined }) })

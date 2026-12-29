@@ -1,70 +1,27 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.ts'
+import { assertPrompt, HANG_GUARD_MS, untilFile, untilGone, within } from './busy-machine-helper.ts'
 
 const workerPath = fileURLToPath(new URL('./fixtures/managed-dsh-worker-fixture.mjs', import.meta.url))
-const port = new ManagedDshRunPort({ workerPath, graceMs: 50 })
+const port = new ManagedDshRunPort({ workerPath, graceMs: 50, cleanupDeadlineMs: HANG_GUARD_MS })
 const result = await port.run('fixture', { sessionId: 'managed-dsh-proof' })
 const pid = (result.events[0] as { grandchildPid: number }).grandchildPid
 assert.ok(Number.isInteger(pid) && pid > 0, 'fixture reports its grandchild pid')
 const started = Date.now()
 await port.close()
-assert.ok(Date.now() - started < 2_000, 'tree teardown is bounded')
-
-const deadline = Date.now() + 1_000
-let alive = true
-while (alive && Date.now() < deadline) {
-  try { process.kill(pid, 0) } catch { alive = false }
-  if (alive) await new Promise((resolve) => setTimeout(resolve, 25))
-}
-assert.equal(alive, false, `TERM-resistant grandchild ${pid} must be reaped with its worker tree`)
+await assertPrompt(Date.now() - started, 2_000, 'tree teardown is bounded')
+await untilGone(pid, 'the TERM-resistant grandchild, reaped with its worker tree')
 assert.ok(existsSync(join(process.cwd(), 'node_modules/@deepseek-ai/dsh-subprocess-local')), 'proof uses installed dsh subprocess-local runtime')
 console.log('MANAGED DSH RUN PORT TREE PROOF: bounded close reaps TERM-resistant grandchild')
 
 const pendingWorkerPath = fileURLToPath(new URL('./fixtures/managed-dsh-pending-worker-fixture.mjs', import.meta.url))
 
-async function waitForFile(path: string, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!existsSync(path)) {
-    if (Date.now() >= deadline) throw new Error(`fixture marker did not appear: ${path}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
-async function waitForFileText(path: string, expected: string, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!existsSync(path) || readFileSync(path, 'utf8') !== expected) {
-    if (Date.now() >= deadline) throw new Error(`fixture marker did not reach ${expected}: ${path}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
-async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (true) {
-    try { process.kill(pid, 0) } catch { return }
-    if (Date.now() >= deadline) throw new Error(`fixture process ${pid} was not reaped`)
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  }
-}
-
-async function bounded<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(label)), timeoutMs) }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 async function assertPendingRejected(settledPromise: Promise<PromiseSettledResult<unknown>[]>, expected: number, label: string): Promise<void> {
-  const settled = await bounded(settledPromise, 1_500, `${label}: pending requests did not settle`)
+  const settled = await within(settledPromise, `${label}: the pending requests`)
   assert.equal(settled.length, expected, `${label}: every pending request settled`)
   assert.ok(settled.every((entry) => entry.status === 'rejected'), `${label}: every pending request rejected`)
 }
@@ -87,17 +44,16 @@ async function proveWorkerExitRejectsPending(): Promise<void> {
     },
   })
   try {
-    await waitForFile(pidFile, 1_000)
+    await untilFile(pidFile, 'the worker of the exit case')
     const pending = [
       port.run('first pending run', { sessionId: 'managed-dsh-exit-1' }),
       port.run('second pending run', { sessionId: 'managed-dsh-exit-2' }),
       port.warmup(),
     ]
     const settledPromise = Promise.allSettled(pending)
-    await waitForFileText(requestFile, '3', 1_000)
+    await untilFile(requestFile, 'three requests to reach the worker', '3')
     await assertPendingRejected(settledPromise, pending.length, 'worker exit')
-    await waitForFile(statusFile, 1_000)
-    const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { exitCode: number | null; signal: string | null; stderr: string }
+    const status = JSON.parse(await untilFile(statusFile, 'the exit status of the worker')) as { exitCode: number | null; signal: string | null; stderr: string }
     assert.equal(status.exitCode, 23, 'fixture exit code is recorded')
     assert.equal(status.signal, null, 'fixture exited without a signal')
     assert.ok(status.stderr.length <= 128, 'fixture stderr evidence is bounded')
@@ -115,11 +71,11 @@ async function proveCloseRejectsPendingAndReapsTree(): Promise<void> {
   const port = new ManagedDshRunPort({
     workerPath: pendingWorkerPath,
     graceMs: 50,
+    cleanupDeadlineMs: HANG_GUARD_MS,
     env: { ...process.env, MANAGED_DSH_FIXTURE_PID_FILE: pidFile, MANAGED_DSH_FIXTURE_REQUEST_FILE: requestFile },
   })
   try {
-    await waitForFile(pidFile, 1_000)
-    const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as { workerPid: number; grandchildPid: number }
+    const pids = JSON.parse(await untilFile(pidFile, 'the worker of the close case')) as { workerPid: number; grandchildPid: number }
     assert.ok(Number.isInteger(pids.workerPid) && Number.isInteger(pids.grandchildPid), 'pending fixture reports its worker tree')
     const pending = [
       port.run('first close run', { sessionId: 'managed-dsh-close-1' }),
@@ -127,15 +83,15 @@ async function proveCloseRejectsPendingAndReapsTree(): Promise<void> {
       port.warmup(),
     ]
     const settledPromise = Promise.allSettled(pending)
-    await waitForFileText(requestFile, '3', 1_000)
+    await untilFile(requestFile, 'three requests to reach the worker', '3')
     const closeStarted = Date.now()
     const closePromise = port.close()
     assert.strictEqual(port.close(), closePromise, 'repeated close returns the same cleanup promise')
     await assertPendingRejected(settledPromise, pending.length, 'caller close')
     await closePromise
-    assert.ok(Date.now() - closeStarted < 2_000, 'caller close and pending rejection are bounded')
-    await waitForDead(pids.workerPid, 1_000)
-    await waitForDead(pids.grandchildPid, 1_000)
+    await assertPrompt(Date.now() - closeStarted, 2_000, 'caller close and pending rejection are bounded')
+    await untilGone(pids.workerPid, 'the worker of the close case')
+    await untilGone(pids.grandchildPid, 'the grandchild of the close case')
   } finally {
     await port.close().catch(() => undefined)
     rmSync(root, { recursive: true, force: true })

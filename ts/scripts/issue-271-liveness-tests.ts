@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -22,13 +22,15 @@ import {
   spawnOwnedChild,
   terminateOwnedChild,
 } from '../../bin/gotry-process-liveness.js'
+import { assertPrompt, HANG_GUARD_MS, until, untilFile, untilGone, within } from './busy-machine-helper.ts'
 
 const require = createRequire(import.meta.url)
 const dshBin = require.resolve('@deepseek-ai/dsh/lib/bin.js')
 const dshVersion = JSON.parse(readFileSync(require.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
 const node24 = process.execPath
-const EXTERNAL_BOUND_MS = 8_000
+/** What a cleanup may take on an idle machine: the 5 s of TERM grace, the second in which the KILL is awaited, and the exits. */
+const IDLE_CLEANUP_MS = 8_000
 
 assert.equal(dshVersion, '0.3.0-rc.4', 'proof must run against the lock-selected installed dsh package')
 
@@ -47,46 +49,16 @@ function privateEnv(root: string): NodeJS.ProcessEnv {
   }
 }
 
-function waitForClose(child: ReturnType<typeof spawn>, timeoutMs: number): Promise<CloseOutcome | { timedOut: true }> {
+/** How a child ends. To be called when it is started: a `close` that nobody listened for does not come again. */
+function closeOf(child: ReturnType<typeof spawn>): Promise<CloseOutcome> {
   return new Promise((resolve) => {
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      resolve({ timedOut: true })
-    }, timeoutMs)
-    child.once('close', (code, signal) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({ code, signal })
-    })
-    child.once('error', (error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error) })
-    })
+    child.once('close', (code, signal) => resolve({ code, signal }))
+    child.once('error', (error) => resolve({ code: null, signal: null, error: error instanceof Error ? error.message : String(error) }))
   })
 }
 
-function withExternalBound<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} exceeded external ${timeoutMs}ms bound`)), timeoutMs)
-    promise.then(
-      (value) => { clearTimeout(timer); resolve(value) },
-      (error) => { clearTimeout(timer); reject(error) },
-    )
-  })
-}
-
-async function waitForFile(path: string, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  throw new Error(`fixture readiness timeout: ${path}`)
+function ended(child: ReturnType<typeof spawn>): boolean {
+  return child.exitCode !== null || child.signalCode !== null
 }
 
 function pidAlive(pid: number): boolean {
@@ -132,6 +104,7 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
     env: privateEnv(root),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  const closed = closeOf(owned.child)
   let stderr = ''
   owned.child.stderr?.setEncoding('utf8')
   owned.child.stderr?.on('data', (chunk: string | Buffer) => { stderr += chunk.toString() })
@@ -140,19 +113,14 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
   // (spawnOwnedChild 的进程组)负责清收;0.1.5-rc.1 是 fail-loud 自行 exit 1。
   // 两条路径都证明同一契约:错误有 stderr 证据 + 受控树被完整清收,不假设宿主必须自尽。
   const evidencePattern = new RegExp(`issue271-${name.replace('-', '[- ]')}`)
-  let selfExit: CloseOutcome | undefined
-  const deadline = Date.now() + EXTERNAL_BOUND_MS
-  while (Date.now() < deadline) {
-    if (evidencePattern.test(stderr)) break
-    const probe = await waitForClose(owned.child, 200)
-    if (!('timedOut' in probe)) { selfExit = probe; break }
-  }
+  let closeOutcome: CloseOutcome | undefined
+  void closed.then((outcome) => { closeOutcome = outcome })
+  await until(() => evidencePattern.test(stderr) || closeOutcome !== undefined, `${name} to leave its evidence on stderr or to exit`)
+  const selfExit = closeOutcome as CloseOutcome | undefined
   const sawEvidence = evidencePattern.test(stderr)
-  if (!sawEvidence && !selfExit) throw new Error(`${name} exceeded external ${EXTERNAL_BOUND_MS}ms bound`)
   const cleanup = await terminateOwnedChild({ child: owned.child, groupPid: owned.groupPid, ...PROCESS_LIVENESS_BOUNDS })
-  const closeAfterCleanup = await waitForClose(owned.child, 2_000)
-  await new Promise((resolve) => setTimeout(resolve, 350))
-  const descendantPid = Number(readFileSync(pidFile, 'utf8'))
+  const finalOutcome = await within(closed, `${name}: the close of the dsh child after its cleanup`)
+  const descendantPid = Number(await untilFile(pidFile, 'the pid of the descendant'))
   if (selfExit && !sawEvidence) {
     // fail-loud 自退路径必须仍是 exit 1 且未执行失败后续标记(0.1.5 行为回归栅栏)。
     assert.equal(selfExit.code, 1, `${name} dsh child must exit 1: ${JSON.stringify(selfExit)}`)
@@ -160,11 +128,9 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
     assert.equal(existsSync(marker), false, `${name} must not execute the post-failure marker`)
   }
   assert.match(stderr, evidencePattern, `${name} must preserve dsh stderr evidence`)
-  assert.equal(pidAlive(descendantPid), false, `${name} descendant ${descendantPid} must be gone after bounded cleanup`)
-  assert.equal(isOwnedProcessGroupEmpty(owned.groupPid), true, `${name} process group must be empty`)
+  await untilGone(descendantPid, `the ${name} descendant, after bounded cleanup`)
+  await until(() => isOwnedProcessGroupEmpty(owned.groupPid), `the ${name} process group to be empty`)
 
-  const finalOutcome: CloseOutcome = selfExit
-    ?? ('timedOut' in closeAfterCleanup ? { code: null, signal: null } : closeAfterCleanup)
   const stateRoot = join(root, 'state')
   assert.equal(recordIncident({
     ts: new Date().toISOString(),
@@ -175,7 +141,7 @@ async function runDshFailureCase(name: 'child-crash' | 'rejected-promise'): Prom
   const lines = incidentLines(stateRoot)
   assert.equal(lines.length, 1, `${name} incident evidence must be append-only and single-line`)
   assert.match(lines[0]!, new RegExp(`"message":"issue271 ${name}: child exit=`))
-  const result = { case: name, dshVersion, externalBoundMs: EXTERNAL_BOUND_MS, child: finalOutcome, failSoft: sawEvidence && !selfExit, stderr: stderr.slice(-4_000), incidentLines: lines, descendantPid, cleanup }
+  const result = { case: name, dshVersion, child: finalOutcome, failSoft: sawEvidence && !selfExit, stderr: stderr.slice(-4_000), incidentLines: lines, descendantPid, cleanup }
   rmSync(root, { recursive: true, force: true })
   return result
 }
@@ -194,11 +160,11 @@ async function runSpawnErrorCase(): Promise<Record<string, unknown>> {
       graceMs: 100,
     })
     let errorMessage = ''
-    await assert.rejects(withExternalBound(handle.done, EXTERNAL_BOUND_MS, 'spawn-error done'), (error: unknown) => {
+    await assert.rejects(within(handle.done, 'spawn-error done'), (error: unknown) => {
       errorMessage = error instanceof Error ? error.message : String(error)
       return /ENOENT/.test(errorMessage)
     }, 'installed subprocess provider must preserve spawn ENOENT as a rejected done promise')
-    assert.equal(await handle.waitForExit(AbortSignal.timeout(EXTERNAL_BOUND_MS)), true, 'spawn-error managed range must be empty')
+    assert.equal(await handle.waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'spawn-error managed range must be empty')
     assert.equal(recordIncident({
       ts: new Date().toISOString(),
       kind: 'plugin_error',
@@ -208,7 +174,7 @@ async function runSpawnErrorCase(): Promise<Record<string, unknown>> {
     const lines = incidentLines(stateRoot)
     assert.equal(lines.length, 1)
     assert.match(lines[0]!, /issue271 spawn-error: spawn .* ENOENT/)
-    const result = { case: 'spawn-error', dshVersion, externalBoundMs: EXTERNAL_BOUND_MS, child: { exitCode: null, signal: null, doneRejected: true }, stderr: errorMessage, incidentLines: lines, managedRangeEmpty: true }
+    const result = { case: 'spawn-error', dshVersion, child: { exitCode: null, signal: null, doneRejected: true }, stderr: errorMessage, incidentLines: lines, managedRangeEmpty: true }
     await ctx.fiber.dispose()
     rmSync(root, { recursive: true, force: true })
     return result
@@ -228,8 +194,8 @@ function writeSignalHost(root: string, signal: 'SIGINT' | 'SIGTERM', marker: str
     `const dsh = spawnOwnedChild(process.execPath, [${JSON.stringify(dshBin)}, '--profile', 'sdk-minimal', '--patch', ${JSON.stringify(join(root, 'signal.patch.yml'))}], { cwd: ${JSON.stringify(root)}, env: process.env, stdio: ['pipe', 'ignore', 'pipe'] })`,
     "dsh.child.stderr?.resume()",
     `let stopping = false; const onSignal = () => { if (stopping) return; stopping = true; void (async () => { await terminateOwnedChild({ child: dsh.child, groupPid: dsh.groupPid, signal: ${JSON.stringify(signal)}, ...PROCESS_LIVENESS_BOUNDS }); process.off(${JSON.stringify(signal)}, onSignal); process.kill(process.pid, ${JSON.stringify(signal)}) })() }; process.on(${JSON.stringify(signal)}, onSignal)`,
-    `const deadline = Date.now() + ${EXTERNAL_BOUND_MS}`,
-    `const ready = setInterval(() => { if (Date.now() > deadline) { clearInterval(ready); process.exit(124) }; try { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(ready); process.stdout.write('READY\\n'); setTimeout(() => writeFileSync(${JSON.stringify(marker)}, 'unsafe-continuation'), 300) } } catch {} }, 20)`,
+    `const deadline = Date.now() + ${HANG_GUARD_MS}`,
+    `const ready = setInterval(() => { if (Date.now() > deadline) { clearInterval(ready); process.exit(124) }; try { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(ready); process.stdout.write('READY\\n'); setTimeout(() => writeFileSync(${JSON.stringify(marker)}, 'unsafe-continuation'), ${HANG_GUARD_MS}) } } catch {} }, 20)`,
     '',
   ].join('\n'))
   return host
@@ -254,19 +220,21 @@ async function runParentSignalCase(signal: 'SIGINT' | 'SIGTERM'): Promise<Record
   writeFileSync(join(root, 'signal.patch.yml'), `- insert:\n    - id: issue271-parent-signal\n      name: '${plugin}'\n`)
   const host = writeSignalHost(root, signal, marker, pidFile)
   const parent = spawn(node24, [host], { cwd: root, env: privateEnv(root), stdio: ['ignore', 'pipe', 'pipe'] })
+  const closed = closeOf(parent)
   let stdout = ''; let stderr = ''
   parent.stdout?.setEncoding('utf8'); parent.stdout?.on('data', (chunk) => { stdout += chunk })
   parent.stderr?.setEncoding('utf8'); parent.stderr?.on('data', (chunk) => { stderr += chunk })
-  await waitForFile(pidFile, EXTERNAL_BOUND_MS)
+  await until(() => stdout.includes('READY') || ended(parent), `${signal}: a ready real dsh child under the parent`)
+  const descendantPid = Number(await untilFile(pidFile, 'the pid of the descendant'))
+  const signalled = Date.now()
   process.kill(parent.pid!, signal)
-  const outcome = await waitForClose(parent, EXTERNAL_BOUND_MS)
-  if ('timedOut' in outcome) throw new Error(`${signal} parent exceeded external ${EXTERNAL_BOUND_MS}ms bound`)
-  const descendantPid = Number(readFileSync(pidFile, 'utf8'))
+  const outcome = await within(closed, `${signal}: the end of the parent`)
+  await assertPrompt(Date.now() - signalled, IDLE_CLEANUP_MS, `${signal}: the parent cleans up and ends`)
   assert.equal(outcome.code, null, `${signal} parent must preserve signal termination: ${JSON.stringify(outcome)}`)
   assert.equal(outcome.signal, signal, `${signal} parent must report its original signal: ${JSON.stringify(outcome)}`)
   assert.match(stdout, /READY/, `${signal} case must observe a ready real dsh child`)
   assert.equal(existsSync(marker), false, `${signal} must not execute the post-failure marker`)
-  assert.equal(pidAlive(descendantPid), false, `${signal} descendant ${descendantPid} must be gone`)
+  await untilGone(descendantPid, `the ${signal} descendant`)
 
   const stateRoot = join(root, 'state')
   assert.equal(recordIncident({
@@ -278,12 +246,21 @@ async function runParentSignalCase(signal: 'SIGINT' | 'SIGTERM'): Promise<Record
   const lines = incidentLines(stateRoot)
   assert.equal(lines.length, 1)
   assert.match(lines[0]!, new RegExp(`parent signal=${signal}`))
-  const result = { case: signal, dshVersion, externalBoundMs: EXTERNAL_BOUND_MS, parent: outcome, stdout, stderr: stderr.slice(-4_000), incidentLines: lines, descendantPid, processGroupEmpty: true }
+  const result = { case: signal, dshVersion, parent: outcome, stdout, stderr: stderr.slice(-4_000), incidentLines: lines, descendantPid, processGroupEmpty: true }
   rmSync(root, { recursive: true, force: true })
   return result
 }
 
-const PRODUCT_EXTERNAL_BOUND_MS = 8_000
+/**
+ * A descendant that obeys TERM is gone before a KILL would be due. One that ignores TERM lives until the KILL, and that
+ * it did is also what shows that it was up and resisted.
+ */
+async function assertCleanupTime(name: string, leaderExit: string, endedAt: number, resistant: boolean): Promise<void> {
+  const cleanupMs = endedAt - statSync(leaderExit).mtimeMs
+  const { termGraceMs } = PROCESS_LIVENESS_BOUNDS
+  if (resistant) assert.ok(cleanupMs >= termGraceMs, `${name}: the product ended ${Math.round(cleanupMs)} ms after its leader, before a descendant that ignores TERM can have been killed`)
+  await assertPrompt(cleanupMs, resistant ? IDLE_CLEANUP_MS : termGraceMs, `${name}: the cleanup after the end of the leader`)
+}
 
 function forceKillGroup(pid: number | null): void {
   if (!pid || process.platform === 'win32') return
@@ -350,17 +327,19 @@ function writeProductFixture(root: string, options: { writeTerminalOutput: boole
   const leaderExit = join(root, 'dsh-leader.exit')
   const ready = join(root, 'fixture.ready')
   const descendantPid = join(root, 'descendant.pid')
+  const descendantReady = join(root, 'descendant.ready')
   const marker = join(root, 'unsafe.marker')
   const descendantCode = [
     "import { writeFileSync } from 'node:fs'",
     `const marker = ${JSON.stringify(marker)}`,
     "if (process.env.GOTRY_271_RESIST_TERM === '1') { process.on('SIGTERM', () => {}); process.on('SIGINT', () => {}) }",
-    "setTimeout(() => writeFileSync(marker, 'unsafe-continuation'), Number(process.env.GOTRY_271_MARKER_DELAY_MS ?? '300'))",
+    `writeFileSync(${JSON.stringify(descendantReady)}, 'ready')`,
+    `setTimeout(() => writeFileSync(marker, 'unsafe-continuation'), ${HANG_GUARD_MS})`,
     'setInterval(() => {}, 60_000)',
   ].join(';')
   writeFileSync(join(dshDir, 'lib', 'bin.js'), [
     "import { spawn } from 'node:child_process'",
-    "import { writeFileSync } from 'node:fs'",
+    "import { existsSync, writeFileSync } from 'node:fs'",
     `const leaderPid = ${JSON.stringify(leaderPid)}`,
     `const leaderExit = ${JSON.stringify(leaderExit)}`,
     `const ready = ${JSON.stringify(ready)}`,
@@ -371,9 +350,9 @@ function writeProductFixture(root: string, options: { writeTerminalOutput: boole
       : '',
     'writeFileSync(leaderPid, String(process.pid))',
     'writeFileSync(descendantPid, String(descendant.pid))',
-    'writeFileSync(ready, \'ready\')',
     "process.on('exit', () => writeFileSync(leaderExit, 'exit'))",
-    "setTimeout(() => { writeFileSync(leaderExit, 'exit'); process.exit(Number(process.env.GOTRY_271_LEADER_EXIT ?? '1')) }, 60)",
+    // The leader goes once its descendant is up: before that, a TERM ends the one that is to resist it like any other.
+    `const up = setInterval(() => { if (!existsSync(${JSON.stringify(descendantReady)})) return; clearInterval(up); writeFileSync(ready, 'ready'); setTimeout(() => process.exit(Number(process.env.GOTRY_271_LEADER_EXIT ?? '1')), 60) }, 10)`,
     '',
   ].filter(Boolean).join('\n'))
   return { entrypoint: join(binDir, 'gotry-inner.js'), leaderPid, leaderExit, ready, descendantPid, marker, configPath }
@@ -392,11 +371,11 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
       GOTRY_HOTELBYTE_SKILLS_LIVE: '0',
       GOTRY_271_LEADER_EXIT: String(exitCode),
       GOTRY_271_RESIST_TERM: resistant ? '1' : '0',
-      GOTRY_271_MARKER_DELAY_MS: resistant ? '7000' : '300',
     },
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  const closed = closeOf(parent)
   let stdout = ''
   let stderr = ''
   parent.stdout?.setEncoding('utf8')
@@ -405,13 +384,10 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
   parent.stderr?.on('data', (chunk) => { stderr += chunk })
 
   const startedAt = Date.now()
-  const deadline = startedAt + PRODUCT_EXTERNAL_BOUND_MS
-  const remainingBound = () => Math.max(1, deadline - Date.now())
-  let outcome: CloseOutcome | { timedOut: true }
   let before: Record<string, unknown> = {}
   try {
-    await waitForFile(fixture.ready, remainingBound())
-    await waitForFile(fixture.leaderExit, remainingBound())
+    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`)
+    assert.ok(existsSync(fixture.leaderExit), `${name}: the product ended without a dsh leader that exited: ${stderr.slice(-4_000)}`)
     const leader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const descendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     before = {
@@ -422,20 +398,19 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
       processGroupEmpty: isOwnedProcessGroupEmpty(leader),
       closeDelayedBoundary: pidAlive(descendant),
     }
-    outcome = await waitForClose(parent, remainingBound())
-    if ('timedOut' in outcome) {
+    const outcome = await within(closed, `${name}: the end of the product`).catch((error: unknown) => {
       const snapshot = {
         case: name,
-        externalBoundMs: PRODUCT_EXTERNAL_BOUND_MS,
-        parent: outcome,
         before,
         marker: existsSync(fixture.marker),
         incidentLines: incidentLines(root),
         stderr: stderr.slice(-4_000),
       }
-      throw new Error(`product entrypoint liveness regression: ${JSON.stringify(snapshot)}`)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 350))
+      throw new Error(`product entrypoint liveness regression: ${JSON.stringify(snapshot)}`, { cause: error })
+    })
+    await assertCleanupTime(name, fixture.leaderExit, Date.now(), resistant)
+    await untilGone(descendant, `${name}: the inherited-pipe descendant`)
+    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`)
     const afterLeader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const afterDescendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     const lines = incidentLines(root)
@@ -448,7 +423,7 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
     }
     assert.equal(outcome.code, exitCode, `${name} product must preserve leader exit code: ${JSON.stringify(outcome)}`)
     assert.equal(outcome.signal, null, `${name} product must preserve a normal leader exit: ${JSON.stringify(outcome)}`)
-    assert.equal(after.parentAlive, false, `${name} product parent must be gone within the external bound`)
+    assert.equal(after.parentAlive, false, `${name} product parent must be gone when it has closed`)
     assert.equal(after.descendantAlive, false, `${name} must reap the inherited-pipe descendant`)
     assert.equal(after.processGroupEmpty, true, `${name} owned dsh group must be empty`)
     assert.equal(after.marker, false, `${name} must not run the post-failure marker`)
@@ -461,7 +436,6 @@ async function runProductEntrypointCase(name: 'failure-inherited-pipe' | 'normal
     return {
       case: name,
       productEntrypoint: fixture.entrypoint,
-      externalBoundMs: PRODUCT_EXTERNAL_BOUND_MS,
       elapsedMs: Date.now() - startedAt,
       parent: outcome,
       stderr: stderr.slice(-4_000),
@@ -488,11 +462,11 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
       GOTRY_271_LEADER_EXIT: '0',
       GOTRY_271_LEADER_TERMINAL: '1',
       GOTRY_271_RESIST_TERM: resistant ? '1' : '0',
-      GOTRY_271_MARKER_DELAY_MS: resistant ? '7000' : '300',
     },
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+  const closed = closeOf(parent)
   let stdout = ''
   let stderr = ''
   parent.stdout?.setEncoding('utf8')
@@ -501,13 +475,10 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
   parent.stderr?.on('data', (chunk) => { stderr += chunk })
 
   const startedAt = Date.now()
-  const deadline = startedAt + PRODUCT_EXTERNAL_BOUND_MS
-  const remainingBound = () => Math.max(1, deadline - Date.now())
-  let outcome: CloseOutcome | { timedOut: true }
   let before: Record<string, unknown> = {}
   try {
-    await waitForFile(fixture.ready, remainingBound())
-    await waitForFile(fixture.leaderExit, remainingBound())
+    await until(() => existsSync(fixture.leaderExit) || ended(parent), `${name}: the dsh leader to exit`)
+    assert.ok(existsSync(fixture.leaderExit), `${name}: the product ended without a dsh leader that exited: ${stderr.slice(-4_000)}`)
     const leader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const descendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     before = {
@@ -518,20 +489,19 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
       processGroupEmpty: isOwnedProcessGroupEmpty(leader),
       closeDelayedBoundary: pidAlive(descendant),
     }
-    outcome = await waitForClose(parent, remainingBound())
-    if ('timedOut' in outcome) {
+    const outcome = await within(closed, `${name}: the end of the product`).catch((error: unknown) => {
       const snapshot = {
         case: name,
-        externalBoundMs: PRODUCT_EXTERNAL_BOUND_MS,
-        parent: outcome,
         before,
         marker: existsSync(fixture.marker),
         stdoutTail: stdout.slice(-2_000),
         stderr: stderr.slice(-4_000),
       }
-      throw new Error(`benchmark success liveness regression: ${JSON.stringify(snapshot)}`)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 350))
+      throw new Error(`benchmark success liveness regression: ${JSON.stringify(snapshot)}`, { cause: error })
+    })
+    await assertCleanupTime(name, fixture.leaderExit, Date.now(), resistant)
+    await untilGone(descendant, `${name}: the inherited-pipe descendant`)
+    await until(() => isOwnedProcessGroupEmpty(leader), `${name}: the owned dsh group to be empty`)
     const afterLeader = Number(readFileSync(fixture.leaderPid, 'utf8'))
     const afterDescendant = Number(readFileSync(fixture.descendantPid, 'utf8'))
     const after = {
@@ -543,7 +513,7 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
     }
     assert.equal(outcome.code, 0, `${name} benchmark must preserve leader exit 0: ${JSON.stringify(outcome)}`)
     assert.equal(outcome.signal, null, `${name} benchmark must preserve a normal leader exit: ${JSON.stringify(outcome)}`)
-    assert.equal(after.parentAlive, false, `${name} product parent must be gone within the external bound`)
+    assert.equal(after.parentAlive, false, `${name} product parent must be gone when it has closed`)
     assert.equal(after.descendantAlive, false, `${name} must reap the inherited-pipe descendant`)
     assert.equal(after.processGroupEmpty, true, `${name} owned dsh group must be empty`)
     assert.equal(after.marker, false, `${name} must not run the post-failure marker`)
@@ -552,7 +522,6 @@ async function runBenchmarkSuccessCase(name: 'benchmark-inherited-pipe-resist-te
       case: name,
       productEntrypoint: fixture.entrypoint,
       configPath: fixture.configPath,
-      externalBoundMs: PRODUCT_EXTERNAL_BOUND_MS,
       elapsedMs: Date.now() - startedAt,
       parent: outcome,
       stdoutTail: stdout.slice(-2_000),

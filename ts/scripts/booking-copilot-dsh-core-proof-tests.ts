@@ -24,6 +24,7 @@ import {
 import { bookingDigest, type BookingActionCheckpoint, type BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import type { BookingCopilotTurn, BookingReadAction, BookingWorkspaceSnapshot } from '../src/booking-surface/contracts.ts'
 import { throwWithCleanupFailures } from './booking-copilot-cleanup-proof-helper.ts'
+import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, within, withGrowingLimit } from './busy-machine-helper.ts'
 
 const action = {
   schemaVersion: 'booking.surface',
@@ -96,8 +97,7 @@ function objectKeys(value: unknown): string[] {
 const requests: Array<{ headers: Record<string, string | string[] | undefined>; body: any }> = []
 let modelCall = 0
 let continuationServed = false
-let observeStalledRequest!: () => void
-const stalledRequestObserved = new Promise<void>((resolve) => { observeStalledRequest = resolve })
+const stalledRequests: string[] = []
 const modelServer = createServer((req, res) => {
   const parts: Buffer[] = []
   req.on('data', (part: Buffer) => parts.push(part))
@@ -107,7 +107,7 @@ const modelServer = createServer((req, res) => {
     modelCall += 1
     if (JSON.stringify(body).includes('STALL_PROVIDER_PROOF')) {
       res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
-      observeStalledRequest()
+      stalledRequests.push(JSON.stringify(body))
       return
     }
     // Script by request content, not call order: the prose-only retry budget
@@ -218,7 +218,7 @@ function runCleanupNegativeControl(): void {
   const nodeBinary = process.execPath
   const tsxCli = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
   const helper = fileURLToPath(new URL('./booking-copilot-cleanup-proof-helper.ts', import.meta.url))
-  const child = spawnSync(nodeBinary, [tsxCli, helper, '--negative-control'], { encoding: 'utf8', timeout: 5_000 })
+  const child = spawnSync(nodeBinary, [tsxCli, helper, '--negative-control'], { encoding: 'utf8', timeout: HANG_GUARD_MS })
   assert.equal(child.error, undefined, `cleanup negative control spawned with ${nodeBinary}`)
   assert.equal(child.signal, null, 'cleanup negative control exits before its bound')
   assert.equal(child.status, 0, `cleanup negative control passed: ${child.stderr}`)
@@ -282,6 +282,7 @@ try {
       HOTELBYTE_TOKEN: 'must-not-enter-dsh',
     },
     maxTokens: 512,
+    ...UNHURRIED_PLANNER, // none of these turns is about a limit
     onMetric: (metric) => plannerMetrics.push(metric),
   })
   const session = planner.plannerFactory(task)
@@ -379,49 +380,57 @@ try {
   // This case measures a provider stall, after the SAME task-owned port has
   // completed real SDK initialize. Cold-start timeout is covered separately
   // by booking-copilot-dsh-readiness-proof.ts without relaxing this deadline.
-  const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
-  process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
-  try {
-    stalledPort = await createRealRunPort({
-      stateRoot,
-      env: {
-        PATH: process.env.PATH,
-        DEEPSEEK_API_KEY: 'fixture-model-key',
-        DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
-      },
-      maxTokens: 512,
-    })
-  } finally {
-    if (priorWarmup === undefined) delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
-    else process.env.GOTRY_BOOKING_COPILOT_WARMUP = priorWarmup
-  }
-  await stalledPort.warmup!()
-  const readyStalledPort = stalledPort
-  stalledPlanner = await createDshEmbeddedBookingPlanner({
-    runPortFactory: () => readyStalledPort,
-    turnTimeoutMs: 1_500,
+  const stalled = await withGrowingLimit(1_500, 'a real provider that is reached and then stalls', async (limitMs) => {
+    const priorWarmup = process.env.GOTRY_BOOKING_COPILOT_WARMUP
+    process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
+    let realPort: DshPlannerRunPort
+    try {
+      realPort = await createRealRunPort({
+        stateRoot,
+        env: {
+          PATH: process.env.PATH,
+          DEEPSEEK_API_KEY: 'fixture-model-key',
+          DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
+        },
+        maxTokens: 512,
+        bootBudgetMs: HANG_GUARD_MS,
+        cleanupDeadlineMs: HANG_GUARD_MS,
+      })
+    } finally {
+      if (priorWarmup === undefined) delete process.env.GOTRY_BOOKING_COPILOT_WARMUP
+      else process.env.GOTRY_BOOKING_COPILOT_WARMUP = priorWarmup
+    }
+    stalledPort = realPort
+    await within(realPort.warmup!(), 'the initialize of the stalled runtime')
+    // An initialized runtime gets to its provider in a small part of the time its start took.
+    const turnTimeoutMs = Math.max(limitMs, realPort.bootObservation!()!.initializeMs)
+    const children = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
+    // The teardown is held back until the decision is there: a decision that waited for it would never come.
+    let letTeardownGo!: () => void
+    const teardownMayGo = new Promise<void>((resolve) => { letTeardownGo = resolve })
+    const heldPort: DshPlannerRunPort = { ...realPort, close: async () => { await teardownMayGo; await realPort.close() } }
+    stalledPlanner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => heldPort, turnTimeoutMs })
+    const request = { text: `STALL_PROVIDER_PROOF ${limitMs}` }
+    const startedAt = Date.now()
+    const decisions = await within(
+      stalledPlanner.plannerFactory(stalledTask).next({ turn: { ...stalledTurn, request }, task: stalledTask }),
+      'the decision of the stalled turn, without awaiting teardown',
+    ).finally(letTeardownGo)
+    const responseMs = Date.now() - startedAt
+    const cleanupStartedAt = Date.now()
+    await stalledPlanner.close()
+    stalledPlanner = undefined
+    const cleanupMs = Date.now() - cleanupStartedAt
+    if (!stalledRequests.some((body) => body.includes(request.text))) return undefined
+    return { turnTimeoutMs, children, decisions, responseMs, cleanupMs }
   })
-  const stalledStartedAt = Date.now()
-  const stalledDecisionPromise = stalledPlanner.plannerFactory(stalledTask).next({ turn: stalledTurn, task: stalledTask })
-  await Promise.race([
-    stalledRequestObserved,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('real stalled provider was not reached')), 5_000)),
-  ])
-  const stalledChildren = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
+  assert.equal(stalled.decisions[0]?.kind, 'error')
+  assert.equal(stalled.decisions[0]?.kind === 'error' ? stalled.decisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
+  await assertPrompt(stalled.responseMs, 2 * stalled.turnTimeoutMs, `real stalled provider returns the typed deadline of ${stalled.turnTimeoutMs} ms`)
+  await assertPrompt(stalled.cleanupMs, 3_000, 'real stalled dsh cleanup stays inside the per-turn teardown budget')
   if (childrenBefore !== null) {
-    assert.ok(stalledChildren.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
-  }
-  const stalledDecisions = await stalledDecisionPromise
-  const stalledResponseMs = Date.now() - stalledStartedAt
-  assert.equal(stalledDecisions[0]?.kind, 'error')
-  assert.equal(stalledDecisions[0]?.kind === 'error' ? stalledDecisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
-  assert.ok(stalledResponseMs < 3_000, `real stalled provider returns the typed deadline without awaiting teardown (${stalledResponseMs}ms)`)
-  const cleanupStartedAt = Date.now()
-  await stalledPlanner.close()
-  stalledPlanner = undefined
-  assert.ok(Date.now() - cleanupStartedAt < 3_000, 'real stalled dsh cleanup stays inside the per-turn teardown budget')
-  if (childrenBefore !== null) {
-    assert.ok(stalledChildren.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
+    assert.ok(stalled.children.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
+    assert.ok(stalled.children.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
   }
 } catch (error) {
   bodyFailed = true

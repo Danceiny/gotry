@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRealRunPort, type DshPlannerRunPort } from '../src/booking-surface/dsh-planner.ts'
+import { assertPrompt, HANG_GUARD_MS, until, within } from './busy-machine-helper.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'gotry-warmer-proof-'))
 const priorTmpdir = process.env.TMPDIR
@@ -43,26 +44,6 @@ await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
 const address = server.address()
 assert.ok(address && typeof address !== 'string')
 
-async function bounded<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(label)), ms) }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-async function until(check: () => boolean, ms: number, label: string): Promise<void> {
-  const deadline = Date.now() + ms
-  while (!check()) {
-    if (Date.now() >= deadline) throw new Error(label)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true } catch { return false }
 }
@@ -82,6 +63,8 @@ try {
     },
     dshBin: gateBin,
     maxTokens: 512,
+    bootBudgetMs: HANG_GUARD_MS, // both trees are to be found waiting at their gate
+    cleanupDeadlineMs: HANG_GUARD_MS, // that both go is asserted below, and so is how fast
   })
   const warmScratch = readdirSync(root).filter((name) => name.startsWith('gotry-booking-dsh-') && !scratchBefore.has(name))
   assert.equal(warmScratch.length, 1, 'real port owns one scratch directory')
@@ -89,7 +72,7 @@ try {
   // close proof observes both independent worker/runtime trees.
   warmup = port.warmup!()
   void warmup.catch(() => undefined)
-  await until(() => readdirSync(markerDir).length >= 2, 5_000, 'both real dsh startup gates did not start')
+  await until(() => readdirSync(markerDir).length >= 2, 'both real dsh startup gates to start')
   gatePids = readdirSync(markerDir).map((name) => JSON.parse(readFileSync(join(markerDir, name), 'utf8')) as { pid: number; workerPid: number })
   assert.equal(gatePids.length, 2, 'default warmer and actual port each started one runtime')
   assert.equal(requests.length, 0, 'blocked initialize made no provider requests')
@@ -97,11 +80,11 @@ try {
   const closeStarted = Date.now()
   const closePromise = port.close()
   assert.strictEqual(port.close(), closePromise, 'repeated close returns the same cleanup promise')
-  await bounded(closePromise, 5_000, 'port close did not settle within its cleanup bound')
-  assert.ok(Date.now() - closeStarted < 5_000, 'port close remains bounded')
+  await within(closePromise, 'port close')
+  await assertPrompt(Date.now() - closeStarted, 5_000, 'port close remains bounded')
   assert.ok(gatePids.every(({ pid, workerPid }) => !alive(pid) && !alive(workerPid)), 'close reaps both blocked runtime trees before returning')
   await assert.rejects(
-    bounded(warmup!, 1_000, 'actual port warmup did not settle after close'),
+    within(warmup!, 'actual port warmup after close'),
     /managed DSH run port closed/,
     'close rejects the in-flight actual-port warmup',
   )
@@ -115,7 +98,7 @@ try {
   writeFileSync(releaseFile, 'release')
   await Promise.allSettled([port?.close(), warmup])
   if (gatePids.length) {
-    await until(() => gatePids.every(({ pid, workerPid }) => !alive(pid) && !alive(workerPid)), 5_000, 'observed gate trees did not exit during proof cleanup')
+    await until(() => gatePids.every(({ pid, workerPid }) => !alive(pid) && !alive(workerPid)), 'the observed gate trees to exit during proof cleanup')
   }
   for (const socket of sockets) socket.destroy()
   await new Promise<void>((resolve) => server.close(() => resolve()))

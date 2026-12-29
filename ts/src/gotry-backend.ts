@@ -110,7 +110,6 @@ export async function startGotryBackendFromEnvironment(
 
 async function runCli(): Promise<void> {
   const handle = await startGotryBackendFromEnvironment()
-  process.stderr.write(`[gotry-backend] listening on http://127.0.0.1:${handle.port}; modules=${handle.moduleNames.join(',')}\n`)
   let stopping = false
   const stop = () => {
     if (stopping) return
@@ -122,6 +121,7 @@ async function runCli(): Promise<void> {
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  process.stderr.write(`[gotry-backend] listening on http://127.0.0.1:${handle.port}; modules=${handle.moduleNames.join(',')}\n`)
 }
 
 const invokedPath = process.argv[1] ? resolve(process.argv[1]) : ''

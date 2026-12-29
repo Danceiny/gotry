@@ -12,7 +12,8 @@
  *      an abandoned wait, idempotent release, validation, a broken observer
  *   P  ports (real processes): a port without a gate unchanged; trees start only when admitted and never more than
  *      the bound; a tree that is admitted and cannot come up still reports its own boot timeout and gives its slot
- *      back; the warmer is a tree too; nothing is started for a refused caller; closing an unbooted port
+ *      back; the warmer is a tree too; nothing is started for a refused caller; closing an unbooted port; the time
+ *      limits that apply when nobody asks for others
  *   T  turns (real planner, real ports): a refused turn is a typed retryable refusal that started nothing and can be
  *      retried; a stuck tree is still a boot timeout; a turn whose deadline passes while it waits is refused rather
  *      than billed as a provider stall; closing the planner cancels a queued turn
@@ -23,36 +24,43 @@
  * The 32-port two-state proof of the burst itself (gated against ungated, real planner boots, no model call) is a
  * separate script because its ungated arm is expected to push a small host into swap: planner-boot-admission-proof.ts.
  *
- * Everything is offline: real planner trees pointed at an address nothing listens on (no model call is made), an
- * isolated temporary directory for state and for the planner's own scratch directories, and nothing shared.
+ * Everything is offline: real planner trees pointed at a provider of this run that refuses every call (no model is
+ * asked), an isolated temporary directory for state and for the planner's own scratch directories, and nothing shared.
  *
  * Run: cd ts && npx tsx scripts/planner-boot-admission-tests.ts
  */
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { mock } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
   createDshEmbeddedBookingPlanner,
   createRealRunPort,
   PLANNER_BOOT_BUDGET_MS,
+  PLANNER_TURN_TIMEOUT_MS,
   type DshEmbeddedBookingPlannerHandle,
   type DshEmbeddedBookingPlannerOptions,
   type DshPlannerRunPort,
   type DshPlannerTurnMetric,
   type RealRunPortBoot,
 } from '../src/booking-surface/dsh-planner.ts'
+import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.ts'
 import type { BookingCopilotTaskState, BookingPlannerDecision } from '../src/booking-surface/runtime.ts'
 import type { TenantPlannerProvider } from '../src/booking-surface/tenancy.ts'
 import { PlannerBootAdmissionRefused, PlannerBootGate, type BootAdmissionEvent } from '../src/tenant-seam/boot-admission.ts'
 import { TenantQuotas } from '../src/tenant-seam/quotas.ts'
 import { ObservabilityHub } from '../src/tenant-state/observability.ts'
 import { MetricsSink } from '../src/tenant-state/metrics-sink.ts'
+import { assertPrompt, HANG_GUARD_MS, UNHURRIED_PLANNER, until, within } from './busy-machine-helper.ts'
 import { makeFleet, makeService, MODEL, PRICE_TABLE, ROOMY, sseEvents, tenantOf, userTurn } from './tenant-seam-test-kit.ts'
 
 // Every managed port registers a process-exit hook.
@@ -68,16 +76,6 @@ async function check(label: string, assertion: () => void | Promise<void>): Prom
   console.log(`  ok - ${label}`)
 }
 
-/** A call that must come back: when it does not, the check fails with this message instead of the suite stalling. */
-async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not come back within ${ms} ms`)), ms) })])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 async function rejection(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise
@@ -85,14 +83,6 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
     return error
   }
   throw new assert.AssertionError({ message: 'expected the promise to reject' })
-}
-
-async function waitFor(condition: () => boolean, timeoutMs: number, label: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for: ${label}`)
-    await sleep(10)
-  }
 }
 
 /** Lets every pending microtask run, so a promise that was just resolved has been continued. */
@@ -114,11 +104,18 @@ function warmup(on: boolean): void {
   else process.env.GOTRY_BOOKING_COPILOT_WARMUP = '0'
 }
 
-/** A route that needs no model call: the address nothing listens on, as the capacity probe uses. */
+/**
+ * A route that needs no model: a provider that refuses every call. A turn that reaches it is over at once, where the
+ * runtime would try an address nothing listens on again and again for about 15 s.
+ */
+const refusingProvider = createServer((_request, response) => { response.writeHead(401).end() })
+await once(refusingProvider.listen(0, '127.0.0.1'), 'listening')
+refusingProvider.unref()
+
 const PORT_ENV = {
   PATH: process.env.PATH,
   DEEPSEEK_API_KEY: 'unused-key',
-  DEEPSEEK_BASE_URL: 'http://127.0.0.1:9/v1',
+  DEEPSEEK_BASE_URL: `http://127.0.0.1:${(refusingProvider.address() as AddressInfo).port}/v1`,
   DEEPSEEK_PROVIDER: 'gateway-chat',
   DEEPSEEK_MODEL: 'probe-model',
 }
@@ -129,23 +126,23 @@ const cleanups: Array<() => void | Promise<void>> = []
 
 const freshStateRoot = (): string => mkdtempSync(join(scratch, 'state-'))
 
+/** What every port of this suite is made with. How long a closed tree takes to be gone is nowhere what is checked. */
+const portOptions = (): DshEmbeddedBookingPlannerOptions => ({ stateRoot: freshStateRoot(), env: PORT_ENV, cleanupDeadlineMs: HANG_GUARD_MS })
+
 async function realPort(extra: Partial<DshEmbeddedBookingPlannerOptions> = {}, boot?: RealRunPortBoot): Promise<DshPlannerRunPort> {
-  const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, ...extra }, boot)
+  const port = await createRealRunPort({ ...portOptions(), ...extra }, boot)
   ports.push(port)
   return port
 }
 
-/** Processes that are this process's own children right now, the `ps` that reads the table left out. */
+/**
+ * The workers that are this process's own children right now. Other children do not count: the product asks `ps` about
+ * every new worker, and that `ps` is a child too, listed as `<defunct>` when it ends while this process waits for the table.
+ */
 function childCount(): number {
-  const table = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
-  const own = new RegExp(`^\\s*\\d+\\s+${process.pid}\\s+(.*)$`)
-  let count = 0
-  for (const line of table.split('\n')) {
-    const command = own.exec(line)?.[1]?.trim().split(/\s+/)[0]
-    if (command === undefined || command === 'ps' || command.endsWith('/ps')) continue
-    count += 1
-  }
-  return count
+  const table = execFileSync('/bin/ps', ['-A', '-o', 'ppid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' } })
+  const ownWorker = new RegExp(`^\\s*${process.pid}\\s.*dsh-worker`)
+  return table.split('\n').filter((line) => ownWorker.test(line)).length
 }
 
 /** The planner's own scratch directories, which exist from the moment a port is created until it is closed. */
@@ -206,7 +203,7 @@ function turnOf(task: BookingCopilotTaskState) {
 
 async function realPlanner(extra: Partial<DshEmbeddedBookingPlannerOptions> = {}): Promise<{ planner: DshEmbeddedBookingPlannerHandle; metrics: DshPlannerTurnMetric[] }> {
   const metrics: DshPlannerTurnMetric[] = []
-  const planner = await createDshEmbeddedBookingPlanner({ stateRoot: freshStateRoot(), env: PORT_ENV, onMetric: (metric) => metrics.push(metric), ...extra })
+  const planner = await createDshEmbeddedBookingPlanner({ ...portOptions(), onMetric: (metric) => metrics.push(metric), ...extra })
   plannerHandles.push(planner)
   return { planner, metrics }
 }
@@ -453,7 +450,7 @@ await check('P1 a port built without a gate is not gated: its trees start at onc
   warmup(false)
   const idle = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 10 })
   const before = childCount()
-  const [a, b] = await Promise.all([realPort(), realPort()])
+  const [a, b] = await Promise.all([realPort(UNHURRIED_PLANNER), realPort(UNHURRIED_PLANNER)])
   assert.ok(childCount() >= before + 2, 'both workers are up before either has booted')
   await Promise.all([a.warmup!(), b.warmup!()])
   assert.equal(a.bootObservation?.()?.mode, 'started')
@@ -466,10 +463,10 @@ await check('P1 a port built without a gate is not gated: its trees start at onc
 await check('P2 behind a gate real trees start only when admitted, and never more than maxConcurrentBoots at once', async () => {
   warmup(false)
   let peak = 0
-  const gate = new PlannerBootGate({ maxConcurrentBoots: 2, maxWaitMs: 30_000, onEvent: (event) => { if (event.booting > peak) peak = event.booting } })
-  const first = realPort({ bootAdmission: gate })
-  const second = realPort({ bootAdmission: gate })
-  const third = realPort({ bootAdmission: gate })
+  const gate = new PlannerBootGate({ maxConcurrentBoots: 2, maxWaitMs: HANG_GUARD_MS, onEvent: (event) => { if (event.booting > peak) peak = event.booting } })
+  const first = realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
+  const second = realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
+  const third = realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
   const [a, b] = await Promise.all([first, second])
   assert.deepEqual(gateCounts(gate), [2, 0, 1, 2], 'two ports hold the gate; the third waits')
   const children = childCount()
@@ -493,14 +490,14 @@ await check('P3 a tree that is admitted and then cannot come up still reports it
   const stuck = await realPort({ bootAdmission: gate, dshBin: HANGING_RUNTIME })
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 1])
   const started = Date.now()
-  const error = await within(rejection(stuck.warmup!()), PLANNER_BOOT_BUDGET_MS + 15_000, 'a warmup whose runtime never answers')
+  const error = await within(rejection(stuck.warmup!()), 'a warmup whose runtime never answers')
   const elapsed = Date.now() - started
   assert.ok(error instanceof Error)
   assert.equal(error.message, 'HARNESS_BOOT_TIMEOUT')
   assert.ok(elapsed >= PLANNER_BOOT_BUDGET_MS - 200, `it waited ${elapsed} ms: its whole boot budget, not one millisecond less for having queued`)
   assert.equal(stuck.bootObservation?.(), undefined)
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 0], 'the slot went back, and nothing was refused')
-  const next = await realPort({ bootAdmission: gate })
+  const next = await realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
   await next.warmup!()
   assert.equal(next.bootObservation?.()?.mode, 'started', 'the next caller is served')
   await Promise.all([stuck.close(), next.close()])
@@ -523,7 +520,7 @@ await check('P4 a refused caller has started nothing: no process, no scratch dir
   assert.deepEqual([issued, revoked], [0, 0], 'no ticket was issued')
   assert.deepEqual(gateCounts(gate), [1, 1, 0, 1])
   await held.close()
-  const retry = await realPort({ bootAdmission: gate, llmTickets: tickets })
+  const retry = await realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate, llmTickets: tickets })
   await retry.warmup!()
   assert.equal(retry.bootObservation?.()?.mode, 'started', 'the same call, retried once the slot is free, is served')
   assert.equal(issued, 1)
@@ -542,10 +539,10 @@ await check('P5 the production warmer is a tree too: a port takes two slots and 
   assert.equal(scratchDirs(), directories)
   assert.deepEqual(gateCounts(tooSmall), [0, 0, 0, 0])
   const gate = new PlannerBootGate({ maxConcurrentBoots: 2, maxWaitMs: 30_000 })
-  const port = await realPort({ bootAdmission: gate })
+  const port = await realPort({ ...UNHURRIED_PLANNER, bootAdmission: gate })
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 2], 'the task tree and its warmer hold one slot each')
   await port.warmup!()
-  await waitFor(() => gate.snapshot().booting === 0, 15_000, 'both slots to come back')
+  await until(() => gate.snapshot().booting === 0, 'both slots to come back')
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 0])
   await port.close()
   // The planner says so at startup rather than at the first turn.
@@ -559,7 +556,7 @@ await check('P6 a creation that is abandoned while it waits starts nothing, then
   const held = await realPort({ bootAdmission: gate })
   const controller = new AbortController()
   const waiting = realPort({ bootAdmission: gate }, { signal: controller.signal })
-  await waitFor(() => gate.snapshot().queued === 1, 5_000, 'the second creation to queue')
+  await until(() => gate.snapshot().queued === 1, 'the second creation to queue')
   const children = childCount()
   const directories = scratchDirs()
   controller.abort()
@@ -571,7 +568,7 @@ await check('P6 a creation that is abandoned while it waits starts nothing, then
   await held.close()
   // The holder's own worker leaves, so the count falls by one. A tree started for the abandoned turn would take its
   // place and the count would not fall.
-  await waitFor(() => childCount() < children, 10_000, 'the holder\'s worker to be gone with nothing in its place')
+  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place')
   const after = childCount()
   const directoriesAfter = scratchDirs()
   await sleep(200)
@@ -588,6 +585,58 @@ await check('P7 closing a port that never booted gives its slot back', async () 
   assert.deepEqual(gateCounts(gate), [1, 0, 0, 0])
 })
 
+await check('P8 a tree has 5 s to come up and 2 s to be gone, and a turn 12 s in all, unless the caller says otherwise, and what it says reaches the task tree and the warm-up tree alike', async () => {
+  assert.deepEqual([PLANNER_BOOT_BUDGET_MS, PLANNER_TURN_TIMEOUT_MS], [5_000, 12_000])
+  warmup(true)
+  // What each tree is told is read off the managed port it is asked through; no runtime has to come up for that. Then
+  // that port gets its time to close: whether 2 s are enough on this machine is not the question.
+  const told: unknown[] = []
+  const original = ManagedDshRunPort.prototype.warmup
+  ManagedDshRunPort.prototype.warmup = function (this: ManagedDshRunPort) {
+    const managed = this as unknown as { harnessOptions: Record<string, unknown>; cleanupDeadlineMs: number }
+    told.push([managed.harnessOptions.initializeTimeoutMs, managed.cleanupDeadlineMs])
+    managed.cleanupDeadlineMs = HANG_GUARD_MS
+    return Promise.resolve()
+  }
+  try {
+    for (const extra of [{}, { bootBudgetMs: 90_000, cleanupDeadlineMs: 80_000 }]) {
+      const port = await createRealRunPort({ stateRoot: freshStateRoot(), env: PORT_ENV, warmup: 'always', ...extra })
+      ports.push(port)
+      await port.warmup!()
+      await port.close()
+    }
+  } finally {
+    ManagedDshRunPort.prototype.warmup = original
+    warmup(false)
+  }
+  assert.deepEqual(told, [[5_000, 2_000], [5_000, 2_000], [90_000, 80_000], [90_000, 80_000]], 'the warm-up tree and the task tree of each port, in the order they are asked')
+})
+
+await check('P9 a turn that is given no limits waits 8 s for a run that says nothing, which is longer than the 5 s a tree has to come up', async () => {
+  // Were it shorter, it would end every start that needs its whole budget, and report it as a silent provider. No real
+  // port is open here, so the clock of this process belongs to this check, and it moves only when the check says so.
+  let runs = 0
+  const silent: DshPlannerRunPort = { run: () => { runs += 1; return new Promise(() => undefined) }, close: async () => undefined }
+  const planner = await createDshEmbeddedBookingPlanner({ runPortFactory: () => silent })
+  const task = taskOf('p9')
+  const ended: string[] = []
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  try {
+    void planner.plannerFactory(task).next({ task, turn: turnOf(task) }).then((decisions) => { ended.push(errorCode(decisions)) })
+    await settled()
+    assert.equal(runs, 1, 'the run has begun')
+    mock.timers.tick(7_999)
+    await settled()
+    assert.deepEqual(ended, [], 'after 7999 ms the turn still waits for it')
+    mock.timers.tick(1)
+    await settled()
+    assert.deepEqual(ended, ['PLANNER_PROVIDER_TIMEOUT'], 'after 8000 ms it does not')
+  } finally {
+    mock.timers.reset()
+  }
+  await planner.close()
+})
+
 // ---- T: turns ---------------------------------------------------------------------------------
 
 console.log('T  turns')
@@ -596,7 +645,7 @@ await check('T1 a turn the gate refuses is a typed, retryable refusal that start
   warmup(false)
   const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 300 })
   const held = await realPort({ bootAdmission: gate })
-  const { planner, metrics } = await realPlanner({ bootAdmission: gate })
+  const { planner, metrics } = await realPlanner({ ...UNHURRIED_PLANNER, bootAdmission: gate })
   const task = taskOf('t1')
   const session = planner.plannerFactory(task)
   const children = childCount()
@@ -618,7 +667,7 @@ await check('T1 a turn the gate refuses is a typed, retryable refusal that start
   const again = await session.next({ task, turn: turnOf(task) })
   const code = errorCode(again)
   assert.notEqual(code, 'PLANNER_BOOT_ADMISSION_REFUSED', 'the retry was admitted')
-  assert.notEqual(code, 'PLANNER_BOOT_TIMEOUT', 'and its tree came up: the turn reached the provider, which is not listening')
+  assert.notEqual(code, 'PLANNER_BOOT_TIMEOUT', 'and its tree came up: the turn reached the provider, which refuses every call')
   assert.deepEqual(gateCounts(gate), [2, 1, 0, 0])
   assert.ok(metrics.at(-1)!.bootMs !== undefined, 'the retried turn booted a tree')
   await planner.close()
@@ -627,7 +676,8 @@ await check('T1 a turn the gate refuses is a typed, retryable refusal that start
 await check('T2 a tree that is admitted and cannot come up is still a boot timeout, not a refusal', async () => {
   warmup(false)
   const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 30_000 })
-  const { planner, metrics } = await realPlanner({ bootAdmission: gate, dshBin: HANGING_RUNTIME })
+  // The boot budget has to end this turn, and before the stall budget and the turn's deadline do, however late the worker starts.
+  const { planner, metrics } = await realPlanner({ bootAdmission: gate, dshBin: HANGING_RUNTIME, bootBudgetMs: 1_000, stallSoftBudgetMs: HANG_GUARD_MS })
   const task = taskOf('t2')
   const decisions = await planner.plannerFactory(task).next({ task, turn: turnOf(task) })
   const error = errorDecision(decisions)
@@ -640,7 +690,8 @@ await check('T2 a tree that is admitted and cannot come up is still a boot timeo
 
 await check('T3 a turn whose own deadline passes while it waits for a slot is refused, not billed as a provider stall', async () => {
   warmup(false)
-  const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: 60_000 })
+  const reasons: Array<BootAdmissionEvent['reason']> = []
+  const gate = new PlannerBootGate({ maxConcurrentBoots: 1, maxWaitMs: HANG_GUARD_MS, onEvent: (event) => { if (event.outcome === 'refused') reasons.push(event.reason) } })
   const held = await realPort({ bootAdmission: gate })
   const { planner, metrics } = await realPlanner({ bootAdmission: gate, turnTimeoutMs: 1_500 })
   const task = taskOf('t3')
@@ -649,7 +700,9 @@ await check('T3 a turn whose own deadline passes while it waits for a slot is re
   const decisions = await planner.plannerFactory(task).next({ task, turn: turnOf(task) })
   const elapsed = Date.now() - started
   assert.equal(errorCode(decisions), 'PLANNER_BOOT_ADMISSION_REFUSED')
-  assert.ok(elapsed >= 1_300 && elapsed < 6_000, `the turn ended after ${elapsed} ms, at its own deadline`)
+  assert.deepEqual(reasons, ['caller_aborted'], 'its own deadline ended the wait, not the wait budget of the gate')
+  assert.ok(elapsed >= 1_300, `the turn ended after ${elapsed} ms, not before its own deadline`)
+  await assertPrompt(elapsed, 6_000, 'the turn ends at its own deadline')
   assert.equal(metrics.at(-1)!.outcome, 'boot_refused')
   assert.equal(childCount(), children, 'nothing was started for a turn that ran out of time')
   assert.deepEqual(gateCounts(gate), [1, 1, 0, 1])
@@ -664,7 +717,7 @@ await check('T4 closing the planner while a turn waits for a slot cancels it: th
   const { planner } = await realPlanner({ bootAdmission: gate, turnTimeoutMs: 60_000 })
   const task = taskOf('t4')
   const turn = planner.plannerFactory(task).next({ task, turn: turnOf(task) })
-  await waitFor(() => gate.snapshot().queued === 1, 5_000, 'the turn to wait for a slot')
+  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a slot')
   const children = childCount()
   await planner.close()
   const error = await rejection(turn)
@@ -672,7 +725,7 @@ await check('T4 closing the planner while a turn waits for a slot cancels it: th
   assert.equal(error.message, 'planner_closed')
   assert.deepEqual(gateCounts(gate), [1, 1, 0, 1], 'the queued turn left the queue')
   await held.close()
-  await waitFor(() => childCount() < children, 10_000, 'the holder\'s worker to be gone with nothing in its place')
+  await until(() => childCount() < children, 'the holder\'s worker to be gone with nothing in its place')
   const after = childCount()
   await sleep(200)
   assert.equal(childCount(), after, 'nothing was started for the cancelled turn')
@@ -697,11 +750,11 @@ await check('Q1 a concurrency permit has no deadline: minutes after it was taken
   assert.equal(quotas.snapshot().globalActiveTurns, 0)
 })
 
-function gateProvider(gate: PlannerBootGate, turnTimeoutMs: number): TenantPlannerProvider {
+function gateProvider(gate: PlannerBootGate, limits: Partial<DshEmbeddedBookingPlannerOptions>): TenantPlannerProvider {
   const handles: DshEmbeddedBookingPlannerHandle[] = []
   return {
     async forTenant(context) {
-      const handle = await createDshEmbeddedBookingPlanner({ stateRoot: context.tenantRoot, env: PORT_ENV, bootAdmission: gate, turnTimeoutMs })
+      const handle = await createDshEmbeddedBookingPlanner({ ...portOptions(), stateRoot: context.tenantRoot, bootAdmission: gate, ...limits })
       handles.push(handle)
       return handle.plannerFactory
     },
@@ -718,9 +771,9 @@ await check('Q2 over real HTTP a turn waiting for a boot slot keeps its concurre
   const fleet = makeFleet(join(scratch, 'q2'), cleanups)
   // A one-second rate window, so that time can be made to pass without outliving the tenant's ten-second lease.
   const policy = { ...ROOMY, tenant: { ...ROOMY.tenant, turns: { limit: 1_000, windowMs: 1_000 } } }
-  const service = await makeService(fleet, 'q2', cleanups, { policy, provider: gateProvider(gate, 30_000) })
+  const service = await makeService(fleet, 'q2', cleanups, { policy, provider: gateProvider(gate, { turnTimeoutMs: 30_000 }) })
   const reply = service.post(userTurn('task-q2', 'ctx-q2', 'find hotels as alice'), 'cred-acme-alice')
-  await waitFor(() => gate.snapshot().queued === 1, 5_000, 'the turn to wait for a boot slot')
+  await until(() => gate.snapshot().queued === 1, 'the turn to wait for a boot slot')
   assert.equal(service.quotas.snapshot().globalActiveTurns, 1, 'the permit is held while the turn waits')
   service.clock.advance(5_000)
   const account = service.quotas.snapshot().tenants[0]!
@@ -746,9 +799,9 @@ await check('Q3 a turn the quota refuses never reaches the gate: it is a 429 wit
   const held = await realPort({ bootAdmission: gate })
   const fleet = makeFleet(join(scratch, 'q3'), cleanups)
   const policy = { ...ROOMY, tenant: { ...ROOMY.tenant, concurrentTurns: 1 } }
-  const service = await makeService(fleet, 'q3', cleanups, { policy, provider: gateProvider(gate, 12_000) })
+  const service = await makeService(fleet, 'q3', cleanups, { policy, provider: gateProvider(gate, UNHURRIED_PLANNER) })
   const first = service.post(userTurn('task-q3', 'ctx-q3', 'find hotels as alice'), 'cred-acme-alice')
-  await waitFor(() => gate.snapshot().queued === 1, 5_000, 'the first turn to wait for a boot slot')
+  await until(() => gate.snapshot().queued === 1, 'the first turn to wait for a boot slot')
   const second = await service.post(userTurn('task-q3-b', 'ctx-q3-b', 'find hotels as alice'), 'cred-acme-alice')
   assert.equal(second.status, 429)
   assert.deepEqual(JSON.parse(second.text), { error: { code: 'quota_exceeded', scope: 'tenant', dimension: 'concurrent_turns', retryAfterSeconds: 1 } })

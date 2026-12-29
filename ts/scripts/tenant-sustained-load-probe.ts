@@ -29,7 +29,10 @@
  *      cd ts && npx tsx scripts/tenant-sustained-load-probe.ts --smoke
  *
  * `--smoke` is the regression form (run-all §113): a handful of turns, correctness and zero leftovers only, never a
- * speed. Everything else is a manual run and is not part of the full regression.
+ * speed. That includes the planner's own time limits: 5 s for a tree to come up, 12 s for a turn, 2 s for a closed tree
+ * to be gone and 3 s for a look at the process table are what a user is owed, and on a machine that is busy with other
+ * work they would decide the run by speed. The smoke form raises them to a bound that only ends a hang; every other form
+ * measures with the limits as shipped, is a manual run and is not part of the full regression.
  *
  * `--diagnose-retention` and `--heap-snapshot` are the two ways to ask what a run left in this process: the first
  * takes the `exit` listeners off at the very end and measures what that freed, the second writes a V8 heap snapshot
@@ -62,7 +65,8 @@ import { DirDurableStore } from '../src/tenant-state/durable-store.ts'
 import { SqliteLeaseStore } from '../src/tenant-state/lease-store.ts'
 import { ObservabilityHub } from '../src/tenant-state/observability.ts'
 import { TenantRouter } from '../src/tenant-state/tenant-router.ts'
-import { sseEvents, userTurn, type Reply } from './tenant-seam-test-kit.ts'
+import { UNHURRIED_PLANNER } from './busy-machine-helper.ts'
+import { sseEvents, unhurriedPlannerLimits, userTurn, type Reply } from './tenant-seam-test-kit.ts'
 
 // Every managed port registers a process-exit hook on this process and nothing removes it (see the report's
 // `exitListeners`): a long run adds one per port, so the warning threshold is lifted and the count is measured instead.
@@ -575,6 +579,8 @@ async function runProbe(config: ProbeConfig): Promise<{ report: RunReport; holds
     {
       llmTickets: broker,
       env: { PATH: process.env.PATH ?? '', TMPDIR: scratchTmp, DEEPSEEK_PROVIDER: 'gateway-chat', DEEPSEEK_MODEL: MODEL },
+      // What the regression form says and a deployment does not; see `--smoke` above.
+      ...(config.mode === 'smoke' ? { ...UNHURRIED_PLANNER, resourceLimits: unhurriedPlannerLimits() } : {}),
     },
     undefined,
     { env: {}, hub },

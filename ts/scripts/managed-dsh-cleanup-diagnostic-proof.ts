@@ -11,6 +11,7 @@ import {
   snapshotManagedDshGroup,
   type ManagedDshProcessGroupSnapshot,
 } from '../src/booking-surface/managed-dsh-cleanup-diagnostic.ts'
+import { HANG_GUARD_MS, until, untilGone } from './busy-machine-helper.ts'
 
 const workerPath = fileURLToPath(new URL('./fixtures/managed-dsh-worker-fixture.mjs', import.meta.url))
 
@@ -20,6 +21,8 @@ async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<voi
   // Launch and termination still use the installed runtime and real child tree.
   const handle = (port as unknown as { handle: SubprocessHandle }).handle
   const waitForExit = handle.waitForExit.bind(handle)
+  const terminate = handle.terminate.bind(handle)
+  let endings = 0
   try {
     const result = await port.run('fixture', { sessionId: 'cleanup-diagnostic-proof' })
     const descendant = (result.events[0] as { grandchildPid: number }).grandchildPid
@@ -27,9 +30,14 @@ async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<voi
       if (kind === 'rejected') throw new Error('PRIVATE_PROVIDER_TOKEN_DO_NOT_EXPOSE')
       return false
     }
+    // A close ends the tree and then looks at what is left of it. This look is to find a tree that is still alive, and
+    // `ps` can take longer to start than the tree to die, so the signals go out after the look.
+    handle.terminate = () => { endings += 1 }
     const closing = port.close()
     assert.strictEqual(port.close(), closing, 'failure remains sticky for every close caller')
     const error = await closing.then(() => undefined, (reason: unknown) => reason)
+    assert.equal(endings, 1, 'the close asked for the end of the tree, once')
+    terminate()
     assert.ok(error instanceof ManagedDshCleanupError, 'failure carries a typed safe diagnostic')
     const diagnostic = error.diagnostic
     assert.equal(diagnostic.role, kind === 'timeout' ? 'task' : 'warmer')
@@ -43,7 +51,7 @@ async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<voi
     assert.equal(JSON.stringify(error).includes('PRIVATE_'), false, 'provider observation errors are not forwarded')
     const log = spawnSync(process.execPath, ['--input-type=module', '-e',
       'let error = new Error(process.argv[1]); for (let i = 0; i < 3; i++) error = new AggregateError([error], "nested cleanup"); throw error',
-      error.message], { encoding: 'utf8', timeout: 5_000 })
+      error.message], { encoding: 'utf8', timeout: HANG_GUARD_MS })
     assert.equal(log.status, 1, 'nested uncaught error child fails as intended')
     assert.ok(log.stderr.includes(`diagnostic=${JSON.stringify(diagnostic)}`), 'default nested error log retains every safe diagnostic value')
     assert.equal(log.stderr.includes('PRIVATE_'), false, 'nested log does not expose provider errors')
@@ -53,19 +61,40 @@ async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<voi
       assert.equal(member.zombie, member.state.startsWith('Z'), 'zombie flag matches the observed state letter')
     }
     if (kind === 'timeout' && diagnostic.processGroup.status === 'observed') {
-      // Right after terminate() the real fixture tree still holds live members,
+      // The real fixture tree still held live members when the close looked,
       // so the safe snapshot must classify it as not quiescent.
       assert.equal(diagnostic.processGroup.classification, 'has-live-members')
       assert.ok(diagnostic.processGroup.liveMemberCount! >= 1)
       assert.equal(managedDshGroupIsQuiescent(diagnostic.processGroup), false)
     }
-    assert.equal(await waitForExit(AbortSignal.timeout(2_000)), true, 'actual runtime still reaps the worker tree')
+    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'actual runtime still reaps the worker tree')
     if (process.platform !== 'win32') assert.throws(() => process.kill(descendant, 0), 'grandchild is reaped')
     console.log(`MANAGED DSH CLEANUP DIAGNOSTIC: ${kind} observation preserves ${diagnostic.role} identity and actual tree teardown`)
   } finally {
     handle.waitForExit = waitForExit
+    terminate()
+    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'proof cleans its own processes even after an assertion failure')
+  }
+}
+
+/** The same failure with nothing injected: a tree that ignores the request to end, and a deadline that is over long before it may be killed. */
+async function proveExpiredDeadline(): Promise<void> {
+  const port = new ManagedDshRunPort({ workerPath, graceMs: 1_000, cleanupDeadlineMs: 1, cleanupRole: 'task' })
+  const handle = (port as unknown as { handle: SubprocessHandle }).handle
+  try {
+    const result = await port.run('fixture', { sessionId: 'cleanup-deadline-proof' })
+    const descendant = (result.events[0] as { grandchildPid: number }).grandchildPid
+    const error = await port.close().then(() => undefined, (reason: unknown) => reason)
+    assert.ok(error instanceof ManagedDshCleanupError, 'a tree that outlives the deadline of its close is a typed failure')
+    assert.equal(error.message.split(';')[0], 'managed DSH process tree cleanup timeout')
+    assert.deepEqual([error.diagnostic.deadlineMs, error.diagnostic.graceMs], [1, 1_000], 'the deadline is the one that was asked for')
+    if (error.diagnostic.processGroup.status === 'observed') assert.equal(error.diagnostic.processGroup.classification, 'has-live-members')
+    assert.equal(await handle.waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'the tree is killed once its grace period is over')
+    if (process.platform !== 'win32') await untilGone(descendant, 'the grandchild of the late tree')
+    console.log('MANAGED DSH CLEANUP DIAGNOSTIC: a real tree that outlives its close deadline is a typed timeout, and is killed all the same')
+  } finally {
     handle.terminate()
-    assert.equal(await waitForExit(AbortSignal.timeout(2_000)), true, 'proof cleans its own processes even after an assertion failure')
+    assert.equal(await handle.waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'proof cleans its own processes even after an assertion failure')
   }
 }
 
@@ -107,15 +136,14 @@ async function proveRealGroupClassification(): Promise<void> {
   }
   const holder = spawn('/bin/sh', ['-c', 'sleep 0.3 & exec sleep 600'], { detached: true, stdio: 'ignore' })
   try {
-    const anchor = await readManagedDshWorkerStart(holder.pid!)
-    assert.ok(anchor, 'live holder reports its start-time anchor')
-    const deadline = Date.now() + 2_000
+    // Each of these two looks gives `ps` 250 ms and says so when that was too short, so they are repeated.
+    let anchor: string | null = null
+    await until(async () => (anchor = await readManagedDshWorkerStart(holder.pid!)) !== null, 'the live holder to report its start-time anchor')
     let group: ManagedDshProcessGroupSnapshot | undefined
-    while (Date.now() < deadline) {
+    await until(async () => {
       group = await snapshotManagedDshGroup(holder.pid!, anchor)
-      if (group.status === 'observed' && group.zombieMemberCount! >= 1) break
-      await new Promise((resolve) => setTimeout(resolve, 50))
-    }
+      return group.status === 'observed' && group.zombieMemberCount! >= 1
+    }, 'the real group to hold a zombie')
     assert.equal(group!.status, 'observed')
     assert.equal(group!.classification, 'has-live-members', 'a live member holding a zombie is not zombie-only')
     assert.ok(group!.liveMemberCount! >= 1 && group!.zombieMemberCount! >= 1, 'the real group holds one live holder and one real zombie')
@@ -162,20 +190,21 @@ async function proveCloseVerdict(classification: 'zombie-only' | 'empty' | 'has-
       await closing
     }
     assert.ok(Number.isInteger(observedPgid) && observedPgid! > 0, 'the verdict observer receives the owned worker identity')
-    assert.equal(await waitForExit(AbortSignal.timeout(2_000)), true, 'the real runtime still reaps the tree in every verdict case')
+    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'the real runtime still reaps the tree in every verdict case')
   } finally {
     handle.waitForExit = waitForExit
     handle.terminate()
-    assert.equal(await waitForExit(AbortSignal.timeout(2_000)), true, 'proof cleans its own processes even after an assertion failure')
+    assert.equal(await waitForExit(AbortSignal.timeout(HANG_GUARD_MS)), true, 'proof cleans its own processes even after an assertion failure')
   }
 }
 
 await proveFailedObservation('timeout')
 await proveFailedObservation('rejected')
+await proveExpiredDeadline()
 await proveSyntheticClassification()
 await proveRealGroupClassification()
 await proveCloseVerdict('zombie-only')
 await proveCloseVerdict('empty')
 await proveCloseVerdict('has-live-members')
 assert.equal((await snapshotManagedDshGroup(null)).status, 'unknown_worker')
-console.log('MANAGED DSH CLEANUP DIAGNOSTIC PROOF: observation failures, zombie classification, identity anchors and verdict-by-quiescence OK')
+console.log('MANAGED DSH CLEANUP DIAGNOSTIC PROOF: observation failures, an expired deadline, zombie classification, identity anchors and verdict-by-quiescence OK')
