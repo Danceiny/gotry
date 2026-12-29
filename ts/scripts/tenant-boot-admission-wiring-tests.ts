@@ -373,12 +373,12 @@ await check('O2 without a hub the gate still works, and snapshot() is the operat
 
 console.log('Q  quotas')
 
-await check('Q1 the shipped policy is the measured one: 16 turns a node, 8 an organization, and every other number as it was', () => {
+await check('Q1 the shipped policy is the measured one: 16 turns a node, 8 an organization, a tenant token budget of 4,000,000 an hour, and every other number as it was', () => {
   assert.deepEqual(DEFAULT_QUOTA_POLICY, {
     tenant: {
       concurrentTurns: 2,
       turns: { limit: 30, windowMs: 60_000 },
-      llm: { tokens: 400_000, costUsd: 2, windowMs: 3_600_000 },
+      llm: { tokens: 4_000_000, costUsd: 2, windowMs: 3_600_000 },
       bridgeJobs: { limit: 12, windowMs: 60_000 },
       ledgerBytes: 64 * 1024 * 1024,
     },

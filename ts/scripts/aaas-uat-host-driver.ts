@@ -11,9 +11,9 @@
  * store is an S3-compatible server this driver starts on the host (moto, bound to every interface so the containers
  * reach it at `host.docker.internal`), or the shared volume of the `dir` mode.
  *
- * A driver for real nodes (one process per host over ssh, or an orchestrator's own API) is deliberately NOT written
- * here: it is the seam, and the run on real nodes has to be executed by the deployment side (docs/ops/aaas-uat-drill.md
- * lists what such a driver has to do). No node operation of the orchestrator names a container, a volume or `docker`.
+ * A driver for real nodes (one process per host over ssh, or an orchestrator's own API) is a separate file:
+ * `aaas-uat-ssh-host-driver.ts` is that driver for ssh and for processes of this host. No node operation of the
+ * orchestrator names a container, a volume or `docker`.
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { resolveS3Target, signS3Request, type S3Addressing } from '../src/tenant-state/s3-durable-store.ts'
+import { redactJsonLines, redactSecrets, secretValuesOf } from './aaas-uat-redaction.ts'
 
 export interface HostDriver {
   readonly kind: string
@@ -52,7 +53,11 @@ export interface HostDriver {
   /** Takes the durable store away from every node and gives it back: the object store stops answering, or every node's mount point is pointed away. */
   storeDown(): Promise<void>
   storeUp(): Promise<void>
-  /** The structured log this node wrote into the shared log volume. */
+  /**
+   * The structured log this node wrote into the shared log volume. What comes back carries no credential: only the
+   * string literals of a line are rewritten, so a log without one is returned byte for byte and every line stays
+   * parseable (aaas-uat-redaction.ts).
+   */
   readLog(node: string): Promise<string>
   isRunning(node: string): Promise<boolean>
   /** The node that runs the replica the lease record names as `owner`. */
@@ -61,6 +66,8 @@ export interface HostDriver {
   helper(args: readonly string[], env?: Record<string, string>): Promise<{ status: number; stdout: string; stderr: string }>
   /** What is left of the run on this host: containers, volumes and processes this run started. */
   leftovers(): Promise<{ containers: string[]; volumes: string[]; processes: string[] }>
+  /** What the run was, for the verdict: the machines, the shared services and how each fault was injected. A driver that has nothing to add leaves it out. */
+  describe?(): Record<string, unknown>
 }
 
 export interface DockerHostDriverOptions {
@@ -113,10 +120,18 @@ export class DockerHostDriver implements HostDriver {
   private readonly network: string
   private readonly durableVolume: string
   private readonly logsVolume: string
+  /** Every credential value this driver holds: nothing it prints may carry one (aaas-uat-redaction.ts). */
+  private readonly secrets: readonly string[]
   private objectStore: ChildProcess | null = null
 
   constructor(options: DockerHostDriverOptions) {
     this.options = options
+    this.secrets = [...new Set([
+      options.mysqlRootPassword,
+      options.mysqlAppPassword,
+      options.objectStore?.secretAccessKey,
+      ...secretValuesOf(options.environment),
+    ].filter((value): value is string => typeof value === 'string'))]
     this.composeFile = join(options.repoRoot, 'ops', 'aaas-uat', 'docker-compose.yml')
     this.tsDir = join(options.repoRoot, 'ts')
     this.network = `${options.runId}_uat`
@@ -150,7 +165,7 @@ export class DockerHostDriver implements HostDriver {
     compose('up', '-d', 'mysql')
     await this.waitFor('the MySQL container to be healthy', () => this.healthOf('mysql'), status => status === 'healthy', 180_000)
     const schema = this.helperSync(['schema'])
-    if (schema.status !== 0) throw new Error(`applying the lease schema failed with exit ${schema.status}: ${schema.stderr.trim().slice(-600)}`)
+    if (schema.status !== 0) throw this.fail(`applying the lease schema failed with exit ${schema.status}: ${schema.stderr.trim().slice(-600)}`)
     compose('up', '-d')
     for (const node of this.options.nodes.filter(entry => entry !== 'mysql')) {
       await this.waitFor(`replica ${node} to log its start`, async () => (await this.readLog(node)).includes('"t":"start"'), started => started, 120_000)
@@ -239,14 +254,16 @@ export class DockerHostDriver implements HostDriver {
     try {
       // `docker cp` reads a running and a stopped container alike, which a replica that was killed or stopped needs.
       const copied = this.tryDocker(['cp', `${container}:/srv/logs/${container}.jsonl`, file])
-      return copied.status === 0 ? readFileSync(file, 'utf8') : ''
+      // The orchestrator parses this line by line and drops a line it cannot parse, so the log is redacted as JSON
+      // lines: a value that ends a string must not take the closing quote with it.
+      return copied.status === 0 ? redactJsonLines(readFileSync(file, 'utf8'), this.secrets) : ''
     } finally {
       rmSync(scratch, { recursive: true, force: true })
     }
   }
 
   async isRunning(node: string): Promise<boolean> {
-    return this.tryDocker(['inspect', '-f', '{{.State.Running}}', this.containerOf(node)]).stdout.trim() === 'true'
+    return this.probe(['inspect', '-f', '{{.State.Running}}', this.containerOf(node)]).stdout.trim() === 'true'
   }
 
   async helper(args: readonly string[], env: Record<string, string> = {}): Promise<{ status: number; stdout: string; stderr: string }> {
@@ -300,7 +317,7 @@ export class DockerHostDriver implements HostDriver {
 
   private signalObjectStore(signal: NodeJS.Signals): void {
     const child = this.objectStore
-    if (!child?.pid) throw new Error('the object store of this run is not running')
+    if (!child?.pid) throw this.fail('the object store of this run is not running')
     process.kill(-child.pid, signal)
   }
 
@@ -315,7 +332,7 @@ export class DockerHostDriver implements HostDriver {
       } catch {
         // Not answering yet.
       }
-      if (Date.now() > until) throw new Error(`timed out after 240000 ms waiting for ${label}`)
+      if (Date.now() > until) throw this.fail(`timed out after 240000 ms waiting for ${label}`)
       await sleep(500)
     }
   }
@@ -335,7 +352,7 @@ export class DockerHostDriver implements HostDriver {
     const signed = signS3Request(target, { method: 'PUT', date: new Date() })
     const response = await fetch(signed.url, { method: 'PUT', headers: signed.headers, signal: AbortSignal.timeout(store.timeoutMs) })
     if (![200, 201, 204, 409].includes(response.status)) {
-      throw new Error(`creating the bucket ${store.bucket} answered ${response.status}`)
+      throw this.fail(`creating the bucket ${store.bucket} answered ${response.status}`)
     }
   }
 
@@ -359,10 +376,11 @@ export class DockerHostDriver implements HostDriver {
   private ensureImage(): Promise<void> {
     const exists = this.tryDocker(['image', 'inspect', this.options.image]).status === 0
     if (exists && !this.options.rebuildImage) return Promise.resolve()
+    // What the base image is on this host is an answer this driver acts on (`--platform`), so it is parsed, not reported.
     // The build is pinned to the platform of the node image this host already has, so nothing is pulled: without the
     // pin a builder resolves the tag for the host's platform and fetches a variant this machine never had.
-    const base = this.tryDocker(['image', 'inspect', BASE_IMAGE, '--format', '{{.Os}}/{{.Architecture}}']).stdout.trim()
-    if (!base) throw new Error(`the base image ${BASE_IMAGE} is not on this host; the drill uses only images this host already has`)
+    const base = this.probe(['image', 'inspect', BASE_IMAGE, '--format', '{{.Os}}/{{.Architecture}}']).stdout.trim()
+    if (!base) throw this.fail(`the base image ${BASE_IMAGE} is not on this host; the drill uses only images this host already has`)
     this.note(`building ${this.options.image} for ${base} (a Linux install of better-sqlite3, mysql2 and tsx; the host's node_modules is never mounted)`)
     this.docker(['build', '--platform', base, '-t', this.options.image, '-f', join(this.options.repoRoot, 'ops', 'aaas-uat', 'Dockerfile'), join(this.options.repoRoot, 'ops', 'aaas-uat')], 900_000)
     return Promise.resolve()
@@ -380,11 +398,11 @@ export class DockerHostDriver implements HostDriver {
     return this.tryDocker([
       'run', '--rm', '--network', this.network, ...mounts, ...environment,
       this.options.image, 'node', '--import', 'tsx', '/app/ts/scripts/aaas-uat-verifier.ts', ...args,
-    ], 300_000)
+    ], 300_000, [...this.secrets, ...secretValuesOf(env)])
   }
 
   private healthOf(node: string): string {
-    return this.tryDocker(['inspect', '-f', '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', this.containerOf(node)]).stdout.trim()
+    return this.probe(['inspect', '-f', '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', this.containerOf(node)]).stdout.trim()
   }
 
   private async waitFor<T>(label: string, probe: () => T | Promise<T>, accept: (value: T) => boolean, timeoutMs: number): Promise<void> {
@@ -392,31 +410,52 @@ export class DockerHostDriver implements HostDriver {
     for (;;) {
       const value = await probe()
       if (accept(value)) return
-      if (Date.now() > until) throw new Error(`timed out after ${timeoutMs} ms waiting for ${label}`)
+      if (Date.now() > until) throw this.fail(`timed out after ${timeoutMs} ms waiting for ${label}`)
       await sleep(500)
     }
   }
 
   private note(line: string): void {
-    this.options.log?.(line)
+    this.options.log?.(this.redact(line))
+  }
+
+  /** No error leaves this driver with a credential in its message, whatever the text it was built from carried. */
+  private fail(message: string): Error {
+    return new Error(this.redact(message))
+  }
+
+  private redact(text: string): string {
+    return redactSecrets(text, this.secrets)
   }
 
   private docker(args: string[], timeoutMs = 120_000): { status: number; stdout: string; stderr: string } {
     const result = this.tryDocker(args, timeoutMs)
     if (result.status !== 0) {
-      throw new Error(`docker ${args.join(' ')} failed with exit ${String(result.status)}: ${result.stderr.trim().slice(-600)}`)
+      // The stderr is redacted already; the command is formatted here, and it is the part that carries `-e NAME=value`.
+      throw this.fail(`docker ${args.join(' ')} failed with exit ${String(result.status)}: ${result.stderr.trim().slice(-600)}`)
     }
     return result
   }
 
-  private tryDocker(args: string[], timeoutMs = 120_000): { status: number; stdout: string; stderr: string } {
+  /**
+   * A question whose answer this driver acts on (`true`, `healthy`, `linux/arm64`). The answer is parsed, never
+   * reported, so it is read as docker printed it: a credential that happens to be a substring of one of those tokens
+   * must not be able to change what the driver decides. Nothing a probe prints leaves this driver.
+   */
+  private probe(args: string[]): { status: number; stdout: string; stderr: string } {
+    return this.tryDocker(args, 120_000, null)
+  }
+
+  private tryDocker(args: string[], timeoutMs = 120_000, secrets: readonly string[] | null = this.secrets): { status: number; stdout: string; stderr: string } {
     const result = spawnSync('docker', args, {
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
       env: this.composeEnv(),
     })
-    if (result.error) throw new Error(`docker ${args.join(' ')} could not run: ${result.error.message}`)
-    return { status: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+    const redact = (text: string): string => (secrets === null ? text : redactSecrets(text, secrets))
+    if (result.error) throw new Error(redact(`docker ${args.join(' ')} could not run: ${result.error.message}`))
+    // What a child printed is redacted where it leaves this driver: the orchestrator builds its own messages from it.
+    return { status: result.status ?? 1, stdout: redact(result.stdout ?? ''), stderr: redact(result.stderr ?? '') }
   }
 }
