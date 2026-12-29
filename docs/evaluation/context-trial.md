@@ -20,7 +20,7 @@ The question before a merge came with harness v0.2.8 on 2026-12-24. gotry did no
 | Median time from opened to merged | 0.3 h | 43.6 h |
 | Merged within an hour, of those opened at least an hour ago | 25 of 29 | 0 of 6 |
 | Merge questions asked / answered | 0 / 0 | 11 / 4 |
-| Other questions to the owner | 3 | 3 |
+| All questions to the owner / on average a day | 3 / 0.5 | 14 / 3.1 |
 | Checks on main passed at once / went red / cancelled by the next merge | 21 / 2 / 6 | 4 / 0 / 1 |
 | Most checks on main red in a row | 1 | 0 |
 | Reverts | 0 | 0 |
@@ -29,18 +29,19 @@ The question before a merge came with harness v0.2.8 on 2026-12-24. gotry did no
 
 The wait became much longer. Whether quality changed cannot be read from this table: the second period has six pull requests in four and a half days, and Christmas and a weekend were among them.
 
-Three things in the table need a word:
+Four things in the table need a word:
 
-- The two checks that went red in the first period came after #715 and #725 were merged. Both passed when they were run again; #717 and #726 removed the causes.
+- The two checks that went red in the first period came after #715 and #725 were merged. Both passed when they were run again; #717 and #726 removed the causes. When the owner permitted the trial, this page looked at the last run only and said 0.
 - Main was red when the first period began. #700 had left it so, #704 repaired it on 20 December, and it is not counted.
-- The one still waiting in the second period is the pull request that proposes this trial.
+- The one still waiting in the second period is #735, which proposes this trial. The table goes by when a pull request was opened and the list at the end by when it was merged, so only the list has it.
+- The boundary between the first two periods is when this computer updated harness, 34 minutes before v0.2.8 came out, and no pull request falls in between. Moving it to the release would loosen one of the lines, so it stays.
 
 ## How the third period works
 
 For seven days after the owner permitted it:
 
-- **Seats merge the pull requests they opened themselves**, on three conditions, all of them, and all for the very commit that is merged: the full regression is green; the GitHub checks have finished and are all green; another seat that took no part has looked at it and says it can be merged. Before the merge, one line in a comment on the pull request puts the three on record.
-- **Every task says why it is done.** What the owner said, the seat writes down in their words. What they never said, it states as its own assumption, goes on, and asks where it matters. It never makes up a reason for them.
+- **Seats merge the pull requests they opened or took over**, on three conditions, all of them, and all for the very commit that is merged: the full regression is green; the GitHub checks have finished and are all green; another seat that wrote none of it has looked at it and says it can be merged. Before the merge, one line in a comment on the pull request puts the three on record.
+- **Every task says why it is done.** What the owner said, the seat writes down in their words. What they never said, it states as its own assumption, goes on, and asks. It never makes up a reason for them.
 - **Every pull request opens with three sentences**: for whom it is and what it changes; which choices were made on the founder's behalf, or "none"; how to take it back.
 - **What cannot be undone, and what is the owner's to decide, still asks first.** The permission does not look at the content, so this one rests on the seats.
 - **One look at a list at the end**: the owner goes through the pull requests merged in the seven days, with the three sentences each opens with, and marks what they would have decided otherwise.
@@ -57,43 +58,24 @@ The plan was to update harness first, to a version that names a missing reason i
 
 ## Hypotheses and verdicts
 
-| Hypothesis | Holds when |
-|---|---|
-| It was done as described | at least nine in ten tasks say why; at least nine in ten merged pull requests open with the three sentences and have the conditions of their merge on record |
-| Fewer interruptions | merges need no question any more, and other questions did not grow in their place: for each merged pull request, no more other questions than in the "asked every time" period (3 for 5 pull requests) |
-| A shorter wait | of the pull requests opened at least an hour ago, more than half were merged within an hour |
-| No loss of quality | no revert; at most 1 check on main went red, or no more for each merged pull request than in the "never asked" period (2 for 29); no more corrections for each merged pull request than in that period (5 for 29) |
-| Choices stay the owner's | at most one in ten of the list marked "I would have decided otherwise" |
+The middle column is what the owner permitted ([that version](https://github.com/Danceiny/gotry/blob/3ad2015e9cd8fd137e4cffc57220a031b932933b/docs/evaluation/context-trial.md)), word for word. The last column was added afterwards: another seat found holes in the counting. The third period had no pull request yet. What was added has to hold as well, so a line can only become harder to meet.
 
-What follows from it:
-
-- Fewer than 10 pull requests opened and merged in the third period: the numbers are reported and nothing is concluded.
-- All five hold: the advice is to make merging this way the rule in gotry, and for harness not to ask before a merge that can be reverted.
-- It was not done as described: nothing else in the table counts for or against it.
-- Only the interruptions or the wait fail: nothing got worse, the gain is smaller than hoped, and the owner decides whether it goes on.
-- Quality or the choices fail: the question comes back, and the result names the kind of pull request that went wrong.
-
-The script counts and does not judge. The seat that looks on the seventh day reads the three sentences and the records one by one, from what `list` prints, and spot-checks that the regressions and the looks behind them really took place.
-
-## The way of judging was changed once
-
-The hypotheses and the thresholds were written before it started. After the owner had permitted the trial, another seat took two independent looks at it. It found holes in the counting, and one number was wrong. The third period had no pull request yet, so this was changed; what became looser is listed too. From the first pull request on, nothing changes.
-
-| Before | Now | Stricter or looser |
+| Hypothesis | Holds when | Added later, and has to hold as well |
 |---|---|---|
-| Only the last run of a check on main counted, and "never asked" was given as 0 failed | A check that passed only when it was run again counts as red: 2 | Stricter |
-| At most 1 check on main went red, however many merges | When it is more than 1, it is compared with "never asked" for each pull request | Looser, from 29 merged pull requests on |
-| Only questions about merges counted, at most 0.1 for each pull request. After the permission there are none, so the line could not fail | All other questions count, at most 0.6 for each pull request | A different line, and one that can fail |
-| Only pull requests already merged counted for the wait | All those opened at least an hour ago count, and one not merged yet has missed it | Stricter |
-| A task had a reason only if it named one itself | Counted as harness does: the reason of the task it belongs to counts too, and a task marked as not important is left out | Looser; the numbers of the first two periods did not change |
-| Where the owner never gave a reason, a seat stated its assumption and always asked | It asks where it matters | Looser |
-| The third condition only said that another seat had looked at it independently | It took no part, looked at the very commit that is merged, and says it can be merged | Stricter |
-| Nothing recorded the three conditions of a merge | Each pull request carries a line, and all of them are read at the end | New |
-| No least number of pull requests | Below 10, nothing is concluded | New |
-| Not said what follows when only the interruptions or the wait fail | The owner decides | New |
-| Doing something without asking that should have been asked about did not stop the trial | It does; and a check that passed when it was run again counts as red in a row | Stricter |
+| It was done as described | at least nine in ten tasks say why, and nine in ten merged pull requests open with the three sentences | At least nine in ten merged pull requests have a record that all three conditions were met. One that a spot check finds was not met counts as missing |
+| Fewer interruptions | at most 0.1 questions for each merged pull request | That counts questions about merges only, and with the permission there are none. So all questions count too: on average less than half as many a day as in the "asked every time" period. That one had 14 in 4.5 days, so seven days may have 10 at most |
+| A shorter wait | a median of at most 1 hour from opened to merged | Of the pull requests opened at least an hour ago, more than half were merged within an hour. One that was not merged has missed it |
+| No loss of quality | at most 1 failed check on main, no revert, and no more corrections for each pull request than in the "never asked" period | A check that passed only when it was run again counts as failed |
+| Choices stay the owner's | at most one in ten of the list marked "I would have decided otherwise" | If the owner has not looked at the list, it does not hold |
 
-The boundary between the first two periods, 2026-12-24T19:24:00Z, is not exact either: it is when this computer updated harness, 34 minutes before v0.2.8 came out. No pull request falls in between, only one task and one correction. Moving it to the exact time would loosen the line on corrections, so it stays.
+The "never asked" period had 5 corrections and 29 pull requests.
+
+The permission ends by itself, and merges ask again; whether there is another one, the owner decides. On the seventh day a seat that merged none of these pull requests looks, and only gives advice:
+
+- **All five hold, nothing stopped the trial early, and at least 10 pull requests were opened and merged in the third period**: the advice is to make merging this way the rule in gotry, and for harness not to ask before a merge that can be reverted.
+- **Any of these is missing**: the advice is not to, with what is missing and why. If it was not done as described, nothing else in the table counts for or against it. If quality or the choices fail, the seat names the kind of pull request that went wrong, and says of each correction whether it was about these pull requests.
+
+The script counts and does not judge. This seat reads the three sentences and the records one by one, from what `list` prints, and spot-checks them: is the evidence of the regression there, do the reviewer's own words say "it can be merged", had the GitHub checks finished before the merge.
 
 ## When it stops early
 
@@ -105,7 +87,7 @@ The boundary between the first two periods, 2026-12-24T19:24:00Z, is not exact e
 
 ```sh
 node scripts/context-trial.mjs report docs/evaluation/context-trial-data.json    # the table above, from this file alone
-node scripts/context-trial.mjs list docs/evaluation/context-trial-data.json      # what each pull request merged in the third period opens with, and what it has on record
+node scripts/context-trial.mjs list docs/evaluation/context-trial-data.json      # each pull request merged in the seven days: what it opens with, what it has on record, how many checks finished only after the merge
 node scripts/context-trial.mjs collect docs/evaluation/context-trial-data.json   # take the data again, on the owner's computer
 ```
 
@@ -115,5 +97,6 @@ The start and the end of each period stand in the data file's `periods`.
 
 - The periods were not assigned at random: people, tasks and days differ. A difference of tens of times shows, a small one does not.
 - The ledger begins on 2026-12-20. A question asked before that, if there was one, is missing from the first period.
-- A question that a seat puts to the owner in a conversation is not in the ledger, in none of the three periods. One sent to the seat that coordinates the work did not interrupt the owner and is not counted.
+- A question that a seat puts to the owner in a conversation is not in the ledger, in none of the three periods. One sent to another seat did not interrupt the owner, and the script leaves it out; on the seventh day the addressee of each is looked at, and one that went to the owner is added.
+- The line on corrections is a strict one. It counts all of the owner's corrections in gotry, not only those about these pull requests. At the pace of the first two periods seven days have five or six, and it takes about thirty merged pull requests to stay within the line. It was set when the owner permitted the trial, and has not been changed.
 - Seats know that they are being watched.

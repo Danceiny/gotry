@@ -105,7 +105,7 @@ Commit conventions (Conventional Commits; write the description in Chinese):
 1. Locally on the final SHA, run `(cd ts && npx tsc --noEmit)` and `GOTRY_SESSION_LIVE=0 ./scripts/run-all-tests.sh`, and record the exit codes and the `ALL SUITES GREEN` final line.
 2. Behavioral, user-visible, or business-effect changes must add one minimal E2E evidence item; pure docs/index changes must give a path/link check or state the burden-of-proof for N/A.
 3. Push the branch and open a PR: the description must state clearly "**why the change · what changed · final-SHA local evidence · E2E line · N/A/skipped boundaries**".
-4. CI's Node 22/24 typecheck + full-stack regression and the Node 22/24/26 focused dist compatibility gate must be green, but only as supplementary signals; a maintainer review must pass. For a pull request that one of the founder's own seats opened, the verdict of another seat that took no part stands in for it until 2027-01-05 ([`AGENTS.md`](AGENTS.md)).
+4. CI's Node 22/24 typecheck + full-stack regression and the Node 22/24/26 focused dist compatibility gate must be green, but only as supplementary signals; a maintainer review must pass. For a pull request that one of the founder's own seats opened, the verdict of another seat that wrote none of it stands in for it until 2027-01-05 ([`AGENTS.md`](AGENTS.md)).
 5. For merge method and head guarding, see [`docs/ops/external-pr-workflow.md`](docs/ops/external-pr-workflow.md): the maintainer picks a merge method the repo allows, verifies the exact head, and records the destination SHA.
 
 ---

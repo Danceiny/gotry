@@ -60,12 +60,8 @@ async function collect(file) {
     .map((commit) => ({ sha: commit.sha.slice(0, 8), at: commit.commit.committer.date }));
 
   const home = join(process.env.HARNESS_HOME || join(homedir(), '.harness'), 'engineers/default');
-  const taskById = new Map(allTasks.map((task) => [task.id, task]));
   const ours = allTasks.filter((task) => /(^|\/)gotry(\/|$)/.test(task.root));
-  const tasks = ours
-    // As in harness, a task marked as not important owes nobody a reason.
-    .filter((task) => task.important !== false)
-    .map((task) => ({ at: task.created, reason: saysWhy(task, taskById) }));
+  const tasks = ours.map((task) => ({ at: task.created, reason: saysWhy(task) }));
   // Everything put to the owner: what harness stopped to ask, and what a seat sent to them by itself. What a seat
   // sent to the one that coordinates it did not interrupt the owner.
   const questions = [
@@ -117,18 +113,9 @@ async function collect(file) {
   writeFileSync(file, `{\n${rows.join(',\n')}\n}\n`);
 }
 
-/** Whether a task says why it is done, as harness counts it: a goal that only repeats the title says nothing,
- * and a part of a whole has the reason of the whole. */
-function saysWhy(task, taskById) {
-  const seen = new Set();
-  for (let step = task; step && !seen.has(step.id); step = step.lineage_kind === 'inquiry' ? null : taskById.get(step.parent)) {
-    const goal = (step.goal ?? '').split(/\s+/).filter(Boolean).join(' ');
-    if (goal && goal !== step.title.trim()) return true;
-    if ([step.why_important, step.why_urgent, step.severity_evidence].some((text) => text?.trim())) return true;
-    seen.add(step.id);
-  }
-  return false;
-}
+/** Whether a task itself says why it is done. A goal that only repeats the title says nothing. */
+const saysWhy = (task) => [task.goal, task.why_important, task.why_urgent, task.severity_evidence]
+  .some((text) => text?.trim() && text.trim() !== task.title.trim());
 
 const median = (numbers) => {
   const sorted = [...numbers].sort((a, b) => a - b);
@@ -170,8 +157,8 @@ function measure(data, period) {
   const waiting = prs.filter((pr) => !pr.merged && !pr.closed);
   const checks = data.checks.filter((check) => has(check.at));
   const hoursOpen = (pr) => (at(pr.merged) - at(pr.opened)) / HOUR;
-  // One opened a moment ago has not had its hour yet, and one that nobody merged did not make it.
-  const hadAnHour = [...merged, ...waiting].filter((pr) => at(data.collected) - at(pr.opened) >= HOUR);
+  // One opened a moment ago has not had its hour yet. One that was never merged has missed it, closed or not.
+  const hadAnHour = prs.filter((pr) => at(data.collected) - at(pr.opened) >= HOUR);
   const ledger = data.ledger.find((row) => row.period === period.id);
   let [inARow, longest] = [0, 0];
   for (const check of checks.filter((check) => wentRed(check) || check.result === 'success')) {
@@ -192,7 +179,7 @@ function measure(data, period) {
     main_failed_in_a_row: longest,
     reverts: count(data.reverts, (revert) => has(revert.at)),
     ...ledger,
-    other_questions: ledger.questions - ledger.asked,
+    questions_a_day: ledger.questions / days,
   };
 }
 
@@ -207,7 +194,7 @@ function report(data) {
     ['Median time from opened to merged', (m) => hours(m.hours_to_merge)],
     ['Merged within an hour, of those opened at least an hour ago', (m) => `${m.within_an_hour} of ${m.had_an_hour}`],
     ['Merge questions asked / answered by the owner', (m) => `${m.asked} / ${m.answered}`],
-    ['Other questions to the owner', (m) => m.other_questions],
+    ['All questions to the owner / on average a day', (m) => `${m.questions} / ${m.questions_a_day.toFixed(1)}`],
     ['Checks on main passed at once / went red / cancelled', (m) => `${m.main_passed} / ${m.main_failed} / ${m.main_cancelled}`],
     ['Most checks on main red in a row', (m) => m.main_failed_in_a_row],
     ['Reverts', (m) => m.reverts],
@@ -224,18 +211,19 @@ async function list(data) {
   const { has } = span(trial, data.collected);
   const merged = data.prs.filter((pr) => pr.merged && has(pr.merged));
   const pages = await Promise.all(merged.map(({ number }) => json('gh', ['pr', 'view', `${number}`, '-R', REPOSITORY,
-    '--json', 'number,title,url,headRefOid,mergedAt,body,comments'])));
+    '--json', 'number,title,url,headRefOid,mergedAt,body,comments,statusCheckRollup'])));
   return pages.map(shown).join('\n\n');
 }
 
-function shown({ number, title, url, headRefOid: head, mergedAt, body, comments }) {
+function shown({ number, title, url, headRefOid: head, mergedAt, body, comments, statusCheckRollup: checks }) {
   const opening = body.replace(/<!--[\s\S]*?-->/g, '').split(/^#/m)[0].trim();
   const records = comments
     .filter((comment) => /合并前提|merge conditions/i.test(comment.body))
     .map((comment) => `${comment.createdAt}: ${comment.body.trim()}`);
   return [
     `## #${number} ${title}`,
-    `${url} — ${head.slice(0, 8)} merged ${mergedAt}`,
+    `${url} — ${head.slice(0, 8)} merged ${mergedAt}, GitHub checks that finished only after that: `
+      + count(checks, (check) => at(check.completedAt) > at(mergedAt)),
     opening || '(nothing before the first heading)',
     ...(records.length ? records : ['(no comment names the conditions of the merge)']),
   ].join('\n\n');
@@ -271,6 +259,7 @@ function selfTest() {
     prs: [
       { number: 1, opened: '2026-01-01T00:00:00Z', merged: '2026-01-01T01:00:00Z' },
       { number: 2, opened: '2026-01-01T02:00:00Z', merged: '2026-01-02T05:00:00Z' }, // merged in the next period
+      { number: 7, opened: '2026-01-01T03:00:00Z', merged: '2026-01-01T05:00:00Z' }, // an hour too late
       { number: 3, opened: '2026-01-02T00:00:00Z', merged: null },
       { number: 4, opened: '2026-01-02T00:00:00Z', merged: null, closed: '2026-01-02T01:00:00Z' },
       { number: 5, opened: '2026-01-02T23:30:00Z', merged: null }, // has not had its hour yet
@@ -287,27 +276,22 @@ function selfTest() {
     reverts: [{ at: '2026-01-02T04:00:00Z' }],
   };
   assert.deepEqual(measure(data, first), {
-    days: 1, opened: 2, merged: 2, waiting: 0, hours_to_merge: 14, had_an_hour: 2, within_an_hour: 1,
+    days: 1, opened: 3, merged: 3, waiting: 0, hours_to_merge: 2, had_an_hour: 3, within_an_hour: 1,
     main_passed: 1, main_failed: 1, main_cancelled: 1, main_failed_in_a_row: 1, reverts: 0,
-    period: 'first', asked: 0, answered: 0, questions: 1, other_questions: 1, corrections: 1, tasks: 2, tasks_with_reason: 1,
+    period: 'first', asked: 0, answered: 0, questions: 1, questions_a_day: 1, corrections: 1, tasks: 2, tasks_with_reason: 1,
   });
   assert.deepEqual(measure(data, second), {
-    days: 1, opened: 4, merged: 1, waiting: 2, hours_to_merge: 0.25, had_an_hour: 1, within_an_hour: 0,
+    days: 1, opened: 4, merged: 1, waiting: 2, hours_to_merge: 0.25, had_an_hour: 2, within_an_hour: 0,
     main_passed: 0, main_failed: 2, main_cancelled: 1, main_failed_in_a_row: 2, reverts: 1,
-    period: 'second', asked: 4, answered: 2, questions: 5, other_questions: 1, corrections: 1, tasks: 0, tasks_with_reason: 0,
+    period: 'second', asked: 4, answered: 2, questions: 5, questions_a_day: 5, corrections: 1, tasks: 0, tasks_with_reason: 0,
   });
 
-  // Why a task is done, as harness counts it.
-  const tasks = [
-    { id: 'whole', title: 'Whole', goal: 'for the seats' },
-    { id: 'echo', title: 'Same words', goal: 'Same  words\n' },
-    { id: 'part', title: 'Part', goal: '', parent: 'whole' },
-    { id: 'later', title: 'Later question', goal: '', parent: 'whole', lineage_kind: 'inquiry' },
-    { id: 'urgent', title: 'Urgent', goal: '', why_urgent: 'it is down' },
-    { id: 'round', title: 'Round', goal: '', parent: 'round' },
+  // Why a task is done: in its own words, and in more than its title.
+  const reasons = [
+    { goal: 'for the seats' }, { goal: ' A title\n' }, { goal: '' }, { goal: '', why_urgent: 'it is down' },
+    { why_important: 'it is the only way in' }, { goal: 'A title', severity_evidence: 'two were hit' },
   ];
-  const taskById = new Map(tasks.map((task) => [task.id, task]));
-  assert.deepEqual(tasks.filter((task) => saysWhy(task, taskById)).map((task) => task.id), ['whole', 'part', 'urgent']);
+  assert.deepEqual(reasons.map((task) => saysWhy({ title: 'A title', ...task })), [true, false, false, true, true, true]);
 
   // What the reader at the end is given: the page as it is shown, and no verdict.
   const pr = {
@@ -317,8 +301,12 @@ function selfTest() {
       { createdAt: '2026-01-01T00:00:00Z', body: '合并前提 `1a2b3c4d`：回归 exit 0' },
       { createdAt: '2026-01-01T01:00:00Z', body: 'thanks' },
     ],
+    statusCheckRollup: [
+      { completedAt: '2026-01-01T23:00:00Z' }, { completedAt: '2026-01-01T23:59:00Z' },
+      { completedAt: '2026-01-02T00:11:00Z' }, { context: 'has no such time' },
+    ],
   };
-  assert.equal(shown(pr), ['## #7 a title', 'https://example.test/7 — 1a2b3c4d merged 2026-01-02T00:00:00Z',
+  assert.equal(shown(pr), ['## #7 a title', 'https://example.test/7 — 1a2b3c4d merged 2026-01-02T00:00:00Z, GitHub checks that finished only after that: 1',
     '**为谁做、改变什么**：\n\n- 给席位', '2026-01-01T00:00:00Z: 合并前提 `1a2b3c4d`：回归 exit 0'].join('\n\n'));
   assert.match(shown({ ...pr, body: '## 为什么改', comments: [] }), /nothing before the first heading[^]*no comment names the conditions/);
   console.log('context-trial self-test: ok');
