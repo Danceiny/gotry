@@ -321,7 +321,7 @@ await check('E1 real provider, planner, port and broker: the second tenant is tu
   // A closing service waits for its turns first, and the holder's would go on until its own limit. So the planners go first.
   await within(provider.close(), 'closing the planners')
   await within(holder, 'the end of the turn that held the slots')
-  await realService.close()
+  await within(realService.close(), 'closing the service')
   const deadline = Date.now() + HANG_GUARD_MS
   while (portTrees().length > 0) {
     if (Date.now() >= deadline) throw new Error(`timed out waiting for this check's trees to be gone: still running ${JSON.stringify(portTrees())}`)

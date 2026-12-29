@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { mock } from 'node:test'
 import { listArtifacts, readArtifact } from '../capabilities/artifacts.ts'
 import { apply } from '../src/index.ts'
-import { HANG_GUARD_MS, until, untilFile, withGrowingLimit } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, until, untilFile, withGrowingLimit, within } from './busy-machine-helper.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'gotry-native-handoff-'))
 const ctx = new Context()
@@ -273,6 +273,6 @@ try {
   delete process.env.GOTRY_HANDOFF_PLANNER_BIN
   delete process.env.GOTRY_HANDOFF_PLANNER_TIMEOUT_MS
   for (const pid of descendants) { try { process.kill(-pid, 'SIGKILL') } catch {} }
-  await ctx.fiber.dispose()
+  await within(ctx.fiber.dispose(), 'the end of the job registry and the process runtime')
   rmSync(root, { recursive: true, force: true })
 }

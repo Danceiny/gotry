@@ -29,8 +29,9 @@ export const HANG_GUARD_MS = 120_000
  * deployment gives a runtime 5 s to start, a run that says nothing 8 s, a turn 12 s, and a process tree 2 s to be gone
  * once it is closed, because a user is waiting. This regression's machine has needed 28 s for a start and more than 2 s
  * for an end while it was busy, so here these limits only end a hang. That a tree which outlives its deadline is reported
- * is proved by `managed-dsh-cleanup-diagnostic-proof.ts`, and what a deployment gets by P8 and P9 of
- * `planner-boot-admission-tests.ts`.
+ * is proved by `managed-dsh-cleanup-diagnostic-proof.ts`, what a deployment gets by P8 and P9 of
+ * `planner-boot-admission-tests.ts`, and that a real start and a real turn fit into it, where nothing is slow, by
+ * `booking-copilot-dsh-core-proof-tests.ts`.
  */
 export const UNHURRIED_PLANNER = { bootBudgetMs: HANG_GUARD_MS, stallSoftBudgetMs: HANG_GUARD_MS, turnTimeoutMs: HANG_GUARD_MS, cleanupDeadlineMs: HANG_GUARD_MS }
 

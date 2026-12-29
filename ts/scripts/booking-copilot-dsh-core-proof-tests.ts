@@ -18,6 +18,8 @@ import {
   createRealRunPort,
   resolveRealRunPortConfig,
   DSH_EMBEDDED_BOOKING_TOOL_NAMES,
+  PLANNER_BOOT_BUDGET_MS,
+  PLANNER_TURN_TIMEOUT_MS,
   type DshPlannerTurnMetric,
   type DshPlannerRunPort,
 } from '../src/booking-surface/dsh-planner.ts'
@@ -402,8 +404,9 @@ try {
     }
     stalledPort = realPort
     await within(realPort.warmup!(), 'the initialize of the stalled runtime')
+    const bootMs = realPort.bootObservation!()!.initializeMs
     // An initialized runtime gets to its provider in a small part of the time its start took.
-    const turnTimeoutMs = Math.max(limitMs, realPort.bootObservation!()!.initializeMs)
+    const turnTimeoutMs = Math.max(limitMs, bootMs)
     const children = childrenBefore === null ? [] : [...directDshChildPids()!].filter((pid) => !childrenBefore.has(pid))
     // The teardown is held back until the decision is there: a decision that waited for it would never come.
     let letTeardownGo!: () => void
@@ -418,11 +421,11 @@ try {
     ).finally(letTeardownGo)
     const responseMs = Date.now() - startedAt
     const cleanupStartedAt = Date.now()
-    await stalledPlanner.close()
+    await within(stalledPlanner.close(), 'the teardown of the stalled runtime')
     stalledPlanner = undefined
     const cleanupMs = Date.now() - cleanupStartedAt
     if (!stalledRequests.some((body) => body.includes(request.text))) return undefined
-    return { turnTimeoutMs, children, decisions, responseMs, cleanupMs }
+    return { turnTimeoutMs, bootMs, children, decisions, responseMs, cleanupMs }
   })
   assert.equal(stalled.decisions[0]?.kind, 'error')
   assert.equal(stalled.decisions[0]?.kind === 'error' ? stalled.decisions[0].error.code : '', 'PLANNER_PROVIDER_TIMEOUT')
@@ -432,15 +435,21 @@ try {
     assert.ok(stalled.children.length >= 1, 'real timeout proof observes the task-owned dsh child before the deadline')
     assert.ok(stalled.children.every((pid) => !processExists(pid)), 'real stalled dsh child is reaped after planner shutdown')
   }
+
+  // The real runs of this regression are given all the time they need. While they had the limits of a deployment, 5 s for
+  // a start and 12 s for a turn, they also noticed a runtime that had become too slow for these limits, by failing. That
+  // is asserted here instead. Of the two real starts the faster one counts: a busy moment can hit one of them.
+  await assertPrompt(Math.min(plannerMetrics[0]!.bootMs!, stalled.bootMs), PLANNER_BOOT_BUDGET_MS, 'a real runtime starts within the boot budget of a deployment')
+  await assertPrompt(plannerMetrics[0]!.elapsedMs, PLANNER_TURN_TIMEOUT_MS, 'a real turn, the start of its runtime included, is answered within the turn timeout of a deployment')
 } catch (error) {
   bodyFailed = true
   bodyError = error
 }
 
 await throwWithCleanupFailures(bodyFailed, bodyError, [
-  async () => { await stalledPlanner?.close() },
-  async () => { await stalledPort?.close() },
-  async () => { await planner?.close() },
+  async () => { if (stalledPlanner) await within(stalledPlanner.close(), 'the cleanup of the stalled planner') },
+  async () => { if (stalledPort) await within(stalledPort.close(), 'the cleanup of the stalled port') },
+  async () => { if (planner) await within(planner.close(), 'the cleanup of the planner') },
   async () => {
     modelServer.closeAllConnections()
     await new Promise<void>((resolve, reject) => modelServer.close((error) => error ? reject(error) : resolve()))

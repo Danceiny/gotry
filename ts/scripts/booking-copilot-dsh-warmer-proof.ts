@@ -96,7 +96,7 @@ try {
   // Release any old-code detached warmer so a red run does not leave a gate
   // alive after the assertion has captured the lifecycle regression.
   writeFileSync(releaseFile, 'release')
-  await Promise.allSettled([port?.close(), warmup])
+  await Promise.allSettled([port && within(port.close(), 'the cleanup of the port'), warmup && within(warmup, 'the end of the warm-up')])
   if (gatePids.length) {
     await until(() => gatePids.every(({ pid, workerPid }) => !alive(pid) && !alive(workerPid)), 'the observed gate trees to exit during proof cleanup')
   }

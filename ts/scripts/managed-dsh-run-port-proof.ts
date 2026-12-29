@@ -8,11 +8,11 @@ import { assertPrompt, HANG_GUARD_MS, untilFile, untilGone, within } from './bus
 
 const workerPath = fileURLToPath(new URL('./fixtures/managed-dsh-worker-fixture.mjs', import.meta.url))
 const port = new ManagedDshRunPort({ workerPath, graceMs: 50, cleanupDeadlineMs: HANG_GUARD_MS })
-const result = await port.run('fixture', { sessionId: 'managed-dsh-proof' })
+const result = await within(port.run('fixture', { sessionId: 'managed-dsh-proof' }), 'the run of the fixture')
 const pid = (result.events[0] as { grandchildPid: number }).grandchildPid
 assert.ok(Number.isInteger(pid) && pid > 0, 'fixture reports its grandchild pid')
 const started = Date.now()
-await port.close()
+await within(port.close(), 'the close of the port')
 await assertPrompt(Date.now() - started, 2_000, 'tree teardown is bounded')
 await untilGone(pid, 'the TERM-resistant grandchild, reaped with its worker tree')
 assert.ok(existsSync(join(process.cwd(), 'node_modules/@deepseek-ai/dsh-subprocess-local')), 'proof uses installed dsh subprocess-local runtime')
@@ -59,7 +59,7 @@ async function proveWorkerExitRejectsPending(): Promise<void> {
     assert.ok(status.stderr.length <= 128, 'fixture stderr evidence is bounded')
     assert.equal(status.stderr.includes('PRIVATE_'), false, 'fixture stderr evidence contains no sensitive marker')
   } finally {
-    await port.close().catch(() => undefined)
+    await within(port.close(), 'the cleanup of the port').catch(() => undefined)
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -88,12 +88,12 @@ async function proveCloseRejectsPendingAndReapsTree(): Promise<void> {
     const closePromise = port.close()
     assert.strictEqual(port.close(), closePromise, 'repeated close returns the same cleanup promise')
     await assertPendingRejected(settledPromise, pending.length, 'caller close')
-    await closePromise
+    await within(closePromise, 'caller close')
     await assertPrompt(Date.now() - closeStarted, 2_000, 'caller close and pending rejection are bounded')
     await untilGone(pids.workerPid, 'the worker of the close case')
     await untilGone(pids.grandchildPid, 'the grandchild of the close case')
   } finally {
-    await port.close().catch(() => undefined)
+    await within(port.close(), 'the cleanup of the port').catch(() => undefined)
     rmSync(root, { recursive: true, force: true })
   }
 }

@@ -11,33 +11,36 @@ import {
   snapshotManagedDshGroup,
   type ManagedDshProcessGroupSnapshot,
 } from '../src/booking-surface/managed-dsh-cleanup-diagnostic.ts'
-import { HANG_GUARD_MS, until, untilGone } from './busy-machine-helper.ts'
+import { HANG_GUARD_MS, until, untilGone, within } from './busy-machine-helper.ts'
 
 const workerPath = fileURLToPath(new URL('./fixtures/managed-dsh-worker-fixture.mjs', import.meta.url))
 
 async function proveFailedObservation(kind: 'timeout' | 'rejected'): Promise<void> {
-  const port = new ManagedDshRunPort({ workerPath, graceMs: 50, cleanupRole: kind === 'timeout' ? 'task' : 'warmer' })
+  let endTree = (): void => undefined
+  const port = new ManagedDshRunPort({
+    workerPath, graceMs: 50, cleanupRole: kind === 'timeout' ? 'task' : 'warmer',
+    // A close ends the tree and then looks at what is left of it. This look is to find a tree that is still alive, and
+    // `ps` can take longer to start than the tree to die, so the signals go out once the product has looked.
+    groupObserver: async (...asked) => { try { return await snapshotManagedDshGroup(...asked) } finally { endTree() } },
+  })
   // This seam injects an observation failure, not a real process-cleanup bug.
   // Launch and termination still use the installed runtime and real child tree.
   const handle = (port as unknown as { handle: SubprocessHandle }).handle
   const waitForExit = handle.waitForExit.bind(handle)
-  const terminate = handle.terminate.bind(handle)
+  const terminate = endTree = handle.terminate.bind(handle)
   let endings = 0
   try {
-    const result = await port.run('fixture', { sessionId: 'cleanup-diagnostic-proof' })
+    const result = await within(port.run('fixture', { sessionId: 'cleanup-diagnostic-proof' }), 'the run of the fixture')
     const descendant = (result.events[0] as { grandchildPid: number }).grandchildPid
     handle.waitForExit = async () => {
       if (kind === 'rejected') throw new Error('PRIVATE_PROVIDER_TOKEN_DO_NOT_EXPOSE')
       return false
     }
-    // A close ends the tree and then looks at what is left of it. This look is to find a tree that is still alive, and
-    // `ps` can take longer to start than the tree to die, so the signals go out after the look.
     handle.terminate = () => { endings += 1 }
     const closing = port.close()
     assert.strictEqual(port.close(), closing, 'failure remains sticky for every close caller')
-    const error = await closing.then(() => undefined, (reason: unknown) => reason)
+    const error = await within(closing.then(() => undefined, (reason: unknown) => reason), 'the close of a tree that is still alive')
     assert.equal(endings, 1, 'the close asked for the end of the tree, once')
-    terminate()
     assert.ok(error instanceof ManagedDshCleanupError, 'failure carries a typed safe diagnostic')
     const diagnostic = error.diagnostic
     assert.equal(diagnostic.role, kind === 'timeout' ? 'task' : 'warmer')
@@ -82,9 +85,9 @@ async function proveExpiredDeadline(): Promise<void> {
   const port = new ManagedDshRunPort({ workerPath, graceMs: 1_000, cleanupDeadlineMs: 1, cleanupRole: 'task' })
   const handle = (port as unknown as { handle: SubprocessHandle }).handle
   try {
-    const result = await port.run('fixture', { sessionId: 'cleanup-deadline-proof' })
+    const result = await within(port.run('fixture', { sessionId: 'cleanup-deadline-proof' }), 'the run of the fixture')
     const descendant = (result.events[0] as { grandchildPid: number }).grandchildPid
-    const error = await port.close().then(() => undefined, (reason: unknown) => reason)
+    const error = await within(port.close().then(() => undefined, (reason: unknown) => reason), 'the close of a tree that outlives its deadline')
     assert.ok(error instanceof ManagedDshCleanupError, 'a tree that outlives the deadline of its close is a typed failure')
     assert.equal(error.message.split(';')[0], 'managed DSH process tree cleanup timeout')
     assert.deepEqual([error.diagnostic.deadlineMs, error.diagnostic.graceMs], [1, 1_000], 'the deadline is the one that was asked for')
@@ -177,9 +180,9 @@ async function proveCloseVerdict(classification: 'zombie-only' | 'empty' | 'has-
   const handle = (port as unknown as { handle: SubprocessHandle }).handle
   const waitForExit = handle.waitForExit.bind(handle)
   try {
-    await port.run('fixture', { sessionId: 'cleanup-verdict-proof' })
+    await within(port.run('fixture', { sessionId: 'cleanup-verdict-proof' }), 'the run of the fixture')
     handle.waitForExit = async () => false
-    const closing = port.close()
+    const closing = within(port.close(), `the close of a group that is ${classification}`)
     if (classification === 'has-live-members') {
       const error = await closing.then(() => undefined, (reason: unknown) => reason)
       assert.ok(error instanceof ManagedDshCleanupError, 'a live member still converts the deadline into a failure')

@@ -314,7 +314,7 @@ try {
   console.error('DSH READINESS FAILURE:', JSON.stringify({ phase, ...evidence, providerRequests: requests.length, error: error instanceof Error ? error.message : 'unknown' }))
   throw error
 } finally {
-  const cleanup = await Promise.allSettled([planner?.close(), port?.close()])
+  const cleanup = await Promise.allSettled([planner && within(planner.close(), 'the cleanup of the planner'), port && within(port.close(), 'the cleanup of the port')])
   for (const socket of sockets) socket.destroy()
   await new Promise<void>((resolve) => server.close(() => resolve()))
   rmSync(root, { recursive: true, force: true })

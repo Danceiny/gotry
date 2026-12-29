@@ -175,11 +175,11 @@ async function runSpawnErrorCase(): Promise<Record<string, unknown>> {
     assert.equal(lines.length, 1)
     assert.match(lines[0]!, /issue271 spawn-error: spawn .* ENOENT/)
     const result = { case: 'spawn-error', dshVersion, child: { exitCode: null, signal: null, doneRejected: true }, stderr: errorMessage, incidentLines: lines, managedRangeEmpty: true }
-    await ctx.fiber.dispose()
+    await within(ctx.fiber.dispose(), 'the end of the subprocess runtime')
     rmSync(root, { recursive: true, force: true })
     return result
   } catch (error) {
-    await ctx.fiber.dispose().catch(() => {})
+    await within(ctx.fiber.dispose(), 'the end of the subprocess runtime').catch(() => {})
     rmSync(root, { recursive: true, force: true })
     throw error
   }

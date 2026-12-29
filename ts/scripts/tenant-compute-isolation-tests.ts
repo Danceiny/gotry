@@ -445,7 +445,8 @@ await check('P6 a runaway does not move its neighbours: another port answers whi
   assert.equal(ended, false, 'the neighbour was not made to wait for the end of the runaway')
   await until(async () => { await governor.tick(); return ended }, 'the runaway to be killed')
   assert.ok(await runaway instanceof ManagedDshResourceLimitError)
-  assert.equal((await neighbour.run('ok', { sessionId: 'p6-after' })).finalResponse, 'ok', 'the neighbour is still served after the kill')
+  const after = await within(neighbour.run('ok', { sessionId: 'p6-after' }), 'the neighbour\'s run after the kill')
+  assert.equal(after.finalResponse, 'ok', 'the neighbour is still served after the kill')
 })
 
 await check('P7 without limits nothing changes: no ceiling in the environment, nothing watched, the shared governor idle', async () => {

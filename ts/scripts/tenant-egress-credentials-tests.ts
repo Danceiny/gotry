@@ -30,6 +30,7 @@ import { ManagedDshRunPort } from '../src/booking-surface/managed-dsh-run-port.t
 import type { BookingCopilotTaskState } from '../src/booking-surface/runtime.ts'
 import { createDshTenantPlannerProvider } from '../src/booking-surface/startup.ts'
 import { LlmCredentialBroker, startLlmCredentialBroker, type LlmUsageReport } from '../src/tenant-seam/llm-broker.ts'
+import { UNHURRIED_PLANNER, within } from './busy-machine-helper.ts'
 import { MODEL, ROOMY, makeFleet, makePlanner, makeService, tenantOf, userTurn } from './tenant-seam-test-kit.ts'
 
 const REAL_KEY = 'sk-REAL-upstream-key-must-never-reach-a-child'
@@ -650,7 +651,7 @@ await check('C5 a ticket replaces the key and base URL in what the child is give
     assert.equal(governed.DEEPSEEK_API_KEY, ticket.token)
     assert.equal(governed.DEEPSEEK_BASE_URL, ticket.baseUrl)
   } finally {
-    for (const port of ports) await port.close().catch(() => undefined)
+    for (const port of ports) await within(port.close(), 'the cleanup of a port').catch(() => undefined)
     if (previous.base === undefined) delete process.env.LLM_BASE_URL
     else process.env.LLM_BASE_URL = previous.base
     if (previous.key === undefined) delete process.env.LLM_API_KEY
@@ -724,7 +725,7 @@ await check('C4 a real dsh run through the broker produces its decision, using o
     llmTickets: broker,
     model: 'deepseek-v4-flash',
     maxTokens: 512,
-    turnTimeoutMs: 60_000,
+    ...UNHURRIED_PLANNER, // this run is about the credential, not about a limit
     // The environment offers the real key AND the real upstream address. A child that used either would bypass the broker.
     env: { PATH: process.env.PATH, DEEPSEEK_API_KEY: REAL_KEY, DEEPSEEK_BASE_URL: `${up.url}/v1`, DEEPSEEK_PROVIDER: 'gateway-chat' },
   } as DshEmbeddedBookingPlannerOptions)
@@ -745,7 +746,7 @@ await check('C4 a real dsh run through the broker produces its decision, using o
   assert.ok(up.seen.length >= 1)
   for (const request of up.seen) assert.equal(request.headers.authorization, `Bearer ${REAL_KEY}`, 'the upstream was only ever called by the broker, with the key')
   assert.equal(broker.stats().active, 1, 'the port\'s ticket is live while the port is')
-  await planner.close()
+  await within(planner.close(), 'the close of the planner')
   assert.equal(broker.stats().active, 0, 'closing the planner revoked its ticket')
 })
 
