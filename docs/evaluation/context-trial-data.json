@@ -1,13 +1,15 @@
 {
   "repository": "Danceiny/gotry",
-  "collected": "2026-12-26T21:14:16Z",
+  "collected": "2026-12-29T08:03:11Z",
   "periods": [
     {"id":"Never asked","from":"2026-12-19T00:00:00Z","to":"2026-12-24T19:24:00Z"},
-    {"id":"Asked every time","from":"2026-12-24T19:24:00Z"}
+    {"id":"Asked every time","from":"2026-12-24T19:24:00Z","to":"2026-12-29T07:35:44Z"},
+    {"id":"Trial","from":"2026-12-29T07:35:44Z","to":"2027-01-05T07:35:44Z","trial":true}
   ],
   "ledger": [
-    {"period":"Never asked","asked":0,"answered":0,"corrections":5,"tasks":28,"tasks_with_reason":14},
-    {"period":"Asked every time","asked":6,"answered":1,"corrections":2,"tasks":6,"tasks_with_reason":2}
+    {"period":"Never asked","asked":0,"answered":0,"questions":3,"corrections":5,"tasks":28,"tasks_with_reason":14},
+    {"period":"Asked every time","asked":11,"answered":4,"questions":14,"corrections":3,"tasks":12,"tasks_with_reason":2},
+    {"period":"Trial","asked":0,"answered":0,"questions":0,"corrections":0,"tasks":1,"tasks_with_reason":1}
   ],
   "prs": [
     {"number":702,"opened":"2026-12-19T17:12:37Z","merged":"2026-12-20T05:21:30Z","closed":"2026-12-20T05:21:30Z"},
@@ -39,9 +41,12 @@
     {"number":729,"opened":"2026-12-24T06:47:52Z","merged":"2026-12-24T07:12:04Z","closed":"2026-12-24T07:12:04Z"},
     {"number":730,"opened":"2026-12-24T10:02:36Z","merged":"2026-12-24T12:35:33Z","closed":"2026-12-24T12:35:33Z"},
     {"number":731,"opened":"2026-12-24T10:36:09Z","merged":"2026-12-24T12:37:58Z","closed":"2026-12-24T12:37:58Z"},
-    {"number":732,"opened":"2026-12-24T21:34:54Z","merged":null,"closed":null},
-    {"number":733,"opened":"2026-12-24T21:49:03Z","merged":null,"closed":null},
-    {"number":734,"opened":"2026-12-25T00:34:13Z","merged":"2026-12-26T07:02:20Z","closed":"2026-12-26T07:02:20Z"}
+    {"number":732,"opened":"2026-12-24T21:34:54Z","merged":"2026-12-27T03:14:20Z","closed":"2026-12-27T03:14:20Z"},
+    {"number":733,"opened":"2026-12-24T21:49:03Z","merged":"2026-12-27T03:14:35Z","closed":"2026-12-27T03:14:35Z"},
+    {"number":734,"opened":"2026-12-25T00:34:13Z","merged":"2026-12-26T07:02:20Z","closed":"2026-12-26T07:02:20Z"},
+    {"number":735,"opened":"2026-12-26T22:30:20Z","merged":null,"closed":null},
+    {"number":736,"opened":"2026-12-27T10:22:19Z","merged":"2026-12-28T18:03:55Z","closed":"2026-12-28T18:03:55Z"},
+    {"number":737,"opened":"2026-12-27T11:54:08Z","merged":"2026-12-29T07:33:07Z","closed":"2026-12-29T07:33:07Z"}
   ],
   "checks": [
     {"sha":"96be1e31","at":"2026-12-20T04:51:02Z","result":"success"},
@@ -56,7 +61,7 @@
     {"sha":"ec6296a9","at":"2026-12-21T23:27:00Z","result":"success"},
     {"sha":"a2d9ea41","at":"2026-12-22T00:27:51Z","result":"success"},
     {"sha":"05c0066f","at":"2026-12-22T02:01:40Z","result":"success"},
-    {"sha":"d0b48c51","at":"2026-12-22T03:58:57Z","result":"success"},
+    {"sha":"d0b48c51","at":"2026-12-22T03:58:57Z","result":"success","earlier":["failure"]},
     {"sha":"60c09410","at":"2026-12-22T08:19:19Z","result":"success"},
     {"sha":"86b84b00","at":"2026-12-22T10:13:00Z","result":"success"},
     {"sha":"f1eb1e80","at":"2026-12-22T12:14:53Z","result":"success"},
@@ -66,14 +71,18 @@
     {"sha":"3ee3be17","at":"2026-12-23T08:40:43Z","result":"success"},
     {"sha":"05eedf52","at":"2026-12-23T10:44:11Z","result":"success"},
     {"sha":"75e030fb","at":"2026-12-23T14:00:03Z","result":"success"},
-    {"sha":"db622c1c","at":"2026-12-23T18:10:26Z","result":"success"},
+    {"sha":"db622c1c","at":"2026-12-23T18:10:26Z","result":"success","earlier":["failure"]},
     {"sha":"b44ac7bb","at":"2026-12-23T21:32:55Z","result":"success"},
     {"sha":"155540f7","at":"2026-12-23T22:21:50Z","result":"success"},
     {"sha":"baee0102","at":"2026-12-24T01:52:47Z","result":"success"},
     {"sha":"a37375d3","at":"2026-12-24T07:12:06Z","result":"success"},
     {"sha":"9babc52e","at":"2026-12-24T12:35:36Z","result":"cancelled"},
     {"sha":"d8b3ba05","at":"2026-12-24T12:38:01Z","result":"success"},
-    {"sha":"d55930fd","at":"2026-12-26T07:02:23Z","result":"success"}
+    {"sha":"d55930fd","at":"2026-12-26T07:02:23Z","result":"success"},
+    {"sha":"4e964b05","at":"2026-12-27T03:14:23Z","result":"cancelled"},
+    {"sha":"e11f13ec","at":"2026-12-27T03:14:37Z","result":"success"},
+    {"sha":"8c1e3d88","at":"2026-12-28T18:03:57Z","result":"success"},
+    {"sha":"a7a6d395","at":"2026-12-29T07:33:10Z","result":"success"}
   ],
   "reverts": []
 }

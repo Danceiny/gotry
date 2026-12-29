@@ -2,8 +2,17 @@
 感谢 PR!提交前请读 CONTRIBUTING.md。合并条件:最终 SHA 本地 typecheck + 全栈回归证据、适用 E2E、CI 补充信号、维护者 review。
 Thanks for your PR! Merge requires local final-SHA typecheck + full regression evidence, applicable E2E, CI as additional signal, and maintainer review.
 
+创始人自己的席位在 2027-01-05 前可以按 AGENTS.md 的三个前提自己合并;外部贡献者不用填「合并前提」。
+Until 2027-01-05 the founder's own seats may merge on the three conditions in AGENTS.md; outside contributors leave "Merge conditions" empty.
+
 本模板按 issue #225 program 贡献闸更新;如 #227(Node24 Z3 间歇 heap corruption)未解决,PR 必须保持 draft,并在下方 TODO 顶部编号列出该阻断与其它未结门槛。
 -->
+
+**为谁做、改变什么 · For whom, what changes**：
+
+**替创始人做的选择 · Choices made for the founder**：<!-- 没有就写「无」 · or "none" -->
+
+**怎么撤回 · How to take it back**：
 
 ## 为什么改 · Why
 
@@ -32,6 +41,12 @@ Thanks for your PR! Merge requires local final-SHA typecheck + full regression e
 ## CI · Continuous integration
 
 <!-- 粘贴 CI 链接或状态。CI 是补充信号,不是本地证据替代。 -->
+
+## 合并前提 · Merge conditions
+
+<!-- 席位合并前留一行,写合并的那个提交;外部贡献者留空。
+合并前提 1a2b3c4d：回归 <结果和证据>；GitHub 检查 <结果>；评审 <谁，结论>
+Merge conditions 1a2b3c4d: regression <result and evidence>; GitHub checks <result>; review <who, verdict> -->
 
 ## 自查清单 · Checklist
 
